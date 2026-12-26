@@ -177,6 +177,9 @@ if [ "$IS_ROCKCHIP" = "1" ]; then
     || { echo "[错误] 安装 Python 依赖失败，请检查网络后重试"; exit 1; }
   "$VENV_PY" -m pip install "onnxruntime>=1.17" \
     || echo "  [提示] onnxruntime 安装失败（不影响 RKNN 推理）"
+  # VPU 硬件解码（RKMPP / ffmpeg-rockchip）：安装成功后视频解码走硬解，失败自动回退 CPU 软解
+  "$VENV_PY" -m pip install "pyav-rkmpp>=18.1.0" \
+    || echo "  [提示] pyav-rkmpp 安装失败（需 Python 3.10+ 与 aarch64 wheel）；视频解码将继续使用 CPU 软解"
   if [ "$SKIP_RKNN" = "0" ]; then
     "$VENV_PY" -m pip install "rknn-toolkit-lite2>=2.3.0" \
       || echo "  [警告] rknn-toolkit-lite2 安装失败，请按板端文档手动安装（否则无法使用 NPU 推理）"

@@ -147,6 +147,8 @@ class RelayPipeline(threading.Thread):
         self._cond = threading.Condition()
         # 从关键帧开始解码，否则第一帧就缺参考帧
         self._need_key = True
+        # 检测解码优先走 RKMPP 硬解；硬解解码异常后置 True 回退 PyAV 软解
+        self._hw_decode_failed = False
         # 车牌识别需要原始分辨率像素，单独保留最近一帧以及与被检测帧对齐的那一帧
         self._frame_lock = threading.Lock()
         self._last_frame = None
@@ -226,24 +228,27 @@ class RelayPipeline(threading.Thread):
         else:
             url = source
 
-        options = {"rtsp_transport": "tcp", "stimeout": "5000000"} \
-            if self.source_type == "rtsp" else {}
+        options: dict = {}
+        if self.source_type == "rtsp":
+            options.update({"rtsp_transport": "tcp", "stimeout": "5000000"})
         if url.lower().startswith(("https://", "rtsps://", "rtmps://")):
-            # 系统 CA 包过旧时用 pip 自带的 certifi 证书包（仍正常校验证书）
+            # 系统 CA 包过旧时用 pip 自带的 certifi 证书包（仍正常校验证书）：
+            # SSL_CERT_FILE 给 OpenCV 软解用，ca_file 给 PyAV/FFmpeg 用
             try:
+                import certifi
                 if not os.environ.get("SSL_CERT_FILE"):
-                    import certifi
                     os.environ["SSL_CERT_FILE"] = certifi.where()
+                options["ca_file"] = certifi.where()
             except Exception:
                 pass
         if self.source_type == "web":
             # 部分 CDN（如 googlevideo）要求带 Range 与浏览器 UA/Referer，否则返回 403
-            options = {"headers": (
+            options["headers"] = (
                 "Range: bytes=0-\r\n"
                 "User-Agent: Mozilla/5.0 (Windows NT 10.0; Win64; x64) "
                 "AppleWebKit/537.36 (KHTML, like Gecko) Chrome/124.0 Safari/537.36\r\n"
                 "Referer: https://www.youtube.com/\r\n"
-            )}
+            )
         container = av.open(url, options=options) if options else av.open(url)
         stream = container.streams.video[0]
         stream.thread_type = "AUTO"
@@ -377,9 +382,35 @@ class RelayPipeline(threading.Thread):
                 return
 
     # ---------- 解码 ----------
+    def _create_decoder(self):
+        """创建检测用解码器：优先 RKMPP 硬解（VPU），不可用/失败回退 PyAV 软解。"""
+        name = "h264" if self._cfg["codec"].startswith("avc1") else "hevc"
+        if not self._hw_decode_failed:
+            try:
+                from . import hwdecode
+                hw_ctx = hwdecode.make_decoder(name)
+                if hw_ctx is not None:
+                    log.info("检测解码使用 RKMPP 硬件解码（%s_rkmpp）", name)
+                    return hw_ctx, True
+            except Exception as exc:
+                log.warning("RKMPP 硬解创建失败，回退软解: %s", exc)
+                self._hw_decode_failed = True
+        ctx = av.CodecContext.create(name, "r")
+        # 默认按核数开线程，1080p 软解根本用不上；换源时这些线程
+        # 不会立刻回收，越积越多会把 GIL 抢爆，检测帧率随之崩掉。
+        ctx.thread_count = 2
+        ctx.thread_type = "SLICE"
+        if self._annexb_head:
+            try:
+                ctx.extradata = self._annexb_head
+            except Exception:
+                pass
+        return ctx, False
+
     def _decode_loop(self):
-        """只服务检测：软解到缩略尺寸，不进主链路。"""
+        """只服务检测：硬解/软解到缩略尺寸，不进主链路。"""
         ctx = None
+        hw_active = False
         width = DETECT_WIDTH
         height = max(2, int(self._src_h * DETECT_WIDTH / max(1, self._src_w)) // 2 * 2)
         while not self.stop_event.is_set():
@@ -391,16 +422,7 @@ class RelayPipeline(threading.Thread):
             frames = []
             try:
                 if ctx is None:
-                    ctx = av.CodecContext.create("h264" if self._cfg["codec"].startswith("avc1") else "hevc", "r")
-                    # 默认按核数开线程，1080p 软解根本用不上；换源时这些线程
-                    # 不会立刻回收，越积越多会把 GIL 抢爆，检测帧率随之崩掉。
-                    ctx.thread_count = 2
-                    ctx.thread_type = "SLICE"
-                    if self._annexb_head:
-                        try:
-                            ctx.extradata = self._annexb_head
-                        except Exception:
-                            pass
+                    ctx, hw_active = self._create_decoder()
                 payload = data
                 if mode == "avcc":
                     # avcc 长度前缀 → annexb 起始码，并给关键帧补 SPS/PPS
@@ -435,6 +457,17 @@ class RelayPipeline(threading.Thread):
                         pass
             except Exception as exc:
                 log.debug("解码失败: %s", exc)
+                if hw_active and ctx is not None:
+                    # 硬解异常（输入不兼容等）：销毁后回退软解；从下一个关键帧重新开始解码
+                    log.warning("RKMPP 硬解解码异常，回退软解: %s", exc)
+                    self._hw_decode_failed = True
+                    self._need_key = True
+                    try:
+                        ctx.close()
+                    except Exception:
+                        pass
+                    ctx = None
+                    hw_active = False
                 continue
             # 解不出帧时（B 帧乱序，旧帧还在解码器里）不能报「最新帧」时间戳
             if not frames:

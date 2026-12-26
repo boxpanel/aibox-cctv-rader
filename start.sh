@@ -91,6 +91,8 @@ if [ ! -x "$VENV_PY" ]; then
         "cryptography>=41.0" "yt-dlp>=2025.1.1" || {
         echo "安装依赖失败，请检查网络后重试"; exit 1; }
       "$VENV_PY" -m pip install "onnxruntime>=1.17" || echo "[提示] onnxruntime 安装失败（不影响 RKNN 推理）"
+      "$VENV_PY" -m pip install "pyav-rkmpp>=18.1.0" \
+        || echo "[提示] pyav-rkmpp 安装失败（需 Python 3.10+ aarch64）；视频解码继续使用 CPU 软解"
       "$VENV_PY" -m pip install "rknn-toolkit-lite2>=2.3.0" \
         || echo "[警告] rknn-toolkit-lite2 安装失败，请按板端文档安装（否则无法使用 NPU 推理）"
       ;;

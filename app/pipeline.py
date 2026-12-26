@@ -714,11 +714,23 @@ class Pipeline(threading.Thread):
         else:
             os.environ.pop("OPENCV_FFMPEG_CAPTURE_OPTIONS", None)
         deadline = time.time() + timeout if timeout else None
+        hw_tried = False
         while not self.stop_event.is_set():
             if deadline is not None and time.time() >= deadline:
                 break
             if rtsp:
                 state.set_status(message="等待视频流...")
+            if not hw_tried:
+                # RK3568/RK3588 优先用 RKMPP 硬解（VPU），不可用/失败时回退 OpenCV 软解
+                hw_tried = True
+                try:
+                    from . import hwdecode
+                    hw = hwdecode.open_hw_capture(source, self.source_type)
+                except Exception as exc:
+                    log.debug("硬件解码初始化异常: %s", exc)
+                    hw = None
+                if hw is not None:
+                    return hw
             cap = cv2.VideoCapture(source, cv2.CAP_FFMPEG)
             if cap.isOpened():
                 return cap

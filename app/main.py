@@ -332,6 +332,11 @@ def status():
     st["video_codec"] = "h264" if state.h264_cfg else "jpeg"
     st["jpeg_viewers"], st["h264_viewers"] = state.viewers()
     st["https_port"] = HTTPS_PORT
+    try:
+        from . import hwdecode
+        st["hwdecode"] = hwdecode.available()
+    except Exception:
+        st["hwdecode"] = False
     st.update(_model_status())
     try:
         st["radar"] = radar_mod.manager.summary()
