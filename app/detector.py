@@ -1,0 +1,511 @@
+# -*- coding: utf-8 -*-
+"""YOLO 目标检测封装：车辆、行人、交通标志/路牌。"""
+from __future__ import annotations
+
+import hashlib
+import logging
+import threading
+import time
+from pathlib import Path
+
+import numpy as np
+
+from .edge_infer import (
+    DEFAULT_COCO_CLASSES,
+    DEFAULT_COCO_NAMES,
+    backend_plan,
+    decode_detect,
+    letterbox,
+    load_meta,
+    open_runner,
+    open_runner_path,
+    yolo_input,
+)
+from .rknn_backend import soc_name
+
+log = logging.getLogger(__name__)
+
+ROOT = Path(__file__).resolve().parent.parent
+# 检测权重默认路径（云端下发的新权重也写到这里，热替换后继续使用该路径）
+DET_WEIGHTS = ROOT / "yolo26s.pt"
+# RK3568/RK3588 边缘模型（tools/rknn/export_rk3568.py 导出 ONNX，convert_rk3568.py 转 RKNN）
+RKNN_DIR = ROOT / "models" / "rknn"
+RKNN_WEIGHTS = RKNN_DIR / "yolo26s_640_rk3568.rknn"
+ONNX_WEIGHTS = RKNN_DIR / "yolo26s_640.onnx"
+META_PATH = RKNN_DIR / "yolo26s_640.meta.json"
+
+# COCO 中与交通场景相关的类别
+KEEP_CLASSES = {
+    "person", "bicycle", "car", "motorcycle", "bus", "truck",
+    "traffic light", "stop sign",
+}
+
+VEHICLE_CLASSES = {"car", "motorcycle", "bus", "truck", "bicycle"}
+
+# 分类型最低置信度：行人误检多，卡得更严
+MIN_CONF = {"person": 0.5, "bicycle": 0.45}
+
+# 难例采集：低于正式阈值但高于该比例的候选框作为弱检出上报
+WEAK_CONF_RATIO = 0.5
+WEAK_LIMIT = 50
+
+# 慢推理判定：显卡上单帧约 10ms，超过这个值连续出现就认为推理链路退化了
+SLOW_MS = 250
+SLOW_LIMIT = 10
+
+# 检测框高度上限：只拦明显离谱的误检框（把护栏/树影/路牌一起框进去）。
+# 真实车辆在画面上的 h/w：小汽车约 0.5~1.0、公交车/卡车近距最多约 2.5，
+# 上限放宽到 3.0 左右，正常车体不会被裁；超过时以底边为锚裁到上限
+# （车底/车轮比车顶稳定，裁顶不会让框上移脱开车辆）。
+MAX_ASPECT = {"car": 1.3, "bus": 2.6, "truck": 2.8, "motorcycle": 1.5, "bicycle": 1.5}
+# 估算车辆框最高不能超过画面高度的这个比例（只拦异常高的远景误检框）
+MAX_H_FRAC = 0.75
+
+CN_NAMES = {
+    "person": "行人",
+    "bicycle": "自行车",
+    "car": "小汽车",
+    "motorcycle": "摩托车",
+    "bus": "公交车",
+    "truck": "卡车",
+    "traffic light": "红绿灯",
+    "stop sign": "停车标志",
+    "road_sign": "路牌",
+}
+
+
+def _file_sha256(path: Path) -> str:
+    """整文件 sha256：模型没有版本号，用内容哈希作唯一指纹（流式读，避免整包进内存）。"""
+    h = hashlib.sha256()
+    with Path(path).open("rb") as f:
+        for chunk in iter(lambda: f.read(1024 * 1024), b""):
+            h.update(chunk)
+    return h.hexdigest()
+
+
+class Detector:
+    """包装 Ultralytics YOLO。优先使用独显，若 models/sign.pt 存在会额外用于路牌检测。"""
+
+    def __init__(self, weights: str = "yolo26s.pt"):
+        self.last_weak: list[dict] = []
+        # 同一个模型对象不能被多个线程同时 predict（会互相等内部初始化而卡死），
+        # 用实例锁保护；不同模型实例之间互不影响。
+        self._infer_lock = threading.Lock()
+        self._slow_hits = 0
+        self._last_recover = 0.0
+        self._edge = None
+        self._edge_kind = ""
+        self._edge_names: dict[int, str] = {}
+        self._edge_num_classes = DEFAULT_COCO_CLASSES
+        self.model = None
+        self.model_path = None
+        self.weight_sha = ""
+        self.sign_model = None
+        self.device = "cpu"
+        self.half = False
+        self.imgsz = 640
+        self.device_label = "CPU"
+        if self._init_edge():
+            self._warmup_edge()
+            return
+        self._init_torch(weights)
+
+    def _init_edge(self) -> bool:
+        """优先使用 RKNN/ONNX 边缘模型（RK3568 板端必须有；本机可用 CCTV_BACKEND=ort 验证）。"""
+        kind = backend_plan(RKNN_WEIGHTS, ONNX_WEIGHTS, force_env="CCTV_DET_BACKEND")
+        if not kind:
+            return False
+        runner, kind = open_runner(RKNN_WEIGHTS, ONNX_WEIGHTS, label="整车检测", force_env="CCTV_DET_BACKEND")
+        if runner is None:
+            raise RuntimeError(
+                "边缘检测模型加载失败：检查 models/rknn/ 下的 .rknn/.onnx 与板端 rknnlite 运行时"
+            )
+        meta = load_meta(META_PATH)
+        names = meta.get("names") or dict(DEFAULT_COCO_NAMES)
+        self._edge = runner
+        self._edge_kind = kind
+        self._edge_names = names
+        self._edge_num_classes = int(meta.get("num_classes") or max(DEFAULT_COCO_CLASSES, len(names)))
+        self.imgsz = int(meta.get("imgsz") or 640)
+        self.model_path = Path(runner.path)
+        self.weight_sha = _file_sha256(self.model_path)[:12]
+        self.device = "npu" if kind == "rknn" else "cpu"
+        if kind == "rknn":
+            soc = soc_name()
+            self.device_label = "NPU · " + (soc.upper() if soc else "RK3568")
+        else:
+            self.device_label = "ONNX · CPU"
+        log.info("整车检测模型: %s（sha %s，%s，imgsz=%d）",
+                 self.model_path.name, self.weight_sha, self.device_label, self.imgsz)
+        return True
+
+    def _warmup_edge(self):
+        """预热一次边缘推理，确认模型和 NPU 运行时可用并记录首帧耗时。"""
+        blank = np.zeros((self.imgsz, self.imgsz, 3), dtype=np.uint8)
+        try:
+            with self._infer_lock:
+                t0 = time.perf_counter()
+                self._edge.infer(yolo_input(blank, self._edge_kind))
+                cost = (time.perf_counter() - t0) * 1000
+            log.info("检测模型预热完成（%s，首帧 %.0fms）", self.device_label, cost)
+        except Exception as exc:
+            log.warning("检测模型预热失败（%s）: %s", self.device_label, exc)
+
+    def _init_torch(self, weights: str):
+        """原有桌面 GPU 路径：PyTorch + Ultralytics。"""
+        import torch
+        from ultralytics import YOLO
+
+        self.device = "cuda:0" if torch.cuda.is_available() else "cpu"
+        self.half = self.device != "cpu"
+        # 有显卡时用更高推理分辨率，兼顾远处目标与画质
+        self.imgsz = 960 if self.device != "cpu" else 640
+        if self.device != "cpu":
+            self.device_label = f"GPU · {torch.cuda.get_device_name(0)}"
+        else:
+            self.device_label = "CPU"
+        log.info("推理设备: %s, imgsz=%d", self.device_label, self.imgsz)
+
+        weight_path = Path(weights)
+        if not weight_path.exists():
+            # 进程工作目录可能不在项目根目录，再到项目根目录找一次
+            root_path = ROOT / weights
+            if root_path.exists():
+                weight_path = root_path
+        if not weight_path.exists() and weights == "yolo26s.pt":
+            fallback = Path("yolov8n.pt")
+            if not fallback.exists():
+                fallback = ROOT / "yolov8n.pt"
+            if fallback.exists():
+                log.warning("未找到 %s，回退使用 %s", weights, fallback)
+                weight_path = fallback
+        self.model = YOLO(str(weight_path))
+        self.model_path = weight_path
+        # 权重指纹（sha256 前 12 位）：权重文件本身没有可靠的版本号，
+        # 用内容哈希当「版本」才能说清当前跑的是哪一份
+        self.weight_sha = _file_sha256(weight_path)[:12]
+        log.info("整车检测模型: %s（sha %s）", weight_path.name, self.weight_sha)
+        sign_path = Path("models/sign.pt")
+        if sign_path.exists():
+            self.sign_model = YOLO(str(sign_path))
+            log.info("已加载自定义路牌模型: %s", sign_path)
+        self._warmup()
+
+    def _warmup(self, model=None):
+        """跑一次空推理完成预热，并确认模型真的跑在显卡上。
+
+        Ultralytics 首次 predict 会懒加载 torchvision、编译 CUDA kernel，
+        在 Windows 上首帧可能阻塞几十秒；放在初始化阶段做完，避免检测线程
+        第一帧就卡住、画面长时间没有框。
+
+        个别情况下 CUDA 会初始化失败并静默退回 CPU：每帧要几百毫秒，检测
+        帧率掉到个位数，表现就是框完全跟不上画面。这里检查推理设备，必要时
+        重建推理器重试一次。
+        """
+        model = model or self.model
+        kwargs = {"imgsz": self.imgsz, "device": self.device, "verbose": False}
+        if self.half:
+            kwargs["quantize"] = 16
+        blank = np.zeros((self.imgsz, self.imgsz, 3), dtype=np.uint8)
+        try:
+            with self._infer_lock:
+                t0 = time.perf_counter()
+                model.predict(blank, **kwargs)
+                cost = (time.perf_counter() - t0) * 1000
+                dev = getattr(getattr(model, "predictor", None), "device", None)
+                if self.device != "cpu" and getattr(dev, "type", "") != "cuda":
+                    log.warning("检测模型没跑在显卡上（%s），重建推理器重试", dev)
+                    model.predictor = None
+                    try:
+                        import torch
+                        torch.cuda.empty_cache()
+                    except Exception:
+                        pass
+                    t0 = time.perf_counter()
+                    model.predict(blank, **kwargs)
+                    cost = (time.perf_counter() - t0) * 1000
+                    dev = getattr(getattr(model, "predictor", None), "device", None)
+            log.info("检测模型预热完成（推理设备 %s，首帧 %.0fms）", dev, cost)
+        except Exception as exc:
+            log.warning("检测模型预热失败: %s", exc)
+
+    def reload_model(self, weights_path: str | Path) -> bool:
+        """热替换主检测模型：新权重加载并预热成功后原子切换，失败保留旧模型。"""
+        if self._edge is not None:
+            return self._reload_edge(Path(weights_path))
+        path = Path(weights_path)
+        if not path.exists():
+            log.warning("检测模型文件不存在: %s", path)
+            return False
+        try:
+            from ultralytics import YOLO
+            new_model = YOLO(str(path))
+        except Exception as exc:
+            log.warning("检测模型加载失败: %s", exc)
+            return False
+        self._warmup(new_model)
+        with self._infer_lock:
+            self.model = new_model
+            self.model_path = path
+            self.weight_sha = _file_sha256(path)[:12]
+        log.info("检测模型已热替换: %s（sha %s）", path.name, self.weight_sha)
+        return True
+
+    def _reload_edge(self, path: Path) -> bool:
+        """边缘后端热替换：按后缀重载 .rknn/.onnx 并预热，成功后原子切换 runner。"""
+        if not path.exists():
+            log.warning("检测模型文件不存在: %s", path)
+            return False
+        try:
+            same = (self.model_path is not None
+                    and Path(self.model_path).resolve() == path.resolve())
+            if same and self.weight_sha and self.weight_sha == _file_sha256(path)[:12]:
+                log.info("检测模型文件未变化，跳过重复加载: %s", path.name)
+                return True
+        except OSError:
+            pass
+        runner = None
+        try:
+            runner, kind = open_runner_path(path, label="整车检测")
+            meta = load_meta(META_PATH)
+            names = meta.get("names") or self._edge_names
+            num_classes = int(meta.get("num_classes") or max(DEFAULT_COCO_CLASSES, len(names)))
+            imgsz = int(meta.get("imgsz") or self.imgsz)
+            blank = np.zeros((imgsz, imgsz, 3), dtype=np.uint8)
+            t0 = time.perf_counter()
+            runner.infer(yolo_input(blank, kind))
+            cost = (time.perf_counter() - t0) * 1000
+        except Exception as exc:
+            log.warning("边缘检测模型热更新失败，保留旧模型: %s", exc)
+            if runner is not None:
+                try:
+                    runner.release()
+                except Exception:
+                    pass
+            return False
+        with self._infer_lock:
+            old = self._edge
+            self._edge = runner
+            self._edge_kind = kind
+            self._edge_names = names
+            self._edge_num_classes = num_classes
+            self.imgsz = imgsz
+            self.model_path = path
+            self.weight_sha = _file_sha256(path)[:12]
+        if old is not None:
+            try:
+                old.release()
+            except Exception:
+                pass
+        log.info("检测模型已热替换（%s）: %s（sha %s，首帧 %.0fms）",
+                 self.device_label, path.name, self.weight_sha, cost)
+        return True
+
+    def _predict(self, model, frame, conf: float):
+        kwargs = {
+            "conf": conf,
+            "imgsz": self.imgsz,
+            "device": self.device,
+            "verbose": False,
+        }
+        if self.half:
+            kwargs["quantize"] = 16  # 显卡上用 FP16 推理
+        with self._infer_lock:
+            t0 = time.perf_counter()
+            result = model.predict(frame, **kwargs)[0]
+        self._watch_latency(model, (time.perf_counter() - t0) * 1000)
+        return result
+
+    def _watch_latency(self, model, cost_ms: float) -> None:
+        """慢推理告警。
+
+        有显卡时单帧只要 10ms 左右，变成几百毫秒就说明推理链路出问题了：
+        检测帧率会掉到个位数，画面上的框完全跟不上。这里只做限频告警，
+        重建模型解决不了问题（同进程里重建仍慢，只有重启进程才恢复）。
+        """
+        if self.device == "cpu" or cost_ms < SLOW_MS:
+            self._slow_hits = 0
+            return
+        self._slow_hits += 1
+        if self._slow_hits < SLOW_LIMIT:
+            return
+        self._slow_hits = 0
+        now = time.time()
+        if now - self._last_recover < 60:
+            return
+        self._last_recover = now
+        dev = getattr(getattr(model, "predictor", None), "device", None)
+        try:
+            import torch
+            cuda_ok = torch.cuda.is_available()
+        except Exception:
+            cuda_ok = False
+        log.warning("检测推理异常缓慢（%.0fms/帧，推理设备 %s，cuda 可用 %s，线程数 %d）",
+                    cost_ms, dev, cuda_ok, threading.active_count())
+
+    def detect(self, frame, conf: float = 0.35) -> list[dict]:
+        if self._edge is not None:
+            return self._detect_edge(frame, conf)
+        return self._detect_torch(frame, conf)
+
+    def _detect_edge(self, frame, conf: float) -> list[dict]:
+        """RKNN/ONNX 边缘推理：letterbox → 推理 → 解码/NMS，输出格式与原 PyTorch 路径一致。"""
+        h, w = frame.shape[:2]
+        min_conf = max(0.05, conf * WEAK_CONF_RATIO)
+        lb, ratio, pad = letterbox(frame, self.imgsz)
+        inp = yolo_input(lb, self._edge_kind)
+        with self._infer_lock:
+            t0 = time.perf_counter()
+            outs = self._edge.infer(inp)
+            cost_ms = (time.perf_counter() - t0) * 1000
+        self._watch_edge_latency(cost_ms)
+        preds = decode_detect(
+            outs[0], ratio, pad, conf=min_conf, iou=0.7,
+            num_classes=self._edge_num_classes,
+        )
+        out: list[dict] = []
+        weak: list[dict] = []
+        for cls_id, score, box in preds:
+            name = self._edge_names.get(cls_id, str(cls_id))
+            if name not in KEEP_CLASSES:
+                continue
+            x1, y1, x2, y2 = box
+            if score < MIN_CONF.get(name, conf):
+                if len(weak) < WEAK_LIMIT and w > 0 and h > 0:
+                    weak.append({
+                        "cls": name,
+                        "conf": round(score, 4),
+                        "bbox": [round(x1 / w, 5), round(y1 / h, 5),
+                                 round((x2 - x1) / w, 5), round((y2 - y1) / h, 5)],
+                    })
+                continue
+            out.append({
+                "cls": name,
+                "label": CN_NAMES.get(name, name),
+                "conf": round(score, 4),
+                "bbox": [x1, y1, x2 - x1, y2 - y1],
+                "source": "coco",
+            })
+        self.last_weak = weak
+        return _cap_vehicle_boxes(_dedupe(out), w, h)
+
+    def _watch_edge_latency(self, cost_ms: float) -> None:
+        if cost_ms < SLOW_MS:
+            self._slow_hits = 0
+            return
+        self._slow_hits += 1
+        if self._slow_hits < SLOW_LIMIT:
+            return
+        self._slow_hits = 0
+        now = time.time()
+        if now - self._last_recover < 60:
+            return
+        self._last_recover = now
+        log.warning("边缘检测推理缓慢（%.0fms/帧，%s，imgsz=%d）",
+                    cost_ms, self.device_label, self.imgsz)
+
+    def _detect_torch(self, frame, conf: float) -> list[dict]:
+        # 推理阈值压低到正式阈值的一半，把边界弱检出留给难例上报
+        model = self.model
+        results = self._predict(model, frame, max(0.05, conf * WEAK_CONF_RATIO))
+        names = results.names
+        out: list[dict] = []
+        weak: list[dict] = []
+        h, w = frame.shape[:2]
+
+        for box in results.boxes:
+            name = names[int(box.cls[0])]
+            if name not in KEEP_CLASSES:
+                continue
+            score = float(box.conf[0])
+            x1, y1, x2, y2 = (float(v) for v in box.xyxy[0].tolist())
+            if score < MIN_CONF.get(name, conf):
+                if len(weak) < WEAK_LIMIT and w > 0 and h > 0:
+                    weak.append({
+                        "cls": name,
+                        "conf": round(score, 4),
+                        "bbox": [round(x1 / w, 5), round(y1 / h, 5),
+                                 round((x2 - x1) / w, 5), round((y2 - y1) / h, 5)],
+                    })
+                continue
+            out.append({
+                "cls": name,
+                "label": CN_NAMES.get(name, name),
+                "conf": round(score, 4),
+                "bbox": [x1, y1, x2 - x1, y2 - y1],
+                "source": "coco",
+            })
+
+        if self.sign_model is not None:
+            r2 = self._predict(self.sign_model, frame, conf)
+            for box in r2.boxes:
+                name = r2.names[int(box.cls[0])]
+                x1, y1, x2, y2 = (float(v) for v in box.xyxy[0].tolist())
+                out.append({
+                    "cls": "road_sign",
+                    "label": CN_NAMES.get(name, str(name)),
+                    "conf": round(float(box.conf[0]), 4),
+                    "bbox": [x1, y1, x2 - x1, y2 - y1],
+                    "source": "sign",
+                })
+
+        self.last_weak = weak
+        return _cap_vehicle_boxes(_dedupe(out), w, h)
+
+
+def _cap_vehicle_box(bbox, cls: str, frame_w: int, frame_h: int) -> list[float]:
+    """车辆框高度约束：超出正常宽高比/画面比例的框以底边为锚向上裁短。"""
+    if cls not in MAX_ASPECT or frame_w <= 0 or frame_h <= 0:
+        return bbox
+    x, y, w, h = bbox
+    if w <= 0 or h <= 0:
+        return bbox
+    limit = min(MAX_ASPECT[cls] * w, MAX_H_FRAC * frame_h)
+    if h <= limit:
+        return bbox
+    bottom = y + h
+    return [x, bottom - limit, w, limit]
+
+
+def _cap_vehicle_boxes(items: list[dict], frame_w: int, frame_h: int) -> list[dict]:
+    for item in items:
+        item["bbox"] = _cap_vehicle_box(item["bbox"], item.get("cls"), frame_w, frame_h)
+    return items
+
+
+def _iou(a, b) -> float:
+    ax, ay, aw, ah = a
+    bx, by, bw, bh = b
+    x1, y1 = max(ax, bx), max(ay, by)
+    x2, y2 = min(ax + aw, bx + bw), min(ay + ah, by + bh)
+    inter = max(0.0, x2 - x1) * max(0.0, y2 - y1)
+    union = aw * ah + bw * bh - inter
+    return inter / union if union > 0 else 0.0
+
+
+def _containment(a, b) -> float:
+    ax, ay, aw, ah = a
+    bx, by, bw, bh = b
+    x1, y1 = max(ax, bx), max(ay, by)
+    x2, y2 = min(ax + aw, bx + bw), min(ay + ah, by + bh)
+    inter = max(0.0, x2 - x1) * max(0.0, y2 - y1)
+    smaller = min(aw * ah, bw * bh)
+    return inter / smaller if smaller > 0 else 0.0
+
+
+def _dedupe(items: list[dict]) -> list[dict]:
+    """合并同一辆车的重复框（含跨类别：卡车/小汽车），保留置信度更高的。"""
+    kept: list[dict] = []
+    for item in sorted(items, key=lambda d: -d["conf"]):
+        duplicate = False
+        for other in kept:
+            same_group = item["cls"] == other["cls"]
+            both_vehicle = item["cls"] in VEHICLE_CLASSES and other["cls"] in VEHICLE_CLASSES
+            if not (same_group or both_vehicle):
+                continue
+            if _iou(item["bbox"], other["bbox"]) > 0.55 or _containment(item["bbox"], other["bbox"]) > 0.75:
+                duplicate = True
+                break
+        if not duplicate:
+            kept.append(item)
+    return kept

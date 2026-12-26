@@ -1,0 +1,874 @@
+# -*- coding: utf-8 -*-
+"""CCTV Radar - FastAPI 服务入口。"""
+from __future__ import annotations
+
+import asyncio
+import base64
+import json
+import logging
+import os
+import socket
+import struct
+import threading
+import time
+from pathlib import Path
+
+import uvicorn
+from fastapi import FastAPI, File, Form, HTTPException, Request, UploadFile, WebSocket, WebSocketDisconnect
+from fastapi.responses import FileResponse, JSONResponse, Response, StreamingResponse
+from fastapi.staticfiles import StaticFiles
+from pydantic import BaseModel
+
+from . import cloud_sync
+from . import depth3d
+from . import direct as direct_mod
+from . import lane3d
+from . import plate as plate_mod
+from . import radar as radar_mod
+from . import radar_adc
+from . import relay as relay_mod
+from .camera_src import camera_source
+from .detector import DET_WEIGHTS
+from .ocr import PLATE_RE
+from .pipeline import Pipeline, get_detector, is_image_path
+from .state import state
+
+logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(name)s: %(message)s")
+log = logging.getLogger("cctv-radar")
+
+# Windows 默认定时器精度约 15ms，会让推流和 sleep 抖动；调到 1ms
+if os.name == "nt":
+    try:
+        import ctypes
+        ctypes.windll.winmm.timeBeginPeriod(1)
+    except Exception:
+        pass
+
+BASE_DIR = Path(__file__).resolve().parent.parent
+UPLOAD_DIR = BASE_DIR / "uploads"
+UPLOAD_DIR.mkdir(exist_ok=True)
+
+VIDEO_EXT = {".mp4", ".avi", ".mov", ".mkv", ".flv", ".ts", ".m4v", ".wmv", ".webm"}
+
+app = FastAPI(title="CCTV Radar")
+app.mount("/static", StaticFiles(directory=BASE_DIR / "static"), name="static")
+
+_pipeline: Pipeline | None = None
+_pipeline_lock = threading.Lock()
+_direct: direct_mod.DirectServer | None = None
+HTTPS_PORT = 0
+
+
+class StartRequest(BaseModel):
+    source_type: str = "file"  # file | rtsp | web | camera
+    path: str = ""
+    conf: float = 0.42
+    quality: str = "4k"  # 4k | 1440p | 1080p
+    passthrough: bool = False  # RTSP 直通：浏览器播原画，前端叠框
+    codec: str = "h264"  # h264（GPU 中继 + 前端叠框）| jpeg（服务端画框）
+
+
+class CorrectRequest(BaseModel):
+    track_id: int
+    text: str
+    color: str = ""
+
+
+class RadarConfigRequest(BaseModel):
+    mode: str | None = None   # off | sim | serial
+    port: str | None = None
+    baud: int | None = None
+
+
+class RadarCalibRequest(BaseModel):
+    pairs: list = []          # [[雷达X, 雷达Y, 画面u, 画面v], ...] 或 dict
+    width: int = 1920
+    height: int = 1080
+
+
+def _normalize_quality(value: str) -> str:
+    text = str(value).lower()
+    if text in ("1080", "1080p"):
+        return "1080p"
+    if text in ("1440", "1440p", "2k"):
+        return "1440p"
+    return "4k"
+
+
+def _start_pipeline(source: str, source_type: str, conf: float, quality: str = "4k",
+                    direct: bool = False, codec: str = "h264"):
+    global _pipeline
+    with _pipeline_lock:
+        if _pipeline is not None and _pipeline.is_alive():
+            _pipeline.stop()
+            # 等旧管线彻底退出：两个管线同时跑会共用一个检测模型，
+            # 互相抢推理锁，检测帧率会掉到个位数（框完全跟不上画面）。
+            _pipeline.join(timeout=10)
+            if _pipeline.is_alive():
+                log.warning("旧管线 10 秒内未退出: %s", type(_pipeline).__name__)
+        # 清掉上一路的画面与编码参数，避免旧帧、旧 SPS 被新会话复用
+        state.reset()
+        camera_source.reset()
+        lane3d.service.reset()   # 新视频源重新学习自动地面标定
+        use_relay = (not direct) and codec == "h264" and source_type != "image" \
+            and relay_mod.available()
+        if use_relay:
+            # GPU 中继：原流透传 + 前端叠框，服务端不画框
+            state.set_status(server_draw=False)
+            _pipeline = relay_mod.RelayPipeline(source, source_type, conf=conf, quality=quality)
+        else:
+            state.set_status(server_draw=True)
+            _pipeline = Pipeline(source, source_type, conf=conf, quality=quality, direct=direct)
+        _pipeline.start()
+        log.info("启动管线: %s (%s)", type(_pipeline).__name__, source)
+
+
+def _start_direct(camera_url: str) -> direct_mod.DirectInfo:
+    """启动 MediaMTX 直通；camera_url 为空则进入等外部推流模式。"""
+    global _direct
+    if not direct_mod.available():
+        raise HTTPException(400, "未找到 MediaMTX，请把 mediamtx.exe 放到 tools/mediamtx/ 目录")
+    # 先停掉旧管线，否则它还连着上一路中继流
+    with _pipeline_lock:
+        if _pipeline is not None and _pipeline.is_alive():
+            _pipeline.stop()
+            _pipeline.join(timeout=3)
+    if _direct is None:
+        _direct = direct_mod.DirectServer()
+    try:
+        return _direct.start(camera_url)
+    except Exception as exc:
+        raise HTTPException(500, f"MediaMTX 启动失败：{exc}")
+
+
+@app.get("/")
+def index():
+    return FileResponse(BASE_DIR / "static" / "index.html")
+
+
+@app.post("/api/start")
+def start(req: StartRequest):
+    source = req.path.strip()
+    if req.source_type == "camera":
+        # 浏览器/手机摄像头：前端抓帧上传，后端只跑检测链路（本地预览 + 前端叠框）
+        if _direct is not None:
+            _direct.stop()
+            state.set_status(direct="", direct_mode="")
+        conf = min(0.9, max(0.1, float(req.conf)))
+        _start_pipeline("camera", "camera", conf, "1080p", direct=True)
+        state.set_status(source="camera", source_type="camera", title="")
+        return {"ok": True, "source": "camera", "source_type": "camera", "codec": "jpeg"}
+
+    if not source and not (req.source_type == "rtsp" and req.passthrough):
+        raise HTTPException(400, "请输入文件路径或 RTSP 地址")
+
+    if req.source_type == "rtsp":
+        if source and not source.lower().startswith(("rtsp://", "http://", "https://")):
+            raise HTTPException(400, "RTSP 地址需以 rtsp:// 开头")
+        source_type = "rtsp"
+    elif req.source_type in ("web", "youtube"):
+        if not source.lower().startswith(("http://", "https://")):
+            raise HTTPException(400, "视频链接需以 http:// 或 https:// 开头")
+        source_type = "web"
+    else:
+        path = Path(source)
+        if not path.exists():
+            raise HTTPException(400, f"文件不存在: {source}")
+        suffix = path.suffix.lower()
+        if suffix not in VIDEO_EXT and suffix not in {".jpg", ".jpeg", ".png", ".bmp", ".webp"}:
+            raise HTTPException(400, f"不支持的文件类型: {suffix}")
+        source_type = "image" if is_image_path(source) else "file"
+
+    conf = min(0.9, max(0.1, float(req.conf)))
+    quality = _normalize_quality(req.quality)
+
+    if source_type == "rtsp" and req.passthrough:
+        info = _start_direct(source)
+        _start_pipeline(info.rtsp_url, "rtsp", conf, quality, direct=True)
+        state.set_status(direct=info.whep_url, direct_mode=info.mode, source=source)
+        return {
+            "ok": True, "source": source, "source_type": "rtsp",
+            "quality": quality, "direct": info.whep_url, "direct_mode": info.mode,
+        }
+
+    if _direct is not None:
+        _direct.stop()
+        state.set_status(direct="", direct_mode="")
+
+    if source_type in ("rtsp", "web"):
+        _start_pipeline(source, source_type, conf, quality, codec=req.codec)
+    else:
+        _start_pipeline(str(Path(source).resolve()), source_type, conf, quality,
+                        codec=req.codec)
+    return {"ok": True, "source": source, "source_type": source_type,
+            "quality": quality, "codec": req.codec}
+
+
+@app.post("/api/upload")
+async def upload(file: UploadFile = File(...), quality: str = Form("4k"),
+                 codec: str = Form("h264")):
+    raw_name = Path(file.filename or "upload.mp4").name
+    suffix = Path(raw_name).suffix.lower()
+    if suffix not in VIDEO_EXT and suffix not in {".jpg", ".jpeg", ".png", ".bmp", ".webp"}:
+        raise HTTPException(400, f"不支持的文件类型: {suffix}")
+
+    safe_name = f"{time.strftime('%Y%m%d_%H%M%S')}_{raw_name}"
+    dest = UPLOAD_DIR / safe_name
+    with dest.open("wb") as f:
+        while chunk := await file.read(1024 * 1024):
+            f.write(chunk)
+
+    source_type = "image" if is_image_path(str(dest)) else "file"
+    _start_pipeline(str(dest), source_type, 0.42, _normalize_quality(quality), codec=codec)
+    return {"ok": True, "source": str(dest), "source_type": source_type}
+
+
+@app.post("/api/camera/frame")
+async def camera_frame(request: Request):
+    """浏览器摄像头单帧上传（JPEG body）：解码后写入最新帧缓冲供 CameraPipeline 分析。"""
+    data = await request.body()
+    if not data or not camera_source.push(data):
+        raise HTTPException(400, "无法解码摄像头帧")
+    return Response(status_code=204, headers={"Cache-Control": "no-store"})
+
+
+@app.post("/api/stop")
+def stop():
+    global _pipeline, _direct
+    with _pipeline_lock:
+        if _pipeline is not None and _pipeline.is_alive():
+            _pipeline.stop()
+            _pipeline.join(timeout=3)
+    if _direct is not None:
+        _direct.stop()
+    camera_source.reset()
+    state.set_status(running=False, message="已停止", direct="", direct_mode="")
+    return {"ok": True}
+
+
+def _model_status() -> dict:
+    """当前在线模型版本信息。
+
+    权重文件本身不带版本号，这里用 sha256 前 12 位当指纹（内容变了指纹就变）；
+    det 取实际加载的 Detector，plate 取当前选中的车牌权重文件。
+    """
+    try:
+        det = get_detector()
+    except Exception as exc:
+        # 边缘盒子首次启动、模型还没从云端下发完成时不要拖垮 /api/status
+        log.info("检测模型尚未就绪: %s", exc)
+        det = None
+    if det is not None:
+        det_path = Path(getattr(det, "model_path", None) or DET_WEIGHTS)
+        try:
+            det_date = time.strftime("%Y-%m-%d", time.localtime(det_path.stat().st_mtime))
+        except OSError:
+            det_date = ""
+        info = {
+            "det_model": det_path.name,
+            "det_model_sha": getattr(det, "weight_sha", ""),
+            "det_model_date": det_date,
+            "det_device": getattr(det, "device_label", ""),
+        }
+    else:
+        from . import detector as det_mod
+        from . import edge_infer
+        env_backend = edge_infer.backend_env("CCTV_DET_BACKEND")
+        if env_backend == "rknn":
+            det_path = det_mod.RKNN_WEIGHTS
+            head = "NPU · " + edge_infer.platform_name().upper()
+        elif env_backend == "onnx":
+            det_path = det_mod.ONNX_WEIGHTS
+            head = "ONNX · CPU"
+        else:
+            det_path = DET_WEIGHTS
+            head = ""
+        info = {
+            "det_model": det_path.name,
+            "det_model_sha": "",
+            "det_model_date": "",
+            "det_device": head,
+        }
+    info.update(plate_mod.model_info())
+    # 当前系统信息：给左侧「当前系统」展示，也便于确认自动判断的平台/后端是否正确
+    try:
+        import platform as _plt
+        from . import edge_infer
+        info["system_os"] = _plt.system() or ""
+        info["system_arch"] = edge_infer.arch_name()
+        if not info.get("platform"):
+            info["platform"] = edge_infer.platform_name()
+        if not info.get("model_backend"):
+            info["model_backend"] = edge_infer.runtime_backend()
+        if not info.get("accelerator"):
+            info["accelerator"] = edge_infer.accelerator_name()
+    except Exception:
+        pass
+    # 云端同步到的版本号 / 日期（服务端没有激活模型时退回本地文件日期）
+    try:
+        cs = cloud_sync.status()
+        info["det_model_version"] = cs.get("det_model_version") or ""
+        info["model_version"] = cs.get("model_version") or ""
+        info["plate_model_version"] = cs.get("plate_model_version") or ""
+        info["det_model_date"] = cs.get("det_model_date") or info.get("det_model_date") or ""
+        info["plate_model_date"] = cs.get("plate_model_date") or info.get("plate_det_date") or ""
+        info["model_date"] = cs.get("model_date") or info.get("plate_rec_date") or ""
+        info["det_update_available"] = bool(cs.get("det_update_available"))
+        info["model_update_available"] = bool(cs.get("model_update_available"))
+        info["plate_update_available"] = bool(cs.get("plate_update_available"))
+        info["cloud_enabled"] = bool(cs.get("enabled"))
+        info["model_backend"] = cs.get("model_backend") or ""
+        info["platform"] = cs.get("platform") or ""
+        info["accelerator"] = cs.get("accelerator") or ""
+    except Exception:
+        pass
+    return info
+
+
+@app.get("/api/status")
+def status():
+    _, _, _, st = state.get()
+    st["server_ts"] = time.time()
+    st["video_codec"] = "h264" if state.h264_cfg else "jpeg"
+    st["jpeg_viewers"], st["h264_viewers"] = state.viewers()
+    st["https_port"] = HTTPS_PORT
+    st.update(_model_status())
+    try:
+        st["radar"] = radar_mod.manager.summary()
+    except Exception:
+        st["radar"] = {"mode": "off", "ok": False, "error": "", "target_count": 0, "calibrated": False}
+    return st
+
+
+@app.get("/api/targets")
+def targets():
+    _, _, items, _ = state.get()
+    return {"targets": items, "count": len(items)}
+
+
+@app.get("/api/roadseg")
+def roadseg_frame():
+    """车道线/可行驶区掩码 + 自动地面标定参数（JSON + base64）。"""
+    da, ll, w, h, ts, calib = state.get_roadseg()
+    if not da or not ll:
+        return Response(status_code=204)
+    return {
+        "ts": round(ts, 3),
+        "width": w,
+        "height": h,
+        "drivable": base64.b64encode(da).decode("ascii"),
+        "lane": base64.b64encode(ll).decode("ascii"),
+        "calib": calib,
+    }
+
+
+@app.get("/api/depth")
+def depth_frame():
+    """3D 道路重建用的度量深度图（uint8 原始字节，224×126，0=无效/天空，1..255 线性映射 0..80m）。"""
+    data, w, h, ts = state.get_depth()
+    if not data:
+        return Response(status_code=204)
+    return Response(
+        content=data,
+        media_type="application/octet-stream",
+        headers={
+            "X-Width": str(w),
+            "X-Height": str(h),
+            "X-Ts": f"{ts:.3f}",
+            "Cache-Control": "no-store",
+        },
+    )
+
+
+@app.get("/api/det_ts")
+def det_ts(frame_ts: float = 0.0):
+    """服务端画框模式：返回与给定视频帧时间戳对应的检测时间戳。"""
+    return {"det_ts": state.det_ts_for(frame_ts)}
+
+
+@app.get("/api/snapshot")
+def snapshot():
+    jpeg, _, _, _st = state.get()
+    if jpeg is not None:
+        return Response(content=jpeg, media_type="image/jpeg",
+                        headers={"Cache-Control": "no-store"})
+    # 没有 JPEG 可给（GPU 中继模式服务端不画框、或尚未开始分析）时返回 204，
+    # 而不是 404：前端兜底轮询据此跳过，不会在控制台刷出红色失败请求。
+    return Response(status_code=204, headers={"Cache-Control": "no-store"})
+
+
+@app.get("/api/plate/{tid}")
+def plate_image(tid: int):
+    """目标卡片里的车牌小图。"""
+    data = state.get_plate_image(tid)
+    if not data:
+        raise HTTPException(404, "暂无车牌图片")
+    return Response(content=data, media_type="image/jpeg",
+                    headers={"Cache-Control": "no-store"})
+
+
+@app.post("/api/plate/correct")
+def plate_correct(req: CorrectRequest):
+    """人工纠正车牌并同步上报云端，作为精准标注样本用于训练。"""
+    text = "".join(req.text.strip().upper().split())
+    if not (len(text) in (7, 8) and PLATE_RE.match(text)):
+        raise HTTPException(400, "车牌格式不合法（省份简称 + 字母 + 4~5 位字母数字）")
+    color = req.color.strip()
+    if color and color not in ("黑色", "蓝色", "绿色", "白色", "黄色"):
+        raise HTTPException(400, "未知车牌颜色")
+    _, _, items, _ = state.get()
+    target = next((t for t in items if t.get("id") == req.track_id), None)
+    image = state.get_plate_image(req.track_id)
+    if not image:
+        raise HTTPException(400, "该目标暂无车牌截图，无法上报")
+    try:
+        sample = cloud_sync.report_correct_sync(
+            image,
+            pred_text=(target or {}).get("plate") or "",
+            pred_conf=float((target or {}).get("plate_conf") or 0.0),
+            pred_color=color,
+            correct_text=text,
+            correct_color=color,
+            track_id=req.track_id,
+        )
+    except Exception as exc:
+        raise HTTPException(502, f"上报云端失败：{exc}")
+    return {"ok": True, "sample_id": sample.get("id"), "text": text}
+
+
+@app.get("/api/radar/status")
+def radar_status():
+    """雷达数据源状态 + 当前目标（供页面显示/标定选点）。"""
+    return radar_mod.manager.status()
+
+
+@app.get("/api/radar/adc")
+def radar_adc_frame():
+    """由当前雷达目标合成的 FMCW 中频 ADC 信号（时域波形 / 距离谱 / 距离-多普勒）。"""
+    return JSONResponse(
+        content=radar_adc.synth_adc(radar_mod.manager.status()),
+        headers={"Cache-Control": "no-store"},
+    )
+
+
+@app.post("/api/radar/config")
+def radar_config(req: RadarConfigRequest):
+    try:
+        return radar_mod.manager.set_config(req.mode, req.port, req.baud)
+    except ValueError as exc:
+        raise HTTPException(400, str(exc))
+
+
+@app.post("/api/radar/calib")
+def radar_calib(req: RadarCalibRequest):
+    """用 雷达地面坐标 ↔ 画面像素 对应点拟合标定（>=4 组）。"""
+    try:
+        return radar_mod.manager.set_calibration(req.pairs, req.width, req.height)
+    except ValueError as exc:
+        raise HTTPException(400, str(exc))
+
+
+@app.delete("/api/radar/calib")
+def radar_calib_clear():
+    return radar_mod.manager.clear_calibration()
+
+
+@app.get("/api/cloud/status")
+def cloud_status():
+    info = cloud_sync.status()
+    info["budget"] = cloud_sync.report_budget()
+    return info
+
+
+@app.post("/api/cloud/sync")
+def cloud_sync_now():
+    """立即检查云端模型更新（下载 + 热加载），用于测试或手动触发。"""
+    if not cloud_sync.enabled():
+        raise HTTPException(400, "未配置云端地址（环境变量 CLOUD_URL）")
+    return cloud_sync.check_model_now()
+
+
+_UPDATE_KINDS = ("det", "pdet", "rec")
+
+
+@app.post("/api/cloud/check")
+def cloud_check(kind: str | None = None):
+    """只检查云端是否有新模型（不下载），刷新页面上的升级图标。"""
+    if not cloud_sync.enabled():
+        raise HTTPException(400, "未配置云端地址（环境变量 CLOUD_URL）")
+    if kind not in (None, "", *_UPDATE_KINDS):
+        raise HTTPException(400, f"未知模型类型: {kind}")
+    return cloud_sync.check_updates_now(kind or None)
+
+
+@app.post("/api/cloud/update")
+def cloud_update(kind: str | None = None):
+    """立即下载并热更新模型（kind 留空则更新全部三类）。"""
+    if not cloud_sync.enabled():
+        raise HTTPException(400, "未配置云端地址（环境变量 CLOUD_URL）")
+    if kind not in (None, "", *_UPDATE_KINDS):
+        raise HTTPException(400, f"未知模型类型: {kind}")
+    return cloud_sync.update_model_now(kind or None)
+
+
+def _make_waiter() -> tuple[asyncio.Event, object]:
+    """创建绑定当前事件循环的唤醒回调，写状态线程用它主动叫醒推送协程。"""
+    loop = asyncio.get_running_loop()
+    ev = asyncio.Event()
+
+    def cb() -> None:
+        try:
+            loop.call_soon_threadsafe(ev.set)
+        except RuntimeError:
+            pass
+
+    return ev, cb
+
+
+async def _wait_wake(ev: asyncio.Event, timeout: float = 1.0) -> None:
+    """等到有新数据被唤醒；超时兜底，避免漏唤醒时连接永久挂起。"""
+    try:
+        await asyncio.wait_for(ev.wait(), timeout=timeout)
+    except asyncio.TimeoutError:
+        pass
+
+
+@app.websocket("/ws/feed")
+async def ws_feed(ws: WebSocket):
+    """低延迟推帧：有新画面就直接推送 JPEG 二进制。"""
+    await ws.accept()
+    state.add_viewer("jpeg", 1)
+    wake, wake_cb = _make_waiter()
+    state.add_waiter("jpeg", wake_cb)
+    last = -1
+    try:
+        while True:
+            wake.clear()
+            with state.lock:
+                seq = state.seq
+                jpeg = state.jpeg
+            if jpeg is None or seq == last:
+                # 被动等新帧：以前 sleep(0.01) 自旋，每个连接每秒 100 次唤醒，
+                # 多个观众时事件循环吃满一个核的 GIL，检测线程被饿死
+                await _wait_wake(wake)
+                continue
+            last = seq
+            await ws.send_bytes(jpeg)
+    except (WebSocketDisconnect, RuntimeError):
+        pass
+    finally:
+        state.remove_waiter("jpeg", wake_cb)
+        state.add_viewer("jpeg", -1)
+
+
+@app.websocket("/ws/stream")
+async def ws_stream(ws: WebSocket):
+    """H.264 通道：先发编码配置，再按顺序推 Annex-B 帧；新连接从关键帧起播。"""
+    await ws.accept()
+    state.add_viewer("h264", 1)
+    wake, wake_cb = _make_waiter()
+    state.add_waiter("h264", wake_cb)
+    try:
+        cfg = None
+        for _ in range(120):  # 最多等 6 秒，拿到第一帧编码结果
+            _, cfg, _ = state.h264_since(0)
+            if cfg:
+                break
+            await asyncio.sleep(0.05)
+        await ws.send_text(json.dumps(cfg or {"codec": ""}, ensure_ascii=False,
+                                      separators=(",", ":")))
+        if not cfg:
+            return
+        last = 0
+        while True:
+            wake.clear()
+            packets, _, _ = state.h264_since(last)
+            if not packets:
+                await _wait_wake(wake)
+                continue
+            # 首帧或落后太多时从关键帧续起，避免参考帧缺失导致花屏
+            if last == 0 or packets[0][0] != last + 1:
+                keys = [p for p in packets if p[3]]
+                if not keys:
+                    await _wait_wake(wake)
+                    continue
+                packets = keys[-1:]
+            for seq, ts, data, _key in packets:
+                last = seq
+                await ws.send_bytes(struct.pack("<d", ts) + data)
+    except (WebSocketDisconnect, RuntimeError):
+        pass
+    finally:
+        state.remove_waiter("h264", wake_cb)
+        state.add_viewer("h264", -1)
+
+
+@app.websocket("/ws/targets")
+async def ws_targets(ws: WebSocket):
+    """直通/中继模式：只推检测坐标（带服务端时间戳），前端按时间对齐叠框。
+
+    GPU 中继时优先推「播放时钟」版本：检测线程已把坐标外推到最近一帧的画面
+    时刻，ts 就是这个画面时刻；前端取最近一条直接画，不用再按 vel 二次平移
+    （多推一段是「框跑到车前面」的主要来源）。没有该版本时退回按被检测帧对齐。
+    """
+    await ws.accept()
+    wake, wake_cb = _make_waiter()
+    state.add_waiter("targets", wake_cb)
+    last = -1
+    last_ts = 0.0
+    sent_ts = 0.0
+    try:
+        while True:
+            wake.clear()
+            with state.lock:
+                relay_clock = bool(state.wall_seq)
+                if relay_clock:
+                    seq = state.wall_seq
+                    ts = state.wall_ts
+                    # 推送频率和码流不同频：一次把这段时间新增的快照都带上，
+                    # 前端按自己正在显示的那一帧挑，才不会停在某个过期的位置
+                    hist = state.wall_history
+                    if not sent_ts:
+                        # 新连接只需要最近 ~1 秒的快照；180 条历史全发会让前端
+                        # detHistory 先塞满一长串陈旧条目，按最近距离挑选时被拖住
+                        sent_ts = ts - 1.0
+                    batch = [(t, items) for t, items in hist if t > sent_ts]
+                else:
+                    seq = state.det_seq
+                    ts = state.det_ts
+                    items = state.targets
+            # 坐标没变但检测时间推进了也要发，前端靠时间戳做对齐
+            if seq == last and ts == last_ts:
+                await _wait_wake(wake)
+                continue
+            last = seq
+            last_ts = ts
+            if relay_clock:
+                if not batch:
+                    await _wait_wake(wake)
+                    continue
+                sent_ts = batch[-1][0]
+                payload = {
+                    "ts": round(sent_ts, 4),
+                    "clock": "relay",
+                    "frames": [[round(t, 4), items] for t, items in batch],
+                }
+            else:
+                payload = {
+                    "ts": round(ts, 4),
+                    "clock": "det",
+                    "targets": [t for t in items if t.get("active")],
+                }
+            await ws.send_text(json.dumps(payload, ensure_ascii=False, separators=(",", ":")))
+    except (WebSocketDisconnect, RuntimeError):
+        pass
+
+
+@app.get("/video_feed")
+def video_feed():
+    def gen():
+        last = -1
+        while True:
+            with state.lock:
+                seq = state.seq
+                jpeg = state.jpeg
+            if jpeg is None or seq == last:
+                time.sleep(0.03)
+                continue
+            last = seq
+            yield (b"--frame\r\nContent-Type: image/jpeg\r\nContent-Length: "
+                   + str(len(jpeg)).encode() + b"\r\n\r\n" + jpeg + b"\r\n")
+
+    return StreamingResponse(gen(), media_type="multipart/x-mixed-replace; boundary=frame")
+
+
+_started_once = False
+
+
+def _lan_ips() -> list[str]:
+    ips = {"127.0.0.1"}
+    try:
+        for info in socket.getaddrinfo(socket.gethostname(), None, socket.AF_INET):
+            ip = info[4][0]
+            if ip and not ip.startswith("127."):
+                ips.add(ip)
+    except Exception:
+        pass
+    try:
+        # 走一次不实际发包的 UDP 路由探测，拿到默认出口网卡地址（多网卡时更准）
+        s = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+        s.connect(("10.255.255.255", 1))
+        ip = s.getsockname()[0]
+        s.close()
+        if ip and not ip.startswith("127."):
+            ips.add(ip)
+    except Exception:
+        pass
+    return sorted(ips)
+
+
+def _ensure_https_cert() -> tuple[Path, Path]:
+    """生成/复用自签名证书（SAN 含 localhost/127.0.0.1/本机局域网 IP）。
+
+    生成时带 CA:TRUE + serverAuth 用途，加入系统受信任根证书后浏览器可免警告访问。
+    """
+    import datetime as dt
+    import ipaddress
+    from cryptography import x509
+    from cryptography.hazmat.primitives import hashes, serialization
+    from cryptography.hazmat.primitives.asymmetric import rsa
+    from cryptography.x509.oid import ExtendedKeyUsageOID, NameOID
+
+    cert_dir = BASE_DIR / "certs"
+    cert_dir.mkdir(exist_ok=True)
+    crt_path = cert_dir / "dev.crt"
+    key_path = cert_dir / "dev.key"
+    ips = _lan_ips()
+    if crt_path.exists() and key_path.exists():
+        try:
+            cert = x509.load_pem_x509_certificate(crt_path.read_bytes())
+            san = cert.extensions.get_extension_for_class(x509.SubjectAlternativeName).value
+            have = {str(ip) for ip in san.get_values_for_type(x509.IPAddress)}
+            if set(ips) <= have:
+                return crt_path, key_path
+        except Exception:
+            pass
+    key = rsa.generate_private_key(public_exponent=65537, key_size=2048)
+    name = x509.Name([x509.NameAttribute(NameOID.COMMON_NAME, "cctv-radar-local")])
+    now = dt.datetime.now(dt.timezone.utc)
+    sans = [x509.DNSName("localhost")]
+    for ip in ips:
+        if not ip.startswith("127."):
+            sans.append(x509.IPAddress(ipaddress.ip_address(ip)))
+    sans.append(x509.IPAddress(ipaddress.ip_address("127.0.0.1")))
+    try:
+        hname = socket.gethostname()
+        if hname and hname.lower() != "localhost":
+            sans.append(x509.DNSName(hname))
+    except Exception:
+        pass
+    cert = (
+        x509.CertificateBuilder()
+        .subject_name(name).issuer_name(name)
+        .public_key(key.public_key())
+        .serial_number(x509.random_serial_number())
+        .not_valid_before(now - dt.timedelta(days=1))
+        .not_valid_after(now + dt.timedelta(days=365))
+        .add_extension(x509.SubjectAlternativeName(sans), critical=False)
+        .add_extension(x509.BasicConstraints(ca=False, path_length=None), critical=True)
+        .add_extension(x509.KeyUsage(
+            digital_signature=True, content_commitment=False, key_encipherment=True,
+            data_encipherment=False, key_agreement=False, key_cert_sign=False,
+            crl_sign=False, encipher_only=False, decipher_only=False,
+        ), critical=True)
+        .add_extension(x509.ExtendedKeyUsage([ExtendedKeyUsageOID.SERVER_AUTH]), critical=False)
+        .add_extension(x509.SubjectKeyIdentifier.from_public_key(key.public_key()), critical=False)
+        .add_extension(x509.AuthorityKeyIdentifier.from_issuer_public_key(key.public_key()), critical=False)
+        .sign(key, hashes.SHA256())
+    )
+    key_path.write_bytes(key.private_bytes(
+        serialization.Encoding.PEM, serialization.PrivateFormat.TraditionalOpenSSL,
+        serialization.NoEncryption()))
+    crt_path.write_bytes(cert.public_bytes(serialization.Encoding.PEM))
+    return crt_path, key_path
+
+
+def _start_http_compat_listener():
+    """主服务以 HTTPS(8443) 运行时，额外开 HTTP 兼容入口（默认 8001）。
+
+    桌面浏览器用 http://localhost:8001/ 属于安全上下文、不需要接受自签名证书；
+    手机仍用 https://<本机IP>:8443/（自签名证书点一次继续访问即可）。
+    """
+    port = int(os.getenv("CCTV_HTTP_COMPAT_PORT", "8001") or 0)
+    if port <= 0:
+        return
+    try:
+        sock = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+        sock.settimeout(0.5)
+        try:
+            if sock.connect_ex(("127.0.0.1", port)) == 0:
+                log.warning("HTTP 兼容端口 %d 已被占用，跳过额外 HTTP 监听", port)
+                return
+        finally:
+            sock.close()
+        cfg = uvicorn.Config(
+            app, host="0.0.0.0", port=port,
+            reload=False, ws_per_message_deflate=False, log_level="warning",
+        )
+        threading.Thread(target=uvicorn.Server(cfg).run, daemon=True, name="http-compat").start()
+        log.info("HTTP 兼容入口：http://localhost:%d/（桌面浏览器无证书警告；手机用 https://<本机IP>:8443/）", port)
+    except Exception as exc:
+        log.warning("HTTP 兼容监听启动失败: %s", exc)
+
+
+def _start_https_listener():
+    """可选 HTTPS 监听（默认 8443，CCTV_HTTPS_PORT=0 可关）：手机浏览器只在 HTTPS/localhost 下给摄像头权限。"""
+    global HTTPS_PORT
+    port = int(os.getenv("CCTV_HTTPS_PORT", "8443") or 0)
+    if port <= 0:
+        return
+    try:
+        crt, key = _ensure_https_cert()
+        cfg = uvicorn.Config(
+            app, host="0.0.0.0", port=port,
+            ssl_certfile=str(crt), ssl_keyfile=str(key),
+            reload=False, ws_per_message_deflate=False, log_level="warning",
+        )
+        srv = uvicorn.Server(cfg)
+        threading.Thread(target=srv.run, daemon=True, name="https").start()
+        HTTPS_PORT = port
+        for ip in _lan_ips():
+            if not ip.startswith("127."):
+                log.info("HTTPS 监听：https://%s:%d/（手机用摄像头请打开此地址，自签名证书点“高级→继续访问”）", ip, port)
+    except Exception as exc:
+        log.warning("HTTPS 监听启动失败（手机浏览器摄像头需要 HTTPS）: %s", exc)
+
+
+@app.on_event("startup")
+def _startup():
+    global _started_once
+    if _started_once:      # HTTPS 监听线程启动同一个 app 的 lifespan 时不要重复初始化
+        return
+    _started_once = True
+    cloud_sync.start()
+    radar_mod.manager.start()
+    _start_https_listener()
+
+
+@app.on_event("shutdown")
+def _shutdown():
+    if not _started_once:
+        return
+    if _pipeline is not None and _pipeline.is_alive():
+        _pipeline.stop()
+    radar_mod.manager.stop()
+
+
+if __name__ == "__main__":
+    # per-message-deflate 会对每帧 JPEG 再做一次压缩，纯属浪费 CPU（JPEG 已不可压），关掉。
+    # 默认直接以 HTTPS 监听 8443（手机浏览器只有 HTTPS/localhost 才能调用摄像头）；
+    # 显式指定其他 PORT（如 PORT=8001）时保持该端口 HTTP + 额外 8443 HTTPS 双监听。
+    port = int(os.getenv("PORT", "8443"))
+    https_port = int(os.getenv("CCTV_HTTPS_PORT", "8443") or 0)
+    ssl_kwargs: dict = {}
+    if port == https_port and port > 0:
+        try:
+            crt, key = _ensure_https_cert()
+            HTTPS_PORT = port
+            os.environ["CCTV_HTTPS_PORT"] = "0"  # 主监听已是 HTTPS，不再重复起 8443 线程
+            ssl_kwargs = {"ssl_certfile": str(crt), "ssl_keyfile": str(key)}
+            _start_http_compat_listener()
+            for ip in _lan_ips():
+                if not ip.startswith("127."):
+                    log.info("服务已以 HTTPS 启动：https://%s:%d/（手机/其他设备用此地址，"
+                             "自签名证书点“高级 → 继续前往”）", ip, port)
+        except Exception as exc:
+            log.warning("HTTPS 证书准备失败，将以 HTTP 启动：%s", exc)
+    uvicorn.run(
+        app,
+        host=os.getenv("HOST", "0.0.0.0"),
+        port=port,
+        reload=False,
+        ws_per_message_deflate=False,
+        **ssl_kwargs,
+    )

@@ -1,0 +1,530 @@
+# -*- coding: utf-8 -*-
+"""轻量 IoU 跟踪器：给目标分配稳定 ID，并缓存车牌结果避免重复 OCR。"""
+from __future__ import annotations
+
+import math
+
+from .detector import CN_NAMES
+
+VEHICLE_CLASSES = {"car", "motorcycle", "bus", "truck", "bicycle"}
+STALE_SEC = 12.0  # 失活轨迹保留时长：够画面里短暂遮挡后重连，又不至于无限堆积
+EXTRAP_MAX_SEC = 0.25  # 单次快照最多外推多久：漏检期间速度沿用旧值，推太久框会飞
+LOST_HIDE_SEC = 1.2  # 超过多久没被检测到就判定「出画/消失」，不再当作活动目标推送
+SPEED_MAX = 1800.0  # 速度估计上限（px/s，1080p 基准）：超过视为误检抖动
+# 小目标（远景小车）漏检后不沿用旧速度长推：像素速度本来就不准，推久了框
+# 会悬在空处。按 1080p 归一化框宽分档给外推上限（秒），超过就停在最后检测位置。
+EXTRAP_CAP_SMALL = (90.0, 0.08)
+EXTRAP_CAP_MID = (160.0, 0.15)
+EXTRAP_CAP_LARGE = (260.0, 0.30)
+LOST_HIDE_SMALL_SEC = 0.6  # 小目标（远景/小框）多久没检测到就失活，不保留 1.2s 的残留框
+
+
+def iou(a, b) -> float:
+    ax, ay, aw, ah = a
+    bx, by, bw, bh = b
+    x1 = max(ax, bx)
+    y1 = max(ay, by)
+    x2 = min(ax + aw, bx + bw)
+    y2 = min(ay + ah, by + bh)
+    iw = max(0.0, x2 - x1)
+    ih = max(0.0, y2 - y1)
+    inter = iw * ih
+    union = aw * ah + bw * bh - inter
+    return inter / union if union > 0 else 0.0
+
+
+# 车辆框相对上次定位车牌时的宽度变化超过这个比例，就重新定位一次车牌：
+# 车辆驶近/驶远时视角会从正后方变成斜后方，车牌在车身框里的相对位置会变，
+# 一直用旧的归一化位置会让黄框飘到车顶/车尾外。
+PLATE_STALE_RATIO = 0.2
+
+
+def plate_stale(track) -> bool:
+    """判断车牌位置是否因车辆框缩放而漂移，需要重新定位。"""
+    ref_w = getattr(track, "plate_ref_w", 0.0)
+    if ref_w <= 0 or not (getattr(track, "plate_bbox", None) or getattr(track, "plate_quad_rel", None)):
+        return False
+    return abs(track.bbox[2] - ref_w) / ref_w > PLATE_STALE_RATIO
+
+
+def project_plate(track) -> None:
+    """把缓存的车牌位置按当前车辆框重新投影。
+
+    车牌位置存的是相对车辆框的归一化坐标（0~1 的 u/v 比例），
+    车辆靠近/远离时检测框会变大变小，车牌在车身上的相对位置不变、
+    尺寸跟着放大缩小；如果只按左上角平移，车一开近车牌框就落到车身外面。
+    """
+    quad_rel = getattr(track, "plate_quad_rel", None)
+    if quad_rel:
+        vx, vy, vw, vh = track.bbox
+        quad = [[vx + u * vw, vy + v * vh] for u, v in quad_rel]
+        track.plate_quad = quad
+        xs = [p[0] for p in quad]
+        ys = [p[1] for p in quad]
+        track.plate_bbox = [min(xs), min(ys), max(xs) - min(xs), max(ys) - min(ys)]
+        return
+    rel = getattr(track, "plate_rel", None)
+    if rel:
+        vx, vy, vw, vh = track.bbox
+        ru, rv, rw, rh = rel
+        track.plate_bbox = [vx + ru * vw, vy + rv * vh, rw * vw, rh * vh]
+
+
+class Track:
+    def __init__(self, tid: int, det: dict, now: float):
+        self.id = tid
+        self.cls = det["cls"]
+        self.label = det["label"]
+        self.conf = det["conf"]
+        # 类别历史：车辆间跨类匹配时，单帧误判（卡车被认成公交车）不能直接改标签。
+        # 记录被确认后每帧的检测类别与置信度，取加权多数票作为显示的类别。
+        # 首帧按置信度给初始票，后续帧每票 1.0、旧票每帧衰减 0.9。
+        self._cls_votes: dict[str, float] = {
+            det["cls"]: max(0.5, float(det.get("conf") or 0.5))
+        } if det.get("cls") else {}
+        self.bbox = list(det["bbox"])
+        self.first_seen = now
+        self.last_seen = now
+        self.hits = 1
+        self.frames = 1
+        self.plate = None
+        self.plate_conf = 0.0
+        self.plate_valid = False
+        self.plate_bbox = None
+        # 车牌相对车辆框的归一化位置 [u, v, w, h]（0~1），车辆框缩放时跟着缩放
+        self.plate_rel = None
+        # 车牌 4 角点相对车辆框的归一化偏移 [[u, v] x 4]，随车辆框缩放
+        self.plate_quad_rel = None
+        self.plate_quad = None
+        self.plate_jpeg = None
+        # 定位到当前车牌位置时的车辆框宽度：车身缩放超过 PLATE_STALE_RATIO
+        # 后需要重新定位车牌，避免归一化位置随视角变化越飘越远
+        self.plate_ref_w = 0.0
+        self.ocr_attempts = 0
+        self.ocr_last = 0.0
+        self.active = True
+        # 是否已过建轨确认（连续命中 confirm_hits 帧），未确认的轨迹不对外输出
+        self.confirmed = False
+        # 目标中心速度（像素/秒）：两帧中心差分 + EMA 平滑，供匹配与外推使用
+        self.vel = [0.0, 0.0]
+        self.vel_ts = now
+        # 最近一帧检测的码流时间戳：检测框 bbox 对应的时刻。匹配与外推都以它
+        # 为基准，不能用墙上时钟（检测耗时会让两者相差一个推理周期）。
+        self.detect_ts = now
+        # 源分辨率相对 1080p 的缩放：box 宽/外推档位都按它归一化，
+        # 4K 源里框和抖动都是 2 倍像素，不能拿 1080p 的阈值直接套
+        self.px_scale = 1.0
+        # 雷达匹配结果（由 app/radar.py 写入）：目标 ID、地面坐标（米）、速度（m/s）
+        self.radar_id = None
+        self.radar_x = 0.0
+        self.radar_y = 0.0
+        self.radar_vx = 0.0
+        self.radar_vy = 0.0
+        self.radar_match_ts = 0.0  # 本次绑定匹配到的时间（码流/检测时刻）
+        self.radar_seen_ts = 0.0   # 雷达目标最后一次上报时刻
+        # 画面接地点反投影得到的地面坐标（米）：已标定时由 app/radar.py 写入，
+        # 没有雷达匹配的普通车辆也能用来驱动 3D 道路模拟
+        self.ground_x = None
+        self.ground_y = None
+        self.ground_ts = 0.0
+
+    def predict_bbox(self, ts: float) -> list[float]:
+        dt = ts - self.detect_ts
+        if dt <= 0 or (self.vel[0] == 0.0 and self.vel[1] == 0.0):
+            return self.bbox
+        dt = min(dt, 1.2)  # 轨迹丢失后限制外推时长，避免框飞走
+        return [
+            self.bbox[0] + self.vel[0] * dt,
+            self.bbox[1] + self.vel[1] * dt,
+            self.bbox[2],
+            self.bbox[3],
+        ]
+
+    # ---------- 检测更新（无卡尔曼） ----------
+    # 最初版本的跟踪算法：框直接跟随检测；中心速度用相邻两次检测的中心差分，
+    # 再做一阶 EMA 平滑；外推时尺寸不变，只按速度平移 bbox 左上角。
+    def update_det(self, det_bbox, ts: float) -> None:
+        """用新检测更新框与速度：两帧中心差分求速度（EMA 平滑），宽高 EMA 平滑。"""
+        old = self.bbox
+        px, py = old[0] + old[2] * 0.5, old[1] + old[3] * 0.5
+        nx, ny = det_bbox[0] + det_bbox[2] * 0.5, det_bbox[1] + det_bbox[3] * 0.5
+        dt = ts - self.vel_ts
+        if dt > 1e-4:
+            vx = max(-SPEED_MAX, min(SPEED_MAX, (nx - px) / dt))
+            vy = max(-SPEED_MAX, min(SPEED_MAX, (ny - py) / dt))
+            if self.hits <= 1:
+                # 第一次有速度时直接取差分，避免从 0 慢慢爬
+                self.vel = [vx, vy]
+            else:
+                self.vel = [self.vel[0] * 0.5 + vx * 0.5, self.vel[1] * 0.5 + vy * 0.5]
+            self.vel_ts = ts
+        # 宽高 EMA：检测有框抖动，平滑后再画框/投影车牌，避免框边缘一跳一跳
+        a = 0.6 if self.hits <= 2 else 0.35
+        w = old[2] * (1 - a) + det_bbox[2] * a
+        h = old[3] * (1 - a) + det_bbox[3] * a
+        self.bbox = [nx - w * 0.5, ny - h * 0.5, max(w, 1.0), max(h, 1.0)]
+
+    def _extrap_cap(self, base: float) -> float:
+        """外推时长上限：小框（远景目标）检测断档时少推或不推。
+
+        远处小车的像素速度/加速度受检测噪声影响很大，断检后继续按旧值外推，
+        框会悬在空处（实测远车框会沿旧加速度向上漂几十像素）。按 1080p 归一化
+        框宽分档收紧外推时长，大车保持调用方给的完整上限。
+        """
+        w_norm = self.bbox[2] / max(self.px_scale, 1e-6)
+        cap = base
+        if w_norm < EXTRAP_CAP_SMALL[0]:
+            cap = EXTRAP_CAP_SMALL[1]
+        elif w_norm < EXTRAP_CAP_MID[0]:
+            cap = EXTRAP_CAP_MID[1]
+        elif w_norm < EXTRAP_CAP_LARGE[0]:
+            cap = EXTRAP_CAP_LARGE[1]
+        return min(base, cap)
+
+    def at(self, ts: float, max_extrap: float = EXTRAP_MAX_SEC) -> tuple[list[float], list | None, list | None]:
+        """车辆框与车牌在时刻 ts 的位置（按中心速度外推）。
+
+        返回 (bbox, plate_bbox, plate_quad)。车牌和车辆用同一个位移外推，
+        画面里两者永远贴在一起；只把车牌按最后一次检测的姿态输出、由前端
+        再平移的话，车辆一加速车牌就会离开车身。
+        """
+        x, y, w, h = self.bbox
+        dx = dy = 0.0
+        # 外推上限：轨迹已失活（超过 LOST_HIDE_SEC/max_lost 没检测到）就不再按速度推了，
+        # 否则车早开走了框还沿着旧速度一路飞（实测出现 x=-3190 的框）。
+        # 每次最多推 max_extrap：漏检期间速度沿用旧值，推久了框会跑到画面外。
+        # 非车辆类（红绿灯/路牌/行人）大多是固定物或慢目标，误检时速度估计会冲到
+        # 上千 px/s，一律不外推，只停在最后一次检测的位置。
+        if ts > self.detect_ts and self.active and self.cls in VEHICLE_CLASSES:
+            cap = self._extrap_cap(max_extrap)
+            b = self.predict_bbox(min(ts, self.detect_ts + cap))
+            dx, dy = b[0] - x, b[1] - y
+        quad_rel = getattr(self, "plate_quad_rel", None)
+        if quad_rel:
+            quad = [[x + dx + u * w, y + dy + v * h] for u, v in quad_rel]
+            plate_quad = [[round(p[0], 1), round(p[1], 1)] for p in quad]
+            xs = [p[0] for p in quad]
+            ys = [p[1] for p in quad]
+            plate_bbox = [round(min(xs), 1), round(min(ys), 1),
+                          round(max(xs) - min(xs), 1), round(max(ys) - min(ys), 1)]
+        else:
+            rel = getattr(self, "plate_rel", None)
+            if rel:
+                ru, rv, rw, rh = rel
+                plate_bbox = [round(x + dx + ru * w, 1), round(y + dy + rv * h, 1),
+                              round(rw * w, 1), round(rh * h, 1)]
+            else:
+                plate_bbox = None
+            plate_quad = None
+        return [round(x + dx, 1), round(y + dy, 1), round(w, 1), round(h, 1)], \
+            plate_bbox, plate_quad
+
+    def snapshot_at(self, ts: float, max_extrap: float = EXTRAP_MAX_SEC) -> tuple[list[float], list | None, list | None]:
+        """按时刻 ts 外推车辆框（兼容旧调用，内部走 at()）。"""
+        return self.at(ts, max_extrap)
+
+    def to_dict(self, now: float, max_extrap: float = EXTRAP_MAX_SEC) -> dict:
+        # 框和车牌都按「now 时刻」外推后的位置输出：车辆和车牌用同一次投影，
+        # 前端不需要再自己按速度平移车牌，避免两边算法不一致导致车牌脱离车身。
+        bbox, plate_bbox, plate_quad = self.at(now, max_extrap)
+        bx, by, bw, bh = bbox
+        out = {
+            "id": self.id,
+            "cls": self.cls,
+            "label": self.label,
+            "conf": self.conf,
+            "bbox": [round(v, 1) for v in bbox],
+            # 已经包含在 bbox 里，保留只为兼容旧前端；
+            # 非车辆类不外推，速度也归零，避免前端按误检抖动再推一次
+            "vel": [round(self.vel[0], 1), round(self.vel[1], 1)]
+                   if self.cls in VEHICLE_CLASSES else [0.0, 0.0],
+            # 真实检测时刻与“检测后经过的秒数”：前端按它隐藏已消失的目标，
+            # 不能只靠 active，否则框会在车辆消失后还停在原地好几百毫秒
+            "seen": round(self.detect_ts, 3),
+            "age": round(max(0.0, now - self.detect_ts), 3),
+            # 中心点必须与外推后的 bbox 同一套坐标：用未外推的 self.bbox 算，
+            # 移动中的车卡片上的「中心」会比实际画出来的框偏移几十像素（上下/左右）
+            "center": [round(bx + bw / 2, 1), round(by + bh / 2, 1)],
+            "plate": self.plate,
+            "plate_conf": self.plate_conf,
+            "plate_bbox": plate_bbox,
+            "plate_quad": plate_quad,
+            "plate_img": bool(self.plate_jpeg),
+            "first_seen": round(self.first_seen, 2),
+            "last_seen": round(self.last_seen, 2),
+            "duration": round(max(0.0, now - self.first_seen), 2),
+            "frames": self.frames,
+            "active": self.active,
+        }
+        # 雷达融合信息：按雷达速度外推到 now，与 bbox 同一时刻
+        if self.radar_id is not None and self.radar_match_ts > 0 \
+                and now - self.radar_match_ts <= 1.5:
+            dt = max(0.0, min(0.5, now - self.radar_match_ts))
+            rx = self.radar_x + self.radar_vx * dt
+            ry = self.radar_y + self.radar_vy * dt
+            out.update({
+                "radar_id": self.radar_id,
+                "radar_x": round(rx, 2),
+                "radar_y": round(ry, 2),
+                "radar_dist": round(math.hypot(rx, ry), 2),
+                "radar_speed": round(self.radar_vx, 2),
+                "radar_vx": round(self.radar_vx, 2),
+                "radar_vy": round(self.radar_vy, 2),
+                "radar_age": round(max(0.0, now - self.radar_seen_ts), 2),
+            })
+        # 画面反投影地面坐标（标定后可用）：3D 模拟据此把车辆放到真实车道上
+        if self.ground_x is not None and self.ground_y is not None \
+                and now - self.ground_ts <= 1.5:
+            out["ground_x"] = round(self.ground_x, 2)
+            out["ground_y"] = round(self.ground_y, 2)
+        return out
+
+
+class Tracker:
+    # max_lost 决定“框还画不画”：丢失目标后框保留一段时间再隐藏，检测断档或
+    # 短暂遮挡时不会闪没。原来 1.2 秒太短——车辆被护栏/前车挡住 1 秒多就会
+    # 失活、ID 换新，车牌结果一起丢；4 秒足够熬过常见遮挡，又不会让死框久留。
+    # 失活轨迹仍保留 STALE_SEC 秒用于重新匹配，不丢车牌缓存。
+    def __init__(self, iou_thr: float = 0.3, max_lost: float = 4.0,
+                 min_vehicle_w: float = 0.0, frame_size: tuple[float, float] | None = None):
+        self.iou_thr = iou_thr
+        self.max_lost = max_lost
+        # 源分辨率 (w, h)：用于判断轨迹是否已驶出画面（出画即失活）
+        self.frame_size = frame_size
+        # ByteTrack 两段匹配阈值：高分/低分分界，以及低分框放宽后的 IoU 门槛
+        self.high_thr = 0.45
+        self.low_iou_thr = 0.15
+        # 建轨门槛：刚出现的检测框要连续 CONFIRM_HITS 帧匹配上才算真目标。
+        # 单帧误检（远景小目标、树影、反光）不再产生一闪而过的 ID，ID 数量
+        # 会明显下降，车牌缓存也不会被噪声轨迹挤掉。
+        self.confirm_hits = 3
+        # 车辆最小宽度（源分辨率像素）：小于它的车不建轨，见 update()
+        self.min_vehicle_w = min_vehicle_w
+        self.tracks: dict[int, Track] = {}
+        self._next_id = 1
+
+    def _px_scale(self) -> float:
+        """源分辨率相对 1080p 的缩放，用于把框宽/外推阈值换算到统一基准。"""
+        if self.frame_size and self.frame_size[0] > 0:
+            return float(self.frame_size[0]) / 1920.0
+        return 1.0
+
+    @staticmethod
+    def _compatible(track, det) -> bool:
+        # 车辆之间允许匹配，避免 car/truck 类别抖动产生重复轨迹
+        return track.cls == det["cls"] or (
+            track.cls in VEHICLE_CLASSES and det["cls"] in VEHICLE_CLASSES
+        )
+
+    def _assign(self, tids, dets, ts: float, thr: float, by_distance: bool = False):
+        """按预测位置给轨迹分配检测（贪心，按 IoU 从高到低或距离从近到远）。"""
+        cands = []
+        for tid in tids:
+            track = self.tracks[tid]
+            pred = track.predict_bbox(ts)
+            for i, det in enumerate(dets):
+                if not self._compatible(track, det):
+                    continue
+                if by_distance:
+                    # IoU 接不上时（车开得快、检测跳帧，两帧位移超过半个车身）
+                    # 退一步用中心距离：只要预测位置够近就认为是同一辆车，
+                    # 否则轨迹会被拆成新 ID，车牌结果一起丢失。
+                    # 门限随「多久没匹配上」放宽：小目标（宽 40px）以 600px/s
+                    # 横穿时，一帧就走出半个车身，固定 0.7 倍宽度接不上。
+                    dcx = det["bbox"][0] + det["bbox"][2] * 0.5 - (pred[0] + pred[2] * 0.5)
+                    dcy = det["bbox"][1] + det["bbox"][3] * 0.5 - (pred[1] + pred[3] * 0.5)
+                    gap = max(0.0, ts - track.detect_ts)
+                    grow = 1.0 + min(gap, 1.0) * 3.0
+                    reach_x = max(pred[2], det["bbox"][2]) * 0.7 * grow
+                    reach_y = max(pred[3], det["bbox"][3]) * 0.7 * grow
+                    if abs(dcx) > reach_x or abs(dcy) > reach_y:
+                        continue
+                    cands.append(((dcx / reach_x) ** 2 + (dcy / reach_y) ** 2, tid, i))
+                else:
+                    score = iou(pred, det["bbox"])
+                    if score >= thr:
+                        cands.append((-score, tid, i))
+        cands.sort(key=lambda c: c[0])
+        used = set()
+        taken_det = set()
+        pairs = []
+        for _, tid, i in cands:
+            if tid in used or i in taken_det:
+                continue
+            used.add(tid)
+            taken_det.add(i)
+            pairs.append((tid, dets[i]))
+        return pairs, used, taken_det
+
+    def update(self, detections: list[dict], now: float, ts: float | None = None) -> list[Track]:
+        ts = now if ts is None else ts
+        # 小目标过滤：远景里十几像素宽的车（车位、交通灯、反光）几乎每帧都换 ID，
+        # 是「ID 每 6 秒全部换新」「框凝固不动」的主要噪声来源。这类目标即使
+        # 检测到也读不出车牌，直接不建轨。阈值按 1080p 校准，高分辨率按宽度比例放大。
+        min_w = self.min_vehicle_w
+        if min_w > 0:
+            detections = [
+                d for d in detections
+                if d.get("cls") not in VEHICLE_CLASSES or d["bbox"][2] >= min_w
+            ]
+        # ByteTrack 两段匹配：先用高分框匹配，剩下的轨迹再用低分框找回。
+        # 车辆被护栏/前车短暂遮挡时框会掉到低分区，直接丢弃会让 ID 断开、
+        # 车牌框频繁消失——把低分框也参与匹配是这一步的关键收益。
+        high = [d for d in detections if float(d.get("conf") or 0.0) >= self.high_thr]
+        low = [d for d in detections if float(d.get("conf") or 0.0) < self.high_thr]
+        det_pairs = []
+
+        active_ids = [tid for tid, t in self.tracks.items() if t.active]
+        lost_ids = [tid for tid, t in self.tracks.items() if not t.active]
+
+        # 1) 活跃轨迹 + 高分检测：IoU
+        pairs, used_t, used_d = self._assign(active_ids, high, ts, self.iou_thr)
+        # 2) 活跃轨迹 + 高分检测：IoU 接不上时按中心距离兜底
+        rest_t = [tid for tid in active_ids if tid not in used_t]
+        rest_d = [i for i in range(len(high)) if i not in used_d]
+        pairs2, used_t2, used_d2 = self._assign(
+            rest_t, [high[i] for i in rest_d], ts, 0.0, by_distance=True
+        )
+        for tid, det in pairs2:
+            used_t.add(tid)
+            pairs.append((tid, det))
+        used_d.update(rest_d[i] for i in used_d2)
+        det_pairs.extend(pairs)
+
+        # 3) 剩余活跃轨迹 + 低分检测：IoU 阈值放宽（低分框本来就不准）
+        rest_t = [tid for tid in active_ids if tid not in used_t]
+        pairs3, used_t3, _ = self._assign(rest_t, low, ts, self.low_iou_thr)
+        used_t.update(used_t3)
+        det_pairs.extend(pairs3)
+
+        # 4) 失活轨迹 + 剩余检测：找回被短暂遮挡/漏检的车，延续原来的车牌
+        rest_d = [d for i, d in enumerate(high) if i not in used_d]
+        rest_t = [tid for tid in lost_ids]
+        if rest_t and rest_d:
+            pairs4, used_t4, _ = self._assign(rest_t, rest_d, ts, self.iou_thr)
+            used_t.update(used_t4)
+            det_pairs.extend(pairs4)
+
+        # 5) 没匹配上的检测：新建轨迹
+        matched_det_ids = {id(det) for _, det in det_pairs}
+        for det in detections:
+            if id(det) in matched_det_ids:
+                continue
+            track = Track(self._next_id, det, now)
+            track.px_scale = self._px_scale()
+            track.detect_ts = ts
+            track.vel_ts = ts
+            # 首帧就当作 1 次命中，连续匹配到 confirm_hits 帧才向外部“报到”
+            track.confirmed = self.confirm_hits <= 1
+            self.tracks[self._next_id] = track
+            self._next_id += 1
+
+        for tid, det in det_pairs:
+            track = self.tracks[tid]
+            # 两帧中心差分求速度（EMA 平滑），框跟随本次检测
+            track.update_det(det["bbox"], ts)
+            # 检测框对应的码流时刻：匹配、外推、前端对齐全部以它为准
+            track.detect_ts = ts
+            # 车牌框按相对位置随车辆框同步移动，避免车走了框还停在识别时的位置
+            project_plate(track)
+            track.conf = det["conf"]
+            # 车辆类别做多帧投票，抑制 YOLO 把卡车/货车在 bus/truck/car 之间来回抖：
+            # 只有新类别累计票数超过当前类别才切换标签，避免单帧误判改标签。
+            cls = det.get("cls")
+            if cls:
+                # 车辆间的 COCO 检测做多帧投票；首帧票已在 Track.__init__ 写入，跳过本帧
+                if (det.get("source") == "coco" and cls in VEHICLE_CLASSES
+                        and track.cls in VEHICLE_CLASSES):
+                    if track.frames > 1:
+                        for c in list(track._cls_votes):
+                            track._cls_votes[c] *= 0.9
+                            if track._cls_votes[c] < 0.05:
+                                del track._cls_votes[c]
+                        track._cls_votes[cls] = track._cls_votes.get(cls, 0.0) + 1.0
+                        best = max(track._cls_votes, key=lambda c: track._cls_votes[c])
+                        if best != track.cls:
+                            track.cls = best
+                            track.label = CN_NAMES.get(best, det.get("label") or best)
+                else:
+                    track.cls = cls
+                    track.label = det["label"]
+            track.last_seen = now
+            track.hits += 1
+            track.frames += 1
+            track.active = True
+            if track.hits >= self.confirm_hits:
+                track.confirmed = True
+
+        # 失活判定必须覆盖所有轨迹（含本帧新建的）：新建轨迹这帧虽未匹配到，
+        # 但 detect_ts = ts，不会误判。用码流时间戳 ts 而非墙钟 now 判断，
+        # 与 kf/外推同一基准；极端情况下（ts 停住）再用墙钟兜底。
+        matched_tids = {tid for tid, _ in det_pairs}
+        for tid, track in self.tracks.items():
+            if tid in matched_tids:
+                continue
+            track.frames += 1
+            # 失活有两个来源：
+            # 1) 超过 max_lost 没检测到（长时间遮挡/消失）；
+            # 2) 超过 LOST_HIDE_SEC 还没再检测到（短暂漏检后丢了）。车辆 1.2 秒在
+            #    画面里能开出几百像素，继续按旧速度外推只会得到画面外的幽灵框
+            #    （实测 traffic light/车被推到 x=-1222、x=3988）。失活后轨迹仍保留
+            #    STALE_SEC 供重新匹配找回车牌，只是不再当活动目标推送/外推。
+            #    用码流时间戳 ts（不是墙钟 now）判断，和 kf/外推同一基准。
+            #    远景小框（宽 < 120，1080p 基准）漏检概率高、估的速度也不准，残留框
+            #    更扎眼，失活时间收紧到 LOST_HIDE_SMALL_SEC。
+            hide_sec = LOST_HIDE_SEC
+            if track.cls in VEHICLE_CLASSES:
+                w_norm = track.bbox[2] / max(track.px_scale, 1e-6)
+                if w_norm < 120.0:
+                    hide_sec = LOST_HIDE_SMALL_SEC
+            if ts - track.detect_ts > hide_sec or now - track.last_seen > self.max_lost:
+                track.active = False
+
+        # 出画失活：最近检测到的中心已经靠近/越过画面边界，且速度指向画外，
+        # 说明目标正在驶离画面。1.2s 的 LOST_HIDE_SEC 对它太长——这段时间里
+        # 即使只外推 0.25s 也会把框推到画面外（实测 id14 car: x 3.4 → -302.8）。
+        # 用最近一次检测的 bbox + vel 判断方向，出画即失活，不再推送/外推。
+        cw = self.frame_size[0] if self.frame_size else 0.0
+        ch = self.frame_size[1] if self.frame_size else 0.0
+        if cw > 0 and ch > 0:
+            for tid, track in self.tracks.items():
+                if not track.active or tid in matched_tids:
+                    continue
+                bx, by, bw, bh = track.bbox
+                cx, cy = bx + bw * 0.5, by + bh * 0.5
+                vx, vy = track.vel
+                if (cx < 0 or cx > cw or cy < 0 or cy > ch) or (
+                    (vx < 0 and cx + vx * EXTRAP_MAX_SEC < 0)
+                    or (vx > 0 and cx + vx * EXTRAP_MAX_SEC > cw)
+                    or (vy < 0 and cy + vy * EXTRAP_MAX_SEC < 0)
+                    or (vy > 0 and cy + vy * EXTRAP_MAX_SEC > ch)
+                ):
+                    track.active = False
+
+        # 失活轨迹不能一直留着：tracks 无限增长会让每帧匹配退化成 O(历史轨迹数)，
+        # 长时间运行后检测帧率被拖垮（表现为框越来越跟不上画面）。
+        stale = [tid for tid, t in self.tracks.items()
+                 if not t.active and (ts - t.detect_ts > STALE_SEC
+                                      or now - t.last_seen > STALE_SEC)]
+        for tid in stale:
+            del self.tracks[tid]
+
+        return [t for t in self.tracks.values() if t.active]
+
+    def vehicles_needing_ocr(self, max_attempts: int = 8, min_good_conf: float = 0.6) -> list[Track]:
+        """待 OCR 的车辆：框大的（离得近）优先，车牌才可能有足够像素。
+
+        已读出车牌但格式不合法或置信度偏低的轨迹继续尝试，后续更清晰的
+        帧用更高置信度的结果覆盖（不做多帧投票）。
+        """
+        items = []
+        for t in self.tracks.values():
+            if not (t.active and t.confirmed and t.cls in VEHICLE_CLASSES):
+                continue
+            # 文字还没读好，或者车身框尺寸变化较大（车牌位置可能已漂移）
+            need_text = (t.ocr_attempts < max_attempts
+                         and (not t.plate or not t.plate_valid or t.plate_conf < min_good_conf))
+            if need_text or plate_stale(t):
+                items.append(t)
+        items.sort(key=lambda t: -(t.bbox[2] * t.bbox[3]))
+        return items

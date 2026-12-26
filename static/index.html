@@ -1,0 +1,240 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+  <meta charset="UTF-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1.0">
+  <title>CCTV Radar · 视频目标识别</title>
+  <link rel="stylesheet" href="/static/style.css?v=23">
+</head>
+<body>
+  <div class="app">
+    <!-- 左侧控制栏 -->
+    <aside class="sidebar">
+      <div class="brand">
+        <div class="logo">
+          <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8">
+            <circle cx="12" cy="12" r="9"></circle>
+            <circle cx="12" cy="12" r="4"></circle>
+            <path d="M12 3v3M12 18v3M3 12h3M18 12h3"></path>
+          </svg>
+        </div>
+        <div>
+          <h1>CCTV Radar</h1>
+          <p>车辆 · 车牌 · 路牌识别</p>
+        </div>
+      </div>
+
+      <div class="section-title">输入源</div>
+      <div class="tabs">
+        <button class="tab active" data-tab="upload" title="上传本地视频或图片">上传</button>
+        <button class="tab" data-tab="camera" title="使用本机/手机摄像头">摄像头</button>
+        <button class="tab" data-tab="path" title="服务器本地文件路径">路径</button>
+        <button class="tab" data-tab="rtsp" title="RTSP 摄像头">RTSP</button>
+        <button class="tab" data-tab="web" title="YouTube 等在线视频链接">网络</button>
+      </div>
+
+      <div class="tab-panel" id="panel-camera">
+        <label class="field-label" for="cameraSelect">选择摄像头</label>
+        <select class="text-input" id="cameraSelect">
+          <option value="">默认摄像头（优先后置）</option>
+        </select>
+        <button class="primary" id="cameraBtn" type="button">开启摄像头分析</button>
+        <button class="primary" id="cameraHttpsBtn" type="button" hidden>打开 HTTPS 页面（开启摄像头）</button>
+        <button class="ghost" id="cameraStopBtn" type="button" hidden disabled>关闭摄像头</button>
+        <p class="hint" id="cameraHint">用手机或电脑打开本页面即可调用设备摄像头：画面本地实时预览，检测/车牌/雷达由后端分析并叠框。手机浏览器需用 HTTPS 或 localhost 访问。</p>
+      </div>
+
+      <div class="tab-panel active" id="panel-upload">
+        <label class="dropzone" id="dropzone">
+          <input type="file" id="fileInput" accept="video/*,image/*" hidden>
+          <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.6">
+            <path d="M12 16V4M12 4l-4 4M12 4l4 4"></path>
+            <path d="M4 16v3a1 1 0 0 0 1 1h14a1 1 0 0 0 1-1v-3"></path>
+          </svg>
+          <span class="dz-main">点击选择或拖入文件</span>
+          <span class="dz-sub">支持 mp4 / avi / mov / jpg / png</span>
+        </label>
+        <button class="primary" id="uploadBtn" disabled>上传并分析</button>
+        <p class="hint" id="uploadName">尚未选择文件</p>
+      </div>
+
+      <div class="tab-panel" id="panel-path">
+        <label class="field-label" for="pathInput">视频/图片绝对路径</label>
+        <input class="text-input" id="pathInput" placeholder="D:\data\traffic.mp4">
+        <button class="primary" id="pathBtn">开始分析</button>
+      </div>
+
+      <div class="tab-panel" id="panel-rtsp">
+        <label class="field-label" for="rtspInput">RTSP 地址</label>
+        <input class="text-input" id="rtspInput" placeholder="rtsp://admin:pass@192.168.1.64:554/Streaming/Channels/101">
+        <label class="check"><input type="checkbox" id="passthroughChk"> 直通模式（原始画质 + 前端叠框）</label>
+        <button class="primary" id="rtspBtn">连接摄像头</button>
+        <p class="hint" id="rtspHint">直通模式由 MediaMTX 零转码转发原画，检测框由前端叠加，约滞后 0.2 秒；摄像头需输出不带 B 帧的 H.264（多数子码流符合），否则 WebRTC 无法播放</p>
+      </div>
+
+      <div class="tab-panel" id="panel-web">
+        <label class="field-label" for="webInput">在线视频链接</label>
+        <input class="text-input" id="webInput" placeholder="https://www.youtube.com/watch?v=...">
+        <button class="primary" id="webBtn">边拉流边分析</button>
+        <p class="hint">直接解析视频流并实时检测，不下载视频文件</p>
+      </div>
+
+      <div class="section-title">运行状态</div>
+      <div class="stats">
+        <div class="stat"><span class="stat-value" id="statFps">0.0</span><span class="stat-label">渲染 FPS</span></div>
+        <div class="stat"><span class="stat-value" id="statRes">--</span><span class="stat-label">分辨率</span></div>
+        <div class="stat"><span class="stat-value" id="statTargets">0</span><span class="stat-label">目标</span></div>
+        <div class="stat"><span class="stat-value" id="statPlates">0</span><span class="stat-label">车牌</span></div>
+      </div>
+
+      <div class="hint" id="modelLine">
+        <div>模型</div>
+        <div>物体检测：<span id="mdlDet">--</span><button class="model-act" data-kind="det" id="mdlDetBtn" type="button" title="检查更新"></button></div>
+        <div>车牌检测：<span id="mdlPlateDet">--</span><button class="model-act" data-kind="pdet" id="mdlPlateDetBtn" type="button" title="检查更新"></button></div>
+        <div>车牌识别：<span id="mdlPlateRec">--</span><button class="model-act" data-kind="rec" id="mdlPlateRecBtn" type="button" title="检查更新"></button></div>
+      </div>
+      <div class="hint" id="systemLine">
+        <div>当前系统</div>
+        <div>系统：<span id="sysOs">--</span> · <span id="sysArch">--</span></div>
+        <div>平台：<span id="sysPlatform">--</span></div>
+        <div>后端：<span id="sysBackend">--</span> · 加速：<span id="sysAccel">--</span></div>
+        <div id="deviceLine">推理设备：--</div>
+      </div>
+
+      <div class="section-title">画质</div>
+      <select class="text-input" id="qualitySelect">
+        <option value="4k">4K 超清（负载较高）</option>
+        <option value="1440p">2K 均衡（更流畅）</option>
+        <option value="1080p">1080p 流畅</option>
+      </select>
+
+      <div class="section-title">图例</div>
+      <div class="legend">
+        <span><i style="background:#00d68f"></i>车辆</span>
+        <span><i style="background:#40c4ff"></i>行人</span>
+        <span><i style="background:#ffaa28"></i>交通标志/路牌</span>
+        <span><i style="background:#ffd000"></i>车牌</span>
+      </div>
+    </aside>
+
+    <!-- 中间画面 -->
+    <main class="main">
+      <header class="topbar">
+        <div class="source-info">
+          <span class="live-dot" id="liveDot"></span>
+          <span id="sourceName">未连接</span>
+        </div>
+        <div class="top-actions">
+          <span class="badge" id="modeBadge">IDLE</span>
+          <button class="ghost" id="fsBtn">全屏</button>
+          <button class="ghost" id="stopBtn" disabled>停止</button>
+        </div>
+      </header>
+
+      <div class="stage" id="stage">
+        <video id="video" muted playsinline></video>
+        <canvas id="overlay"></canvas>
+        <canvas id="feed"></canvas>
+        <div class="empty" id="emptyState">
+          <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.4">
+            <rect x="2.5" y="5" width="14" height="14" rx="2"></rect>
+            <path d="M16.5 10.5l5-3v9l-5-3"></path>
+          </svg>
+          <p class="empty-title">等待视频输入</p>
+          <p class="empty-sub">上传视频/图片，使用本机/手机摄像头，或填写本地路径、RTSP、在线视频链接开始实时分析</p>
+        </div>
+      </div>
+
+      <footer class="statusbar">
+        <span id="statusMsg">等待输入源</span>
+        <span class="status-right">
+          <span>检测 <b id="detectFps">0</b> FPS</span>
+          <span class="sep">/</span>
+          <span>显示 <b id="displayFps">0</b> FPS</span>
+          <span class="sep">/</span>
+          <span id="statusTime">00:00</span>
+          <span class="sep">/</span>
+          <span id="statusElapsed">0s</span>
+        </span>
+      </footer>
+    </main>
+
+    <!-- 右侧：雷达 ADC 信号 + 目标列表 -->
+    <aside class="targets">
+      <section class="radar-adc">
+        <header class="radar-adc-head">
+          <div>
+            <h2>雷达 ADC 信号</h2>
+            <p id="radarAdcSub">目标回波合成 · 时域波形 / 距离谱 / 距离-多普勒</p>
+          </div>
+          <span class="count-pill" id="radarAdcCount">0</span>
+        </header>
+        <div class="radar-adc-view" id="radarAdcView">
+          <canvas id="radarAdcCanvas"></canvas>
+          <div class="radar-adc-hud" id="radarAdcHud">等待雷达数据…</div>
+        </div>
+      </section>
+
+      <header class="targets-head">
+        <div>
+          <h2>检测目标</h2>
+          <p id="targetSub">实时坐标与识别结果</p>
+        </div>
+        <span class="count-pill" id="targetCount">0</span>
+      </header>
+
+      <div class="filters">
+        <button class="filter active" data-filter="all">全部</button>
+        <button class="filter" data-filter="vehicle">车辆</button>
+        <button class="filter" data-filter="person">行人</button>
+        <button class="filter" data-filter="sign">标志</button>
+      </div>
+
+      <div class="target-list" id="targetList">
+        <div class="list-empty">暂无目标</div>
+      </div>
+    </aside>
+  </div>
+
+  <!-- 雷达-摄像头标定弹窗 -->
+  <div class="modal" id="radarCalibModal" hidden>
+    <div class="modal-card">
+      <header class="modal-head">
+        <div>
+          <h3>雷达 - 摄像头标定</h3>
+          <p class="hint">右侧雷达目标和画面里的车辆框按“距离由近到远”编号（画面越靠下越近，编号相同通常是同一辆车）。点「冻结画面」后可直接「按编号配对」；也可选中右侧目标，再点画面中该车底部中点。至少 4 组后「拟合标定」。</p>
+        </div>
+        <button class="ghost" id="radarCalibClose" type="button">关闭</button>
+      </header>
+      <div class="modal-body">
+        <div class="calib-view">
+          <canvas id="radarCalibCanvas"></canvas>
+          <div class="calib-empty hint" id="radarCalibEmpty">当前没有可用画面，请先连接摄像头</div>
+        </div>
+        <aside class="calib-side">
+          <div class="calib-block">
+            <div class="calib-title">当前雷达目标</div>
+            <div id="radarCalibTargets" class="calib-targets"><div class="hint">等待雷达数据…</div></div>
+          </div>
+          <div class="calib-block">
+            <div class="calib-title">已配对 <b id="radarPairCount">0</b> 组</div>
+            <div id="radarPairList" class="calib-pairs"></div>
+          </div>
+          <div class="calib-buttons">
+            <button class="ghost" id="radarCalibFreeze" type="button">冻结画面</button>
+            <button class="primary" id="radarCalibAutoPair" type="button">按编号配对</button>
+            <button class="primary" id="radarCalibFit" type="button">拟合标定</button>
+            <button class="ghost" id="radarCalibReset" type="button">清空配对</button>
+            <button class="ghost" id="radarCalibDelete" type="button">清除标定</button>
+          </div>
+          <p class="hint" id="radarCalibMsg"></p>
+        </aside>
+      </div>
+    </div>
+  </div>
+
+  <div class="toast" id="toast"></div>
+  <script src="/static/app.js?v=60"></script>
+  <script src="/static/radar_adc.js?v=3"></script>
+</body>
+</html>

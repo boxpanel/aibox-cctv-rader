@@ -1,0 +1,742 @@
+# -*- coding: utf-8 -*-
+"""视频分析管线：采集、检测、绘制编码、车牌 OCR 各自独立线程，互不阻塞。
+
+线程模型：
+- 采集线程（Pipeline 本身）：读流/解码，按源帧率节流，投递最新帧
+- 检测线程：YOLO 推理 + 轨迹跟踪，只处理最新帧，落后时自动跳帧
+- 渲染线程：画框 + 缩放到显示宽度 + JPEG 编码，始终用最新检测结果
+- OCR 线程：车牌识别，独立队列
+
+显示端把标注帧压成 JPEG 经 WebSocket 推送，浏览器用 WebCodecs 异步解码后送进 <video> 播放，
+不依赖任何外部转码进程；4K 的帧率上限来自 4K 视频解码本身（约 30fps）。
+"""
+from __future__ import annotations
+
+import logging
+import os
+import queue
+import threading
+import time
+from pathlib import Path
+
+import cv2
+
+from . import cloud_sync
+from . import radar as radar_mod
+from .camera_src import camera_source
+from .detector import DET_WEIGHTS, Detector
+from .drawing import draw_annotations
+from . import encoder as encoder_mod
+from .ocr import extract_region, read_plate, read_plate_crop, warmup
+from .state import state
+from .timing import SegmentTimer
+from .tracker import Tracker, plate_stale, project_plate
+
+log = logging.getLogger(__name__)
+_timer_plate = SegmentTimer("OCR线程")
+_timer_detect = SegmentTimer("检测管线")
+
+IMAGE_EXT = {".jpg", ".jpeg", ".png", ".bmp", ".webp"}
+
+PLATE_GOOD_CONF = 0.6  # 合法车牌达到该置信度后不再重复识别
+PLATE_UPLOAD_CONF = 0.9  # 识别置信度低于该值的车牌结果作为难例上传云端
+
+_detector: Detector | None = None
+_detector_lock = threading.Lock()
+
+
+def get_detector() -> Detector:
+    global _detector
+    if _detector is None:
+        with _detector_lock:
+            if _detector is None:
+                _detector = Detector()
+    return _detector
+
+
+def reload_detector(weights_path: str | Path | None = None) -> bool:
+    """热替换检测模型（云端下发后调用），失败保留旧模型。"""
+    return get_detector().reload_model(weights_path or DET_WEIGHTS)
+
+
+def _plate_rel_from(bbox, quad, ref_bbox):
+    """把「取图那一帧」的车牌框换算成相对车辆框的归一化位置 {quad_rel, rel}。
+
+    存归一化比例而不是像素偏移：车辆开近/开远时检测框会缩放，只有按比例
+    投影，车牌框才会一直贴在车身上；用固定像素偏移的话，车一靠近框就歪到车外。
+    ref_bbox 必须是同一帧的车辆框，否则车辆移动后算出的比例本身就是错的。
+    车牌中心落到车身框外（比例超出 [0,1]）说明车辆框被画面边界裁过，比例不可信，
+    返回 None 让调用方跳过，避免把车牌钉到车身外。
+    """
+    vx, vy, vw, vh = (float(v) for v in ref_bbox)
+    if vw <= 0 or vh <= 0:
+        return None
+    # 车辆框被画面边界裁过时，用可见部分占真实尺寸的比例反推真实框，再做归一化
+    vx, vy, vw, vh = _uncrop_bbox(vx, vy, vw, vh)
+    quad_rel = None
+    if quad and len(quad) == 4:
+        quad_rel = [[(float(p[0]) - vx) / vw, (float(p[1]) - vy) / vh] for p in quad]
+        cu = sum(p[0] for p in quad_rel) / 4
+        cv = sum(p[1] for p in quad_rel) / 4
+        if not (0.0 <= cu <= 1.0 and 0.0 <= cv <= 1.0):
+            return None
+        xs = [float(p[0]) for p in quad]
+        ys = [float(p[1]) for p in quad]
+        # 角点和矩形框始终一起给出：hint 复用与画框都依赖矩形偏移
+        bbox = [min(xs), min(ys), max(xs) - min(xs), max(ys) - min(ys)]
+    if not bbox:
+        return {"quad_rel": quad_rel, "rel": None}
+    px, py, pw, ph = (float(v) for v in bbox)
+    ru, rv = (px + pw * 0.5 - vx) / vw, (py + ph * 0.5 - vy) / vh
+    if not (0.0 <= ru <= 1.0 and 0.0 <= rv <= 1.0):
+        return None
+    return {
+        "quad_rel": quad_rel,
+        "rel": [(px - vx) / vw, (py - vy) / vh, pw / vw, ph / vh],
+    }
+
+
+# 框贴到边界时，可见外接框大约只保住了物体面积的这个比例。
+# 0.7 对应「行驶中的车多半只在水平方向露出一部分」；只用来估计被裁掉多少，
+# 后续都会被归一化比例吸收，不需要精确。
+_CROP_VISIBLE_RATIO = 0.7
+
+
+def _uncrop_bbox(x, y, w, h, margin=2.0):
+    """把贴到画面边界的检测框还原成「完整车身」的估计框。
+
+    检测框贴边意味着目标有一截在画外，框只框住了可见部分。若直接按可见框算
+    车牌归一化比例，比例会整体偏大：实测一辆车驶出右侧时 u 从 0.70 跳到 0.97，
+    车牌框被顶到画面最右缘，车再回画内又跳回 0.70，画面里就是车牌框忽左忽右。
+    这里按面积比例估计每条贴边被裁掉的长度，把框补回完整尺寸后再算比例。
+    """
+    W, H = state.status.get("width", 0), state.status.get("height", 0)
+    if W <= 0 or H <= 0:
+        return x, y, w, h
+    grow = 1.0 / _CROP_VISIBLE_RATIO - 1.0
+    if x <= margin:
+        x, w = x - w * grow, w * (1.0 + grow)
+    elif x + w >= W - margin:
+        w = w * (1.0 + grow)
+    if y <= margin:
+        y, h = y - h * grow, h * (1.0 + grow)
+    elif y + h >= H - margin:
+        h = h * (1.0 + grow)
+    return x, y, w, h
+
+
+def _set_plate_bbox(track, bbox, ref_bbox=None, quad=None, rel_info=None) -> None:
+    """记录车牌框（整帧坐标），同时缓存相对车辆框的偏移供重试复用和跟踪投影。
+
+    bbox/quad 来自 OCR 取图那一帧，因此偏移必须用同一帧的车辆框 ref_bbox 计算；
+    若用当前 track.bbox，OCR 耗时期间车辆已移动，车牌框会整体偏后跟不上车。
+    有 4 角点时保存角点相对车辆框左上角的偏移，后续随车辆框整体平移；
+    不保存相对宽高的比例——车辆靠近/远离时检测框会缩放，按比例投影会把
+    车牌框拉扁、扭曲，看起来像框定在原地。
+    rel_info 为 OCR 线程预先换算好的偏移，避免在结果返回时再用已过期的车辆框重算。
+    """
+    if not bbox and not quad:
+        return
+    vx, vy, vw, vh = ref_bbox if ref_bbox is not None else track.bbox
+    if vw <= 0 or vh <= 0:
+        return
+    # 车辆框贴到画面边界时，目标有一截在画外，检测框只框住了可见部分。
+    # _plate_rel_from 内部会先把贴边框还原成完整车身再算比例，这里不用再特殊处理，
+    # 否则会把「车刚好压在画面边缘」时有效的新结果白白丢掉。
+    info = rel_info or _plate_rel_from(bbox, quad, (vx, vy, vw, vh))
+    if info is None:
+        return
+    track.plate_quad_rel = info.get("quad_rel")
+    track.plate_rel = info.get("rel")
+    # 记下定位时车辆框宽度：车身框缩放超过阈值后车辆视角已变，
+    # 归一化位置不再准确，需要重新定位（见 tracker.plate_stale）
+    track.plate_ref_w = float(vw)
+    # 立即按当前车辆框投影，避免结果落地瞬间还在旧位置
+    project_plate(track)
+
+
+def plate_hint_bbox(track):
+    """按当前车辆框 + 归一化位置还原车牌框（整帧坐标）；没有定位记录时返回 None。"""
+    rel = getattr(track, "plate_rel", None)
+    if not rel:
+        return None
+    vx, vy, vw, vh = track.bbox
+    ru, rv, rw, rh = rel
+    return [vx + ru * vw, vy + rv * vh, rw * vw, rh * vh]
+
+
+def plate_hint(track):
+    """按当前车辆框还原车牌提示：带 4 角点时返回 {bbox, quad}，否则只返回 bbox。"""
+    # 先用当前车辆框重建一次角点，保证 hint 和 bbox 是同一时刻的位置
+    project_plate(track)
+    bbox = plate_hint_bbox(track)
+    if bbox is None:
+        return None
+    quad = getattr(track, "plate_quad", None)
+    if quad:
+        return {"bbox": bbox, "quad": [list(p) for p in quad]}
+    return bbox
+
+
+def apply_plate_result(track, result, ref_bbox=None) -> None:
+    """保守择优：合法结果覆盖不合法结果，同类结果只接受置信度更高的。
+
+    不做多帧投票；第一次读出的结果可以后续被更清晰帧的结果覆盖。
+    ref_bbox 为 OCR 取图那一帧的车辆框，用于准确换算车牌相对位置。
+    """
+    if not result:
+        return
+    text = result.get("text") or ""
+    rel_info = result.get("_rel")
+    # 位置与文字解耦：只要这一轮在最新画面上定位到了车牌，就刷新相对位置。
+    # 以前只有文字置信度更高才更新、读不出文字就只在首次记录，车辆驶近/驶远
+    # 视角一变，旧位置就一直留在原地，黄框会飘到车顶或车尾外。
+    loc_bbox, loc_quad = result.get("bbox"), result.get("quad")
+    if (loc_bbox or loc_quad) and not result.get("from_hint"):
+        # 读不出文字时只有定位置信度够高才接受，挡掉护栏/反光上的低分误定位
+        det_conf = result.get("det_conf")
+        if text or det_conf is None or float(det_conf) >= 0.3:
+            _set_plate_bbox(track, loc_bbox, ref_bbox, loc_quad, rel_info)
+    if not text:
+        return
+    conf = float(result.get("conf") or 0.0)
+    valid = bool(result.get("valid"))
+    old_valid = bool(track.plate_valid)
+    old_conf = float(track.plate_conf or 0.0)
+    better = (valid and not old_valid) or (
+        valid == old_valid and (track.plate is None or conf > old_conf + 0.02)
+    )
+    if not better:
+        return
+    track.plate = text
+    track.plate_conf = conf
+    track.plate_valid = valid
+    jpeg = result.get("image") or b""
+    if jpeg:
+        track.plate_jpeg = jpeg
+        state.set_plate_image(track.id, jpeg)
+
+
+class PlateWorker(threading.Thread):
+    """独立线程做车牌 OCR，避免阻塞检测主循环造成卡顿。"""
+
+    def __init__(self):
+        super().__init__(daemon=True, name="plate-ocr")
+        self._queue: queue.Queue = queue.Queue(maxsize=12)
+        self._pending: set[int] = set()
+        self._lock = threading.Lock()
+        self._stop = threading.Event()
+
+    def submit(self, track, crop, offset, hint=None) -> None:
+        with self._lock:
+            if track.id in self._pending:
+                return
+            self._pending.add(track.id)
+        # 记录取图时刻的车辆框：OCR 期间车辆还会移动，车牌相对位置必须以这一帧为准
+        ref_bbox = list(track.bbox)
+        # hint 是“取图这一帧”的车牌框，换算成相对车辆框的偏移；
+        # 结果返回时车辆早已开走，不能再按旧偏移直接落到整帧坐标上
+        hint_rel = None
+        if isinstance(hint, dict):
+            hint_bbox, hint_quad = hint.get("bbox"), hint.get("quad")
+        else:
+            hint_bbox, hint_quad = hint, None
+        if hint_bbox:
+            hint_rel = _plate_rel_from(hint_bbox, hint_quad, ref_bbox)
+        try:
+            self._queue.put_nowait((track, crop, offset, hint, ref_bbox, hint_rel))
+        except queue.Full:
+            with self._lock:
+                self._pending.discard(track.id)
+            # OCR 跟不上时任务会被丢弃，多次丢弃会表现为「车牌一直读不出」
+            log.debug("车牌 OCR 队列已满，跳过 #%d", track.id)
+
+    def stop(self):
+        self._stop.set()
+
+    def run(self):
+        while not self._stop.is_set():
+            try:
+                track, crop, offset, hint, ref_bbox, hint_rel = self._queue.get(timeout=0.5)
+            except queue.Empty:
+                continue
+            try:
+                need_text = not (track.plate_valid and track.plate_conf >= PLATE_GOOD_CONF)
+                # 文字已经够好但车身框尺寸变了很多（hint=None，车牌位置可能漂移）时，
+                # 仍要做一次重新定位来刷新黄框位置
+                if need_text or hint is None:
+                    prev_plate = track.plate
+                    t0 = time.perf_counter()
+                    result = read_plate_crop(crop, offset, hint=hint)
+                    _timer_plate.add("识别", time.perf_counter() - t0)
+                    track.ocr_attempts += 1
+                    # 结果坐标属于取图那一帧：统一换算成相对车辆框的偏移，
+                    # 由 _set_plate_bbox 按车辆当前位置投影，否则车牌框会留在原地不跟车
+                    if result:
+                        quad = result.get("quad")
+                        bbox = result.get("bbox")
+                        if quad and len(quad) == 4:
+                            rel = _plate_rel_from(bbox, quad, ref_bbox)
+                        elif bbox:
+                            rel = _plate_rel_from(bbox, None, ref_bbox)
+                        else:
+                            rel = None
+                        result["_rel"] = rel
+                    apply_plate_result(track, result, ref_bbox)
+                    t0 = time.perf_counter()
+                    try:
+                        cloud_sync.report_result(
+                            track, result, prev_plate=prev_plate, good_conf=PLATE_UPLOAD_CONF
+                        )
+                    except Exception:
+                        pass
+                    _timer_plate.add("上报结果", time.perf_counter() - t0)
+                    t0 = time.perf_counter()
+                    try:
+                        from . import plate as plate_mod
+                        weak = plate_mod.get_last_weak()
+                        located, decoded = plate_mod.get_last_status()
+                        cloud_sync.report_plate_detections(
+                            crop, weak, located=located, decoded=decoded,
+                            conf=float(track.plate_conf or 0.0),
+                        )
+                    except Exception:
+                        pass
+                    _timer_plate.add("上报弱检出", time.perf_counter() - t0)
+            except Exception as exc:
+                log.warning("车牌识别失败 #%d: %s", track.id, exc)
+            finally:
+                with self._lock:
+                    self._pending.discard(track.id)
+            self._stop.wait(0.05)
+
+
+class Pipeline(threading.Thread):
+    def __init__(self, source: str, source_type: str, conf: float = 0.35,
+                 quality: str = "4k", direct: bool = False):
+        super().__init__(daemon=True, name="pipeline")
+        self.source = source
+        self.source_type = source_type  # file | rtsp | web | image
+        self.conf = conf
+        self.quality = quality
+        self.direct = direct  # 直通模式：浏览器直接播原画，这里只做检测和坐标推送
+        self.max_width = {"4k": 3840, "1440p": 2560}.get(quality, 1920)
+        self.stop_event = threading.Event()
+        self._final_message = "已停止"
+        self._start_ts = 0.0
+
+        self._plate_worker = PlateWorker()
+        self._plate_worker.start()
+
+        # 采集 -> 检测：单帧最新值（检测落后时自然跳到最新帧）
+        self._frame_cond = threading.Condition()
+        self._detect_frame = None
+        self._detect_seq = 0
+        # 采集 -> 渲染：只留 1 帧，渲染忙则丢弃旧帧，避免延迟堆积
+        self._render_queue: queue.Queue = queue.Queue(maxsize=1)
+        # 检测 -> 渲染：最新检测结果
+        self._result_lock = threading.Lock()
+        self._latest_tracks: list = []
+        self._latest_targets: list = []
+        # 当前渲染帧所画检测结果对应的检测时刻，供前端把叠框对齐到播放帧
+        self._latest_targets_ts = 0.0
+        self._detect_fps = 0.0
+        self._detect_thread: threading.Thread | None = None
+        self._render_thread: threading.Thread | None = None
+        # 源分辨率（检测、标注、坐标都按它算）
+        self._src_w = 0
+        self._src_h = 0
+        # H.264 编码器（按需创建；不可用时退回 JPEG 通道）
+        self._h264 = None
+        self._h264_failed = False
+
+    def stop(self):
+        self.stop_event.set()
+        self._plate_worker.stop()
+
+    # ---------- 主流程 ----------
+    def run(self):
+        self._start_ts = time.time()
+        state.set_status(
+            running=True, source=self.source, source_type=self.source_type,
+            message="模型加载中...", error="", fps=0.0, detect_fps=0.0,
+            started_at=self._start_ts, elapsed=0.0,
+        )
+        cap = None
+        try:
+            detector = get_detector()
+            state.set_status(device=getattr(detector, "device_label", ""))
+            state.set_status(message="模型加载中...")
+            warmup(block=True)
+            state.set_status(message="正在分析")
+
+            if self.source_type == "image":
+                frame = cv2.imread(self.source)
+                if frame is None:
+                    raise RuntimeError("无法读取图片文件")
+                state.set_status(message="正在分析")
+                self._run_image(detector, frame, self._start_ts)
+                self._final_message = "图片分析完成"
+                return
+
+            if self.source_type == "camera":
+                # 浏览器摄像头：前端本地预览并上传 JPEG 帧，这里只跑检测/跟踪/车牌/雷达
+                state.set_status(message="等待摄像头画面…")
+                self._detect_thread = threading.Thread(
+                    target=self._detect_loop, args=(detector,), daemon=True, name="detect")
+                self._detect_thread.start()
+                self._camera_loop()
+                self._final_message = "摄像头已停止"
+                return
+
+            state.set_status(message="正在分析")
+            # 统一走重试：网络流首次连接经常因为延迟/握手慢直接失败，
+            # 只尝试一次会让管线直接退出，页面上什么都不显示
+            cap = self._open_retry(self.source, 20.0, self.source_type == "rtsp")
+
+            if cap is not None and cap.isOpened():
+                cap.set(cv2.CAP_PROP_BUFFERSIZE, 1)
+            if cap is None or not cap.isOpened():
+                raise RuntimeError("无法打开视频源，请检查路径、RTSP 地址或网络视频链接")
+
+            state.set_status(message="正在分析")
+            self._detect_thread = threading.Thread(
+                target=self._detect_loop, args=(detector,), daemon=True, name="detect")
+            self._detect_thread.start()
+            # 直通模式下浏览器播的是原画，服务端不画框、不编码，渲染线程不需要
+            if not self.direct:
+                self._render_thread = threading.Thread(
+                    target=self._render_loop, daemon=True, name="render")
+                self._render_thread.start()
+
+            self._capture_loop(cap)
+            self._final_message = "视频分析完成"
+        except Exception as exc:
+            log.exception("分析管线异常")
+            state.set_status(message="分析异常", error=str(exc))
+            self._final_message = "分析异常"
+        finally:
+            self.stop_event.set()
+            self._plate_worker.stop()
+            for thread in (self._detect_thread, self._render_thread):
+                if thread is not None and thread.is_alive():
+                    thread.join(timeout=2)
+            if cap is not None:
+                cap.release()
+            state.set_status(
+                running=False,
+                message=self._final_message,
+                elapsed=round(time.time() - self._start_ts, 1),
+            )
+
+    # ---------- 采集线程 ----------
+    def _capture_loop(self, cap):
+        src_fps = cap.get(cv2.CAP_PROP_FPS)
+        if not (5 <= src_fps <= 61):
+            src_fps = 30
+        frame_budget = 1.0 / src_fps
+        seq = 0
+
+        while not self.stop_event.is_set():
+            frame_start = time.time()
+            ok, frame = cap.read()
+            if not ok:
+                if self.direct:
+                    # 直通模式下推流/摄像头可能断开，一直等到恢复（stop 会中断）
+                    state.set_status(message="视频流中断，正在重连...")
+                    cap.release()
+                    cap = self._open_retry(self.source, None)
+                    if cap is None:
+                        raise RuntimeError("视频流中断")
+                    state.set_status(message="正在分析")
+                    continue
+                if self.source_type in ("rtsp", "web"):
+                    raise RuntimeError("视频流中断")
+                break
+
+            frame = self._fit(frame)
+            seq += 1
+
+            # 给检测线程最新帧（不等待，检测忙就直接覆盖）
+            with self._frame_cond:
+                self._detect_frame = frame
+                self._detect_seq = seq
+                self._frame_cond.notify()
+
+            # 渲染线程要原地画框，必须给独占副本
+            self._src_w, self._src_h = frame.shape[1], frame.shape[0]
+            if not self._render_queue.full():
+                try:
+                    self._render_queue.put_nowait(frame.copy())
+                except queue.Full:
+                    pass
+
+            # 处理快于实时时按源帧率节流，避免视频“快进”
+            wait = frame_budget - (time.time() - frame_start)
+            if wait > 0:
+                time.sleep(wait)
+
+    # ---------- 浏览器摄像头采集 ----------
+    def _camera_loop(self):
+        """等待前端上传的摄像头帧，有新帧就交给检测线程（不编码、不推流）。"""
+        seq = 0
+        waiting = True
+        still_since = time.time()
+        while not self.stop_event.is_set():
+            got = camera_source.wait_frame(seq, self.stop_event, 0.2)
+            if got is None:
+                if not waiting and time.time() - still_since > 1.5:
+                    waiting = True
+                    state.set_status(message="等待摄像头画面…")
+                continue
+            seq, frame, _ts = got
+            if waiting:
+                waiting = False
+                state.set_status(message="正在分析")
+            still_since = time.time()
+            frame = self._fit(frame)
+            self._src_w, self._src_h = frame.shape[1], frame.shape[0]
+            with self._frame_cond:
+                self._detect_frame = frame
+                self._detect_seq += 1
+                self._frame_cond.notify()
+
+    # ---------- 检测线程 ----------
+    def _detect_loop(self, detector: Detector):
+        tracker = Tracker()
+        # 模拟雷达（同协议）跟随画面车辆：活动车辆轨迹 + 检测器弱检出车辆
+        radar_mod.manager.set_live_provider(
+            radar_mod.make_track_provider(tracker, lambda: detector.last_weak))
+        last_seq = 0
+        fps = 0.0
+        last_ts = time.time()
+
+        while not self.stop_event.is_set():
+            with self._frame_cond:
+                if self._detect_seq == last_seq:
+                    self._frame_cond.wait(0.1)
+                    continue
+                frame = self._detect_frame
+                last_seq = self._detect_seq
+
+            now = time.time()
+            t0 = time.perf_counter()
+            detections = detector.detect(frame, conf=self.conf)
+            if tracker.frame_size is None and getattr(frame, "shape", None) is not None:
+                tracker.frame_size = (float(frame.shape[1]), float(frame.shape[0]))
+            _timer_detect.add("YOLO检测", time.perf_counter() - t0)
+            weak = detector.last_weak
+            try:
+                cloud_sync.report_detections(frame, detections, weak)
+            except Exception:
+                pass
+            t0 = time.perf_counter()
+            active = tracker.update(detections, now)
+            # 雷达目标按地面位置匹配到活动车辆轨迹，挂上雷达 ID/距离/速度
+            try:
+                radar_mod.manager.match_tracker(tracker, now)
+            except Exception:
+                log.debug("雷达匹配失败", exc_info=True)
+            self._queue_ocr(frame, tracker, last_seq)
+            _timer_detect.add("跟踪+排队", time.perf_counter() - t0)
+            targets = self._snapshot(tracker, now)
+
+            dt = now - last_ts
+            last_ts = now
+            if dt > 0:
+                inst = 1.0 / dt
+                fps = inst if fps == 0 else fps * 0.85 + inst * 0.15
+            self._detect_fps = fps
+
+            with self._result_lock:
+                self._latest_tracks = list(active)
+                self._latest_targets = targets
+                self._latest_targets_ts = now
+
+            if self.direct:
+                # 直通模式没有渲染线程：检测结果直接进共享状态，附带时间戳供前端对齐
+                state.update_frame(None, None, targets, fps, frame.shape[1], frame.shape[0])
+                state.set_status(
+                    detect_fps=round(fps, 1), fps=round(fps, 1),
+                    elapsed=round(now - self._start_ts, 1),
+                )
+
+            for tid in [k for k, v in tracker.tracks.items()
+                        if not v.active and now - v.last_seen > 60]:
+                tracker.tracks.pop(tid, None)
+
+    # ---------- 渲染线程 ----------
+    def _render_loop(self):
+        fps = 0.0
+        last_ts = time.time()
+
+        while not self.stop_event.is_set():
+            try:
+                frame = self._render_queue.get(timeout=0.1)
+            except queue.Empty:
+                continue
+
+            with self._result_lock:
+                tracks = list(self._latest_tracks)
+                targets = list(self._latest_targets)
+
+            now = time.time()
+            dt = now - last_ts
+            last_ts = now
+            if dt > 0:
+                inst = 1.0 / dt
+                fps = inst if fps == 0 else fps * 0.85 + inst * 0.15
+
+            annotated = draw_annotations(frame, tracks, fps)
+            jpeg_viewers, h264_viewers = state.viewers()
+            jpeg = self._encode(annotated) if jpeg_viewers else None
+            if h264_viewers:
+                self._push_h264(annotated, now, fps, det_ts=self._latest_targets_ts)
+            state.update_frame(jpeg, None, targets, fps, self._src_w, self._src_h)
+            state.set_status(
+                elapsed=round(now - self._start_ts, 1),
+                detect_fps=round(self._detect_fps, 1),
+            )
+
+    def _push_h264(self, frame, ts: float, fps: float, det_ts: float | None = None):
+        """按需创建编码器并推送一帧；浏览器不支持时会退回 JPEG 通道，这里不做补偿。"""
+        if self._h264_failed or not encoder_mod.available():
+            return
+        if self._h264 is None:
+            h, w = frame.shape[:2]
+            h264 = encoder_mod.H264Encoder(w, h, fps or 30.0)
+            if h264.ctx is None:
+                self._h264_failed = True
+                return
+            self._h264 = h264
+        out = self._h264.encode(frame)
+        if out is None:
+            return
+        data, key, codec = out
+        h, w = frame.shape[:2]
+        state.push_h264(ts, data, key, {"codec": codec, "w": w, "h": h}, det_ts=det_ts)
+
+    # ---------- 静态图片 ----------
+    def _run_image(self, detector: Detector, frame, started: float):
+        tracker = Tracker()
+        frame = self._fit(frame)
+        now = time.time()
+        active = tracker.update(detector.detect(frame, conf=self.conf), now)
+        self._ocr_now(frame, tracker)
+        annotated = draw_annotations(frame, active, 0.0)
+        jpeg = self._encode(annotated)
+        targets = self._snapshot(tracker, now)
+        h, w = frame.shape[:2]
+        state.update_frame(jpeg, None, targets, 0.0, w, h)
+        state.set_status(elapsed=round(time.time() - started, 1), message="图片分析完成")
+
+    # ---------- 辅助 ----------
+    MIN_PLATE_WIDTH = 90  # 1080p 下的最小车辆宽度，4K 按比例放大；过大会漏掉远处车牌
+    OCR_RETRY_SEC = 0.6
+    OCR_MAX_ATTEMPTS = 16
+
+    def _queue_ocr(self, frame, tracker: Tracker, frame_idx: int):
+        """流模式：只投递任务，识别在独立线程完成。"""
+        width = frame.shape[1]
+        step = 6 if width >= 3600 else 3
+        if frame_idx % step != 0:
+            return
+        # 太小/刚识别过的车跳过：太小的车不消耗尝试次数，等开近再识别
+        min_width = self.MIN_PLATE_WIDTH * width / 1920
+        now = time.time()
+        count = 0
+        for track in tracker.vehicles_needing_ocr(
+            max_attempts=self.OCR_MAX_ATTEMPTS, min_good_conf=PLATE_GOOD_CONF
+        ):
+            if track.bbox[2] < min_width or now - track.ocr_last < self.OCR_RETRY_SEC:
+                continue
+            crop, offset = extract_region(frame, track.bbox)
+            if crop is None:
+                continue
+            track.ocr_last = now
+            hint = None if plate_stale(track) else plate_hint(track)
+            self._plate_worker.submit(track, crop, offset, hint)
+            count += 1
+            if count >= 4:
+                break
+
+    def _ocr_now(self, frame, tracker: Tracker):
+        """图片模式：同步识别一次，保证结果出现在唯一的标注帧里。"""
+        min_width = self.MIN_PLATE_WIDTH * frame.shape[1] / 1920
+        for track in tracker.vehicles_needing_ocr(
+            max_attempts=8, min_good_conf=PLATE_GOOD_CONF
+        ):
+            if track.bbox[2] < min_width:
+                continue
+            result = read_plate(frame, track.bbox)
+            track.ocr_attempts += 1
+            apply_plate_result(track, result)
+
+    def _open_retry(self, source: str, timeout: float | None, rtsp: bool = False):
+        """反复尝试打开视频源；timeout 为 None 表示一直等（直通模式下等 MediaMTX 出流）。"""
+        if rtsp:
+            os.environ.setdefault(
+                "OPENCV_FFMPEG_CAPTURE_OPTIONS",
+                "rtsp_transport;tcp|stimeout;5000000",
+            )
+        deadline = time.time() + timeout if timeout else None
+        while not self.stop_event.is_set():
+            if deadline is not None and time.time() >= deadline:
+                break
+            if rtsp:
+                state.set_status(message="等待视频流...")
+            cap = cv2.VideoCapture(source, cv2.CAP_FFMPEG)
+            if cap.isOpened():
+                return cap
+            cap.release()
+            time.sleep(0.5)
+        return None
+
+    def _fit(self, frame):
+        h, w = frame.shape[:2]
+        if w > self.max_width:
+            scale = self.max_width / w
+            frame = cv2.resize(frame, (self.max_width, int(h * scale)), interpolation=cv2.INTER_AREA)
+        return frame
+
+    @staticmethod
+    def _encode(frame) -> bytes:
+        # 4K 全图编码开销大，略降质量换帧率；小画面保持高画质
+        quality = 84 if frame.shape[1] >= 3600 else 90
+        ok, buf = cv2.imencode(".jpg", frame, [cv2.IMWRITE_JPEG_QUALITY, quality])
+        if not ok:
+            raise RuntimeError("图像编码失败")
+        return buf.tobytes()
+
+    @staticmethod
+    def _snapshot(tracker: Tracker, now: float, active_only: bool = False,
+                  max_extrap: float | None = None) -> list[dict]:
+        # 未过建轨确认的轨迹（单帧误检）不输出，否则前端会画出一闪而过的框。
+        # 失活轨迹只再带 1.5 秒（前端 STALE_HIDE）：再久画面里已经淡没了，
+        # 留在每条消息里只是白白拖慢推送。
+        # active_only：/ws/targets 只推正在跟踪的目标，旧轨迹不占带宽、也不会
+        # 让前端拿一堆凝固的框去猜哪条该画。
+        # max_extrap：外推上限，中继推送要跨过一个检测周期，比默认值大。
+        if max_extrap is None:
+            tracks = [t.to_dict(now) for t in tracker.tracks.values()
+                      if t.confirmed and (t.active or now - t.last_seen < 1.5)]
+        else:
+            tracks = [t.to_dict(now, max_extrap) for t in tracker.tracks.values()
+                      if t.confirmed and (t.active or now - t.last_seen < 1.5)]
+        if active_only:
+            tracks = [t for t in tracks if t["active"]]
+        # 雷达辅助发现：雷达有、摄像头还没检出（或大车远处漏检）的目标投影成候选框
+        try:
+            used_rids = {t.radar_id for t in tracker.tracks.values()
+                         if t.active and getattr(t, "radar_id", None) is not None}
+            cap = 0.35 if max_extrap is None else min(max_extrap, 0.65)
+            tracks.extend(radar_mod.manager.extra_snapshot(
+                now, used_rids, tracker.frame_size, max_extrap=cap))
+        except Exception:
+            log.debug("雷达候选目标生成失败", exc_info=True)
+        tracks.sort(key=lambda t: (not t["active"], -t["last_seen"]))
+        return tracks[:200]
+
+
+def is_image_path(path: str) -> bool:
+    return Path(path).suffix.lower() in IMAGE_EXT

@@ -1,0 +1,655 @@
+# -*- coding: utf-8 -*-
+"""GPU 中继管线：原始码流直接转发浏览器，服务端只解码给检测用。
+
+链路：PyAV 解复用 → 原始 H.264 包经 WebSocket 透传（不重编码，画质=源）
+              └→ 解码线程按需解码 → 缩到 960 宽 → YOLO → 坐标推前端叠框
+
+为什么不用 NVDEC：PyNvVideoCodec 3.0 的网络解复用走内置 FFmpeg，未编译 TLS，
+打不开 https；手工构造 PacketData 只支持裸指针，生命周期不可控。这里先用
+PyAV 软解，4K 约 30fps，足够喂检测；显示端帧率不受影响（透传 60fps）。
+"""
+from __future__ import annotations
+
+import base64
+import logging
+import queue
+import threading
+import time
+from fractions import Fraction
+
+import numpy as np
+
+from .pipeline import (
+    Pipeline, PlateWorker, PLATE_GOOD_CONF, get_detector, plate_hint,
+)
+from .tracker import plate_stale
+from . import cloud_sync
+from . import radar as radar_mod
+from .ocr import extract_region, warmup
+from .state import state
+from .timing import SegmentTimer
+
+log = logging.getLogger(__name__)
+_timer_decode = SegmentTimer("解码")
+_timer_detect = SegmentTimer("检测")
+_timer_ocr = SegmentTimer("车牌取图")
+
+try:
+    import av
+except Exception:  # pragma: no cover
+    av = None
+
+DETECT_WIDTH = 960
+OCR_MIN_CAR_W = 90  # 1080p 下的最小车辆宽度，4K 按比例放大；过大会漏掉远处车牌
+# 建轨最小宽度（1080p）：比 OCR 门槛松，保留「远处刚出现、之后会开近」的车；
+# 只挡掉十几像素宽的远景噪声（车位、反光、交通灯），它们永远读不出车牌
+TRACK_MIN_CAR_W = 48
+OCR_RETRY_SEC = 0.6  # 同一辆车两次 OCR 的最小间隔
+OCR_MAX_ATTEMPTS = 16  # 覆盖车辆由远及近的全过程，低置信度结果会被后续结果覆盖
+# 中继推送最多把检测结果外推多久：要盖住「检测帧 → 当前码流帧」的整段滞后
+# （5~7fps 检测时实测 300~650ms），又不能在检测断档时把框推到画面外。
+PUSH_EXTRAP_MAX_SEC = 0.65
+
+
+def available() -> bool:
+    return av is not None
+
+
+def _annexb_from_avcc(extradata: bytes) -> bytes:
+    """把 avcC 的 SPS/PPS 转成 Annex-B，关键帧前补上。"""
+    out = b""
+    try:
+        pos = 6  # 1 版本 + 3 profile/compat/level + 1 长度位宽 + 1 SPS 数量
+        for _ in range(extradata[5] & 0x1F):
+            length = int.from_bytes(extradata[pos:pos + 2], "big")
+            pos += 2
+            out += b"\x00\x00\x00\x01" + extradata[pos:pos + length]
+            pos += length
+        num_pps = extradata[pos]
+        pos += 1
+        for _ in range(num_pps):
+            length = int.from_bytes(extradata[pos:pos + 2], "big")
+            pos += 2
+            out += b"\x00\x00\x00\x01" + extradata[pos:pos + length]
+            pos += length
+    except Exception:
+        return b""
+    return out
+
+
+def _codec_string(extradata: bytes) -> str:
+    if extradata and extradata[0] == 1 and len(extradata) >= 4:
+        return f"avc1.{extradata[1]:02X}{extradata[2]:02X}{extradata[3]:02X}"
+    return "avc1.42E01E"
+
+
+def _crop_roi_yuv420p(vf, bbox):
+    """从 yuv420p AV 帧直接裁出车辆区域并转 BGR，避免整帧转换。
+
+    按 extract_region 相同的边距裁剪，但只读 Y/U/V 平面里 ROI 对应的切片，
+    再拼成一块 yuv420p 交给 PyAV 转 BGR（与整帧转换裁剪逐像素一致）。
+    返回 (crop, (x0, y0))；ROI 太小时返回 (None, (0, 0))。
+    """
+    x, y, w, h = (int(v) for v in bbox)
+    fw, fh = vf.width, vf.height
+    pad_x = int(w * 0.10)
+    pad_y = int(h * 0.12)
+    x0 = max(0, x - pad_x)
+    y0 = max(0, y - pad_y)
+    x1 = min(fw, x + w + pad_x)
+    y1 = min(fh, y + h + pad_y)
+    # yuv420p 要求宽高为偶数，向外对齐 1 像素，不影响内容
+    x0 &= ~1
+    y0 &= ~1
+    x1 &= ~1
+    y1 &= ~1
+    rw, rh = x1 - x0, y1 - y0
+    if rw < 12 or rh < 12:
+        return None, (0, 0)
+    planes = vf.planes
+    yp = planes[0]
+    y_plane = np.frombuffer(yp, dtype=np.uint8).reshape(yp.height, yp.line_size)
+    cw, ch = rw // 2, rh // 2
+    cx0, cy0 = x0 // 2, y0 // 2
+    # 连续内存布局：Y 平面后紧跟 U、V 平面
+    out = np.empty(rh * rw * 3 // 2, dtype=np.uint8)
+    out[:rh * rw].reshape(rh, rw)[:] = y_plane[y0:y1, x0:x1]
+    for idx, base in ((1, rh * rw), (2, rh * rw + ch * cw)):
+        p = planes[idx]
+        uv = np.frombuffer(p, dtype=np.uint8).reshape(p.height, p.line_size)
+        out[base:base + ch * cw].reshape(ch, cw)[:] = uv[cy0:cy0 + ch, cx0:cx0 + cw]
+    frame = av.VideoFrame.from_ndarray(out.reshape(rh * 3 // 2, rw), format="yuv420p")
+    crop = frame.reformat(format="bgr24").to_ndarray()
+    return crop.copy(), (x0, y0)
+
+
+class RelayPipeline(threading.Thread):
+    def __init__(self, source: str, source_type: str, conf: float = 0.42,
+                 quality: str = "4k"):
+        super().__init__(daemon=True, name="relay")
+        self.source = source
+        self.source_type = source_type  # file | rtsp | web
+        self.conf = conf
+        self.quality = quality
+        self.stop_event = threading.Event()
+        self._final_message = "已停止"
+        self._start_ts = time.time()
+
+        self._src_w = 0
+        self._src_h = 0
+        self._cfg: dict = {}
+        self._fps = 30.0
+        self._annexb_head = b""
+
+        self._packets: queue.Queue = queue.Queue(maxsize=60)
+        self._latest: tuple[float, np.ndarray] | None = None
+        self._cond = threading.Condition()
+        # 从关键帧开始解码，否则第一帧就缺参考帧
+        self._need_key = True
+        # 车牌识别需要原始分辨率像素，单独保留最近一帧以及与被检测帧对齐的那一帧
+        self._frame_lock = threading.Lock()
+        self._last_frame = None
+        self._detect_av = None
+
+        self._decode_thread: threading.Thread | None = None
+        self._detect_thread: threading.Thread | None = None
+        self._plate = None
+        self._ocr_next = 0.0
+        self._detect_busy = False
+        # 最近一次推送检测结果时，码流里已经排到哪一帧（秒）。前端显示的那一帧
+        # 一定不晚于它，检测结果按这个时刻外推才不会跑到车前面。
+        self._last_detect_ts = 0.0
+        self._prev_push_ts = 0.0
+        # 解复用线程刚发出的包时间戳：检测结果要外推到这里，前端才不用再补一大段
+        self._stream_ts = 0.0
+        # PTS → 挂钟时间轴的换算基准 (pts_base_sec, t_base)。B 帧流按 PTS 给帧
+        # 打显示时间戳，解复用线程写、解码线程读，见 _relay_loop / _decode_loop。
+        self._pts_origin: tuple[float, float] | None = None
+        self._tracker = None
+
+    # ---------- 生命周期 ----------
+    def stop(self):
+        self.stop_event.set()
+        with self._cond:  # 唤醒等在最新帧上的检测线程，让它立即看到停止标志
+            self._cond.notify_all()
+        if self._plate is not None:
+            self._plate.stop()
+
+    def run(self):
+        self._start_ts = time.time()
+        state.set_status(
+            running=True, source=self.source, source_type=self.source_type,
+            message="模型加载中...", error="", fps=0.0, detect_fps=0.0,
+            started_at=self._start_ts, elapsed=0.0,
+        )
+        try:
+            detector = get_detector()
+            state.set_status(device=getattr(detector, "device_label", ""), message="正在分析")
+            self._plate = PlateWorker()
+            self._plate.start()
+            state.set_status(message="模型加载中...")
+            warmup(block=True)
+
+            container, stream, mode = self._open()
+            self._decode_thread = threading.Thread(
+                target=self._decode_loop, daemon=True, name="relay-decode")
+            self._decode_thread.start()
+            self._detect_thread = threading.Thread(
+                target=self._detect_loop, args=(detector,), daemon=True, name="relay-detect")
+            self._detect_thread.start()
+
+            self._relay_loop(container, stream, mode)
+            self._final_message = "视频分析完成"
+        except Exception as exc:
+            log.exception("GPU 中继管线异常")
+            state.set_status(message="分析异常", error=str(exc))
+            self._final_message = "分析异常"
+        finally:
+            self.stop_event.set()
+            if self._plate is not None:
+                self._plate.stop()
+            for th in (self._decode_thread, self._detect_thread):
+                if th is not None and th.is_alive():
+                    th.join(timeout=2)
+            state.set_status(running=False, message=self._final_message,
+                             elapsed=round(time.time() - self._start_ts, 1))
+
+    # ---------- 打开源 ----------
+    def _open(self):
+        source = self.source
+        if self.source_type == "web":
+            from .stream import resolve_stream
+            state.set_status(message="正在解析视频地址...")
+            url, title = resolve_stream(source, self.quality)
+            state.set_status(title=title or "网络视频流", message="正在连接视频流...")
+        else:
+            url = source
+
+        options = {"rtsp_transport": "tcp", "stimeout": "5000000"} \
+            if self.source_type == "rtsp" else {}
+        if self.source_type == "web":
+            # 部分 CDN（如 googlevideo）要求带浏览器 UA/Referer，否则返回 403
+            options = {"headers": (
+                "User-Agent: Mozilla/5.0 (Windows NT 10.0; Win64; x64) "
+                "AppleWebKit/537.36 (KHTML, like Gecko) Chrome/124.0 Safari/537.36\r\n"
+                "Referer: https://www.youtube.com/\r\n"
+            )}
+        container = av.open(url, options=options) if options else av.open(url)
+        stream = container.streams.video[0]
+        stream.thread_type = "AUTO"
+
+        cc = stream.codec_context
+        name = (cc.name or "").lower()
+        if name not in ("h264", "hevc"):
+            raise RuntimeError(f"中继模式暂只支持 H.264/H.265，当前是 {name}")
+        extra = bytes(cc.extradata or b"")
+        mode = "avcc" if extra[:1] == b"\x01" else "annexb"
+        if mode == "avcc":
+            self._annexb_head = _annexb_from_avcc(extra)
+
+        self._src_w = cc.width
+        self._src_h = cc.height
+        fps = float(stream.average_rate) if stream.average_rate else 30.0
+        self._fps = fps if 5 <= fps <= 61 else 30.0
+        self._cfg = {
+            "codec": _codec_string(extra) if mode == "avcc" else "avc1.42E01E",
+            "w": self._src_w,
+            "h": self._src_h,
+            "format": mode,
+            "description": base64.b64encode(extra).decode() if mode == "avcc" else "",
+        }
+        log.info("中继就绪: %s %dx%d @%.1ffps %s", name, self._src_w, self._src_h, self._fps, mode)
+        state.set_status(message="正在分析", width=self._src_w, height=self._src_h)
+        return container, stream, mode
+
+    # ---------- 解复用转发 ----------
+    def _relay_loop(self, container, stream, mode):
+        budget = 1.0 / self._fps
+        next_at = time.time()
+        last_key = True
+        # 时间戳按 PTS（显示时刻）映射到挂钟时间轴，而不是包序号。带 B 帧的流
+        # 包是按解码顺序到达的（I P B B），序号记账会把显示顺序相邻的帧打出
+        # 「一进一退」的时间戳（+50ms/-17ms）；浏览器按帧时间戳播放/合成时就会
+        # 反复跳回上一帧再前进，肉眼就是「画面突然卡一下」。PTS 在显示顺序上
+        # 严格递增，映射后前端拿到的帧时间戳才是单调的。拿不到 PTS 的裸流退回
+        # 序号记账（原来 ts = 首包时刻 + 包序号 / 帧率）。
+        t_base = 0.0
+        pts_base: float | None = None
+        seq = 0
+        try:
+            for packet in container.demux(stream):
+                if self.stop_event.is_set():
+                    break
+                data = bytes(packet) if packet.size else b""
+                if not data:
+                    continue
+                now_wall = time.time()
+                pts_sec = None
+                try:
+                    tb = packet.time_base or stream.time_base
+                    if packet.pts is not None and tb:
+                        pts_sec = float(packet.pts * tb)
+                except Exception:
+                    pts_sec = None
+                if pts_sec is not None:
+                    if pts_base is None:
+                        pts_base = pts_sec
+                        t_base = now_wall
+                        self._pts_origin = (pts_base, t_base)
+                    ts = t_base + (pts_sec - pts_base)
+                else:
+                    if t_base <= 0:
+                        t_base = now_wall
+                    ts = t_base + seq * budget
+                seq += 1
+                # 与墙钟偏差过大时用墙钟重锚（向后落后 / 向前领先太多都锚），
+                # 否则偏差会一直累积。阈值 0.5s：网络抖动/GIL 抢占时时间戳被整体
+                # 平移 100ms 会带偏检测线程 KF 的速度估计。
+                if abs(ts - now_wall) > 0.5:
+                    if pts_sec is not None:
+                        t_base = now_wall - (pts_sec - pts_base)
+                        self._pts_origin = (pts_base, t_base)
+                        ts = t_base + (pts_sec - pts_base)
+                    else:
+                        t_base = now_wall - seq * budget
+                        ts = t_base + seq * budget
+                key = bool(packet.is_keyframe)
+                last_key = key
+                # 记下码流已经发到哪一帧：检测结果要外推到这里（见 predict_and_push）。
+                # 取最大值：B 帧的 PTS 在解码顺序上会前后跳，显示时钟只往前走。
+                if ts > self._stream_ts:
+                    self._stream_ts = ts
+                state.push_h264(ts, data, key, self._cfg)
+                self._feed_decoder(key, data, ts, mode, pts_sec)
+                self.predict_and_push()
+
+                next_at += budget
+                wait = next_at - time.time()
+                if wait > 0:
+                    time.sleep(wait)
+                else:
+                    next_at = time.time()
+        except Exception as exc:
+            if not self.stop_event.is_set():
+                log.warning("解复用结束: %s", exc)
+                if self.source_type in ("rtsp", "web"):
+                    raise RuntimeError("视频流中断")
+        finally:
+            if not last_key:
+                pass
+            container.close()
+
+    def _feed_decoder(self, key: bool, data: bytes, ts: float, mode: str,
+                      pts_sec: float | None = None):
+        """解码跟不上时丢到下一个关键帧再续，避免参考帧缺失。
+
+        队列满时必须清空积压：旧包留在队列里，下一个关键帧照样挤不进来，
+        于是整段 GOP 都在等待，检测会锁死在「每个 GOP 十几帧」的极低帧率
+        （GOP 5 秒时就是 2 FPS，表现为框完全跟不上画面）。
+        """
+        if self._need_key and not key:
+            return
+        if key:
+            # 关键帧是新的解码起点，先清掉积压的旧包，避免关键帧挤不进队列
+            self._drain_packets()
+        try:
+            self._packets.put_nowait((key, ts, data, mode, pts_sec))
+            self._need_key = False
+        except queue.Full:
+            self._need_key = True
+            self._drain_packets()
+
+    def _drain_packets(self):
+        while True:
+            try:
+                self._packets.get_nowait()
+            except queue.Empty:
+                return
+
+    # ---------- 解码 ----------
+    def _decode_loop(self):
+        """只服务检测：软解到缩略尺寸，不进主链路。"""
+        ctx = None
+        width = DETECT_WIDTH
+        height = max(2, int(self._src_h * DETECT_WIDTH / max(1, self._src_w)) // 2 * 2)
+        while not self.stop_event.is_set():
+            try:
+                key, ts, data, mode, pts_sec = self._packets.get(timeout=0.2)
+            except queue.Empty:
+                continue
+            packet = None
+            frames = []
+            try:
+                if ctx is None:
+                    ctx = av.CodecContext.create("h264" if self._cfg["codec"].startswith("avc1") else "hevc", "r")
+                    # 默认按核数开线程，1080p 软解根本用不上；换源时这些线程
+                    # 不会立刻回收，越积越多会把 GIL 抢爆，检测帧率随之崩掉。
+                    ctx.thread_count = 2
+                    ctx.thread_type = "SLICE"
+                    if self._annexb_head:
+                        try:
+                            ctx.extradata = self._annexb_head
+                        except Exception:
+                            pass
+                payload = data
+                if mode == "avcc":
+                    # avcc 长度前缀 → annexb 起始码，并给关键帧补 SPS/PPS
+                    payload = self._avcc_to_annexb(data)
+                    if key and self._annexb_head:
+                        payload = self._annexb_head + payload
+                t0 = time.perf_counter()
+                packet = av.Packet(payload)
+                if pts_sec is not None:
+                    # 给包打上 PTS：解码器输出帧才会自带显示时间戳（B 帧重排后
+                    # 才是对的那一帧），否则帧的 pts 全是 None，没法按显示时刻对齐
+                    try:
+                        packet.pts = int(round(pts_sec * 1_000_000))
+                        packet.time_base = Fraction(1, 1_000_000)
+                    except Exception:
+                        pass
+                frames = ctx.decode(packet)
+                _timer_decode.add("解码", time.perf_counter() - t0)
+                # 先按「本包时间戳」记下，下面再用帧 pts 修正
+                packet_ts = ts
+                # 解码器有重排缓冲：这次吐出的帧可能是前几包送进来的，取最后一帧
+                # 自带的 pts 按同一条 PTS→挂钟 换算算回显示时刻，否则会把旧帧当成
+                # 当前包时刻（检测结果滞后/错位几帧，表现为框跟在车后面）。
+                if frames:
+                    try:
+                        last = frames[-1]
+                        origin = self._pts_origin
+                        if last.pts is not None and last.time_base and origin:
+                            fb = float(last.pts * last.time_base)
+                            packet_ts = origin[1] + (fb - origin[0])
+                    except Exception:
+                        pass
+            except Exception as exc:
+                log.debug("解码失败: %s", exc)
+                continue
+            # 解不出帧时（B 帧乱序，旧帧还在解码器里）不能报「最新帧」时间戳
+            if not frames:
+                continue
+
+            for frame in frames:
+                with self._frame_lock:
+                    self._last_frame = frame
+                # 高分辨率下 swscale 缩放到 DETECT_WIDTH 开销不小；检测线程还在
+                # 推理时跳过缩放，让解码线程尽快追上码流，否则队列积压会让被检测帧
+                # 越来越旧，框整体滞后。只在算完的那一刻才检查忙闲，中间被打断时
+                # 结果直接覆盖旧帧，检测拿到的永远是最新的那一帧。
+                with self._cond:
+                    if self._detect_busy:
+                        continue
+                t0 = time.perf_counter()
+                try:
+                    small = frame.reformat(width=width, height=height, format="bgr24")
+                    arr = small.to_ndarray()
+                except Exception as exc:
+                    log.debug("取帧失败: %s", exc)
+                    continue
+                _timer_decode.add("缩放转BGR", time.perf_counter() - t0)
+                with self._cond:
+                    # 顺序上新帧覆盖旧帧，保证送给检测的总是最新的那一帧
+                    self._latest = (packet_ts, np.ascontiguousarray(arr))
+                    self._cond.notify()
+                with self._frame_lock:
+                    self._detect_av = (packet_ts, frame)
+
+    @staticmethod
+    def _avcc_to_annexb(data: bytes) -> bytes:
+        out = bytearray()
+        i, size = 0, len(data)
+        while i + 4 <= size:
+            length = int.from_bytes(data[i:i + 4], "big")
+            i += 4
+            if length <= 0 or i + length > size:
+                break
+            out += b"\x00\x00\x00\x01"
+            out += data[i:i + length]
+            i += length
+        return bytes(out)
+
+    # ---------- 检测 ----------
+    def _detect_loop(self, detector):
+        from .tracker import Tracker
+        # 小目标过滤：远景十几像素宽的噪声目标不建轨（详见 tracker.update）
+        tracker = Tracker(min_vehicle_w=TRACK_MIN_CAR_W * self._src_w / 1920,
+                          frame_size=(self._src_w, self._src_h))
+        # 模拟雷达（同协议）跟随画面车辆：活动车辆轨迹 + 检测器弱检出车辆
+        radar_mod.manager.set_live_provider(
+            radar_mod.make_track_provider(tracker, lambda: detector.last_weak))
+        last_ts = 0.0
+        fps = 0.0
+        prev = time.time()
+        _calls = 0
+        while not self.stop_event.is_set():
+            t_wait = time.perf_counter()
+            with self._cond:
+                if self._latest is None:
+                    self._cond.wait(0.2)
+                    continue
+                ts, frame = self._latest
+                self._latest = None
+            _timer_detect.add("等帧", time.perf_counter() - t_wait)
+            if ts == last_ts:
+                continue
+            last_ts = ts
+            with self._cond:
+                self._detect_busy = True
+            self._tracker = tracker
+
+            try:
+                t0 = time.perf_counter()
+                detections = detector.detect(frame, conf=self.conf)
+                _timer_detect.add("YOLO检测", time.perf_counter() - t0)
+                weak = detector.last_weak
+                try:
+                    cloud_sync.report_detections(frame, detections, weak)
+                except Exception:
+                    pass
+                _calls += 1
+                if _calls == 1:
+                    log.info("检测首帧 %s 设备 %s 耗时 %.0fms", frame.shape,
+                             detector.device, (time.perf_counter() - t0) * 1000)
+                scale_x = self._src_w / frame.shape[1]
+                scale_y = self._src_h / frame.shape[0]
+                for det in detections:
+                    x, y, w, h = det["bbox"]
+                    det["bbox"] = [x * scale_x, y * scale_y, w * scale_x, h * scale_y]
+
+                now = time.time()
+                t0 = time.perf_counter()
+                tracker.update(detections, now, ts=ts)
+                # 雷达目标按地面位置匹配到活动车辆轨迹，挂上雷达 ID/距离/速度
+                try:
+                    radar_mod.manager.match_tracker(tracker, ts)
+                except Exception:
+                    log.debug("雷达匹配失败", exc_info=True)
+                # 车牌裁图要把 4K 原帧整帧转成 numpy，开销不小；限频提交，
+                # 避免检测线程被 OCR 预处理拖慢而让框更滞后
+                if now >= self._ocr_next:
+                    self._ocr_next = now + 0.25
+                    self._queue_ocr(tracker, ts)
+                _timer_detect.add("跟踪+排队", time.perf_counter() - t0)
+
+                dt = now - prev
+                prev = now
+                if dt > 0:
+                    inst = 1.0 / dt
+                    fps = inst if fps == 0 else fps * 0.85 + inst * 0.15
+
+                t0 = time.perf_counter()
+                # active_only：只留正在跟踪的目标。失活的老轨迹（age 到几秒、框凝固）
+                # 不占 push 带宽，/api/targets 也不会把死框当活目标返回
+                targets = Pipeline._snapshot(tracker, now, active_only=True)
+                self._last_detect_ts = max(self._last_detect_ts, ts)
+                # 用被检测帧的时间戳，前端按帧对齐时不会整体滞后一个检测周期
+                state.update_frame(None, None, targets, fps, self._src_w, self._src_h, ts=ts)
+                _timer_detect.add("快照推送", time.perf_counter() - t0)
+                state.set_status(fps=round(fps, 1), detect_fps=round(fps, 1),
+                                 elapsed=round(now - self._start_ts, 1))
+            finally:
+                with self._cond:
+                    self._detect_busy = False
+            # 检测完立刻按当前播放进度推一次，不用等下一帧码流
+            self.predict_and_push()
+
+    def predict_and_push(self):
+        """把跟踪结果外推到「码流已经发到的时刻」，供 /ws/targets 推送。
+
+        检测只有 5~7 fps（YOLO 单帧 150ms），被检测帧的 ts 比解复用线程刚发出的包
+        旧 200~400ms；浏览器显示的正是这些刚发出的包。以前只外推到两次检测的中点，
+        于是框稳定落在车后面——行车画面里所有目标一起沿运动方向反向偏移，车越快偏
+        得越多。这里直接外推到 self._stream_ts，前端拿到的基本就是「正在显示的这一刻」。
+        """
+        tracker = self._tracker
+        if tracker is None:
+            return
+        # 时间基准必须和码流时间戳（_relay_loop 里的 ts）同一套：_last_detect_ts 是
+        # 码流时间，push_h264 打给浏览器的也是码流时间，前端 relayFrameTs 取的就是
+        # 它。不能拿 time.time() 兜底——墙钟和码流时间起点可能差 1 秒以上，混在
+        # 一起会让外推时刻整体错位。
+        last = self._last_detect_ts
+        if last <= 0:
+            return
+        target = self._stream_ts if self._stream_ts > last else last
+        # 外推上限：检测断档（遮挡/漏检）时不能按旧速度一路推下去，否则出画前
+        # 会留下一个飞出去的幽灵框。正常检测周期下这个上限够覆盖整段滞后。
+        target = min(target, last + PUSH_EXTRAP_MAX_SEC)
+        try:
+            state.update_wall_targets(
+                Pipeline._snapshot(tracker, target, active_only=True,
+                                   max_extrap=PUSH_EXTRAP_MAX_SEC), target)
+        except Exception as exc:
+            log.debug("外推推送失败: %s", exc)
+
+    def _queue_ocr(self, tracker, ts=None):
+        """从原始分辨率帧裁车辆区域：缩略图裁出来的字太小，OCR 读不出。
+
+        优先用与当前被检测帧同时间戳的原始帧，避免用更新的帧导致快车位置错位。
+        """
+        if self._plate is None:
+            return
+        tracks = tracker.vehicles_needing_ocr(
+            max_attempts=OCR_MAX_ATTEMPTS, min_good_conf=PLATE_GOOD_CONF
+        )
+        if not tracks:
+            return
+        now = time.time()
+        min_w = OCR_MIN_CAR_W * self._src_w / 1920
+        # 太小的车（车牌不足 40 像素）先不算尝试次数，等开近了再识别；
+        # 同一辆车按间隔重试，避免占满 OCR 队列。
+        pending = [t for t in tracks
+                   if t.bbox[2] >= min_w and now - t.ocr_last >= OCR_RETRY_SEC]
+        if not pending:
+            return
+        with self._frame_lock:
+            vf = None
+            if self._detect_av is not None and self._detect_av[0] == ts:
+                vf = self._detect_av[1]
+            if vf is None:
+                vf = self._last_frame
+        if vf is None:
+            return
+        t_all = time.perf_counter()
+        full = None
+        use_roi = getattr(getattr(vf, "format", None), "name", "") == "yuv420p"
+        count = 0
+        for track in pending:
+            t0 = time.perf_counter()
+            crop, offset = None, (0, 0)
+            if use_roi:
+                try:
+                    crop, offset = _crop_roi_yuv420p(vf, track.bbox)
+                except Exception as exc:
+                    log.debug("ROI 裁剪失败，回退整帧转换: %s", exc)
+                    use_roi = False
+                if crop is None and use_roi:
+                    continue
+            if crop is None:
+                if full is None:
+                    t1 = time.perf_counter()
+                    try:
+                        full = vf.to_ndarray(format="bgr24")
+                    except Exception as exc:
+                        log.debug("取原图失败: %s", exc)
+                        return
+                    _timer_ocr.add("整帧转BGR", time.perf_counter() - t1)
+                crop, offset = extract_region(full, track.bbox)
+                if crop is None:
+                    continue
+            _timer_ocr.add("裁ROI", time.perf_counter() - t0)
+            track.ocr_last = now
+            # 车身框尺寸变化较大时不再复用旧车牌框（视角变了，旧相对位置已漂移），
+            # 传 hint=None 让 OCR 在当前帧重新定位一次车牌
+            stale = plate_stale(track)
+            if stale:
+                log.debug("车牌位置重定位 #%d w=%.0f ref=%.0f", track.id,
+                          track.bbox[2], getattr(track, "plate_ref_w", 0.0))
+            hint = None if stale else plate_hint(track)
+            self._plate.submit(track, crop, offset, hint)
+            count += 1
+            if count >= 4:
+                break
+        if count:
+            _timer_ocr.add("排队总耗时", time.perf_counter() - t_all)

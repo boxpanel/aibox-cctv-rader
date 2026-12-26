@@ -1,0 +1,127 @@
+#!/usr/bin/env bash
+# CCTV Radar 客户端启动脚本（Linux）
+# 用法：
+#   ./start.sh                 使用 .cctv_port 中设定的 Web 页面端口（默认 8443）
+#   ./start.sh --port 9000     临时指定 Web 页面端口
+#   PORT=9000 ./start.sh       通过环境变量临时指定端口
+#
+# 端口说明：Web 页面端口按 HTTPS 监听（手机浏览器调用摄像头必须 HTTPS），
+# 并自动额外开一个 HTTP 兼容入口（默认 8001，可用 CCTV_HTTP_COMPAT_PORT 修改），
+# 方便桌面浏览器免证书警告访问。
+set -e
+# readlink -f 解析软链接真实路径，保证通过全局命令 cctv-radar 执行时 SCRIPT_DIR 指向仓库目录
+SCRIPT_DIR="$(cd "$(dirname "$(readlink -f "$0")")" && pwd)"
+cd "$SCRIPT_DIR"
+
+# ---------- 解析参数 ----------
+ARG_PORT=""
+while [ "$#" -gt 0 ]; do
+  case "$1" in
+    --port)
+      if [ -z "${2:-}" ]; then echo "[错误] --port 需要指定端口号"; exit 1; fi
+      ARG_PORT="$2"; shift 2 ;;
+    --port=*)
+      ARG_PORT="${1#*=}"; shift ;;
+    -h|--help)
+      echo "用法: ./start.sh [--port 端口]"
+      echo "  --port 端口   临时指定 Web 页面端口（默认读取 .cctv_port，未配置为 8443）"
+      exit 0 ;;
+    *)
+      echo "未知参数：$1（可用：--port 端口）"; shift ;;
+  esac
+done
+
+# ---------- 读取 Web 页面端口 ----------
+PORT_FILE="$SCRIPT_DIR/.cctv_port"
+if [ -n "$ARG_PORT" ]; then
+  PORT="$ARG_PORT"
+elif [ -n "${PORT:-}" ]; then
+  PORT="$PORT"
+elif [ -f "$PORT_FILE" ]; then
+  PORT="$(tr -d '[:space:]' < "$PORT_FILE")"
+else
+  PORT="8443"
+fi
+if [ -z "$PORT" ]; then PORT="8443"; fi
+case "$PORT" in
+  ''|*[!0-9]*) echo "[错误] 端口无效：$PORT（.cctv_port 应为纯数字）"; exit 1 ;;
+esac
+if [ "$PORT" -lt 1 ] || [ "$PORT" -gt 65535 ]; then
+  echo "[错误] 端口超出范围（1-65535）：$PORT"; exit 1
+fi
+export PORT
+# 页面端口即 HTTPS 端口（main.py 按 PORT==CCTV_HTTPS_PORT 进入 HTTPS 主监听 + HTTP 兼容入口）
+export CCTV_HTTPS_PORT="${CCTV_HTTPS_PORT:-$PORT}"
+
+# 云端与车牌规则默认值（与 start.bat 保持一致；需要显式关闭云端时设置 CLOUD_URL=）
+export CLOUD_URL="${CLOUD_URL-http://127.0.0.1:8100}"
+export PLATE_COUNTRY="${PLATE_COUNTRY:-CN}"
+export CLOUD_DEVICE_ID="${CLOUD_DEVICE_ID:-$(hostname 2>/dev/null || echo cctv-client)}"
+export PYTHONUNBUFFERED=1
+
+# ---------- Python 环境 ----------
+VENV_PY="$SCRIPT_DIR/venv/bin/python"
+if [ ! -x "$VENV_PY" ]; then
+  if ! command -v python3 &>/dev/null; then
+    echo "未检测到 python3，请先安装 Python 3.10+。"
+    echo "Ubuntu/Debian:  sudo apt install -y python3 python3-pip python3-venv"
+    echo "CentOS/RHEL:    sudo dnf install -y python3 python3-pip"
+    exit 1
+  fi
+  echo "未找到虚拟环境，正在创建并安装依赖（推荐先执行 bash install.sh）…"
+  python3 -m venv "$SCRIPT_DIR/venv" || {
+    echo "创建虚拟环境失败，请先运行 bash install.sh"
+    exit 1
+  }
+  "$VENV_PY" -m pip install --upgrade pip
+  COMPAT_STR=""
+  if [ -r /proc/device-tree/compatible ]; then
+    COMPAT_STR="$(tr '\0' ' ' < /proc/device-tree/compatible 2>/dev/null || true)"
+  fi
+  case "${COMPAT_STR} $(uname -m)" in
+    *rk356*|*rk358*|*rockchip*)
+      echo "检测到瑞芯微平台，安装板端精简依赖（RKNN 推理，不安装 torch）…"
+      "$VENV_PY" -m pip install "fastapi>=0.110" "uvicorn[standard]>=0.29" "opencv-python>=4.9" \
+        "numpy>=1.26" "pillow>=10.0" "python-multipart>=0.0.9" "requests>=2.31.0" "pyserial>=3.5" \
+        "cryptography>=41.0" "yt-dlp>=2025.1.1" || {
+        echo "安装依赖失败，请检查网络后重试"; exit 1; }
+      "$VENV_PY" -m pip install "onnxruntime>=1.17" || echo "[提示] onnxruntime 安装失败（不影响 RKNN 推理）"
+      "$VENV_PY" -m pip install "rknn-toolkit-lite2>=2.3.0" \
+        || echo "[警告] rknn-toolkit-lite2 安装失败，请按板端文档安装（否则无法使用 NPU 推理）"
+      ;;
+    *)
+      "$VENV_PY" -m pip install -r requirements.txt || {
+        echo "安装依赖失败，请检查网络后重试"; exit 1; }
+      ;;
+  esac
+fi
+
+# ---------- 服务是否已在运行 ----------
+probe_ready() {
+  local port="$1"
+  if command -v curl &>/dev/null; then
+    curl -kfsS --max-time 2 "https://127.0.0.1:${port}/api/status" >/dev/null 2>&1 && return 0
+    curl -fsS --max-time 2 "http://127.0.0.1:${port}/api/status" >/dev/null 2>&1 && return 0
+    return 1
+  fi
+  "$VENV_PY" -c '
+import ssl, sys, urllib.request
+port = sys.argv[1]
+ctx = ssl._create_unverified_context()
+for scheme in ("https", "http"):
+    try:
+        urllib.request.urlopen(f"{scheme}://127.0.0.1:{port}/api/status", context=ctx, timeout=2).read(1)
+        sys.exit(0)
+    except Exception:
+        pass
+sys.exit(1)
+' "$port" >/dev/null 2>&1
+}
+if probe_ready "$PORT"; then
+  echo "CCTV Radar 已在运行：https://127.0.0.1:${PORT}/"
+  echo "如需重启，请先停止：cd \"$SCRIPT_DIR\" && ./stop.sh && ./start.sh"
+  exit 0
+fi
+
+echo "正在启动 CCTV Radar（Web 端口 ${PORT}，HTTPS）… 云端：${CLOUD_URL:-已关闭} 国家：${PLATE_COUNTRY} 设备：${CLOUD_DEVICE_ID}"
+exec "$VENV_PY" -u -m app.main

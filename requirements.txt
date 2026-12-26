@@ -1,0 +1,17 @@
+ultralytics>=8.3.0
+easyocr>=1.7.1
+yt-dlp>=2025.1.1
+av>=13.0
+onnxruntime>=1.17
+rapidocr-onnxruntime>=1.4.4
+# 显卡加速（可选，NVIDIA）：pip install torch torchvision --index-url https://download.pytorch.org/whl/cu130
+# HTTPS 自签证书生成（手机浏览器调用摄像头需要 HTTPS）
+cryptography>=41.0
+fastapi>=0.110
+uvicorn[standard]>=0.29
+opencv-python>=4.9
+numpy>=1.26
+pillow>=10.0
+python-multipart>=0.0.9
+requests>=2.31.0
+pyserial>=3.5

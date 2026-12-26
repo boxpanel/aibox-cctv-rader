@@ -1,0 +1,23 @@
+# 运行时 / 开发调试产物
+_probe/
+.screenshots/
+.trae-html-share-packages/
+uploads/
+certs/
+venv/
+.venv/
+__pycache__/
+*.pyc
+.cctv_port
+*.log
+/1
+
+# 模型权重：仓库不存放，边缘端从云端拉取，桌面端手动放入 models/
+models/
+*.pt
+
+# MediaMTX 二进制与运行时生成的证书/日志
+tools/mediamtx/mediamtx.exe
+tools/mediamtx/auto.crt
+tools/mediamtx/auto.key
+tools/mediamtx/mediamtx.log
