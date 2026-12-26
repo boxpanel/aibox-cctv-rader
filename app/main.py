@@ -63,7 +63,7 @@ class StartRequest(BaseModel):
     source_type: str = "file"  # file | rtsp | web | camera
     path: str = ""
     conf: float = 0.42
-    quality: str = "1080p"  # 4k | 1440p | 1080p | 720p | 480p
+    quality: str = "auto"  # auto（最高画质）| 4k | 1440p | 1080p | 720p | 480p
     passthrough: bool = False  # RTSP 直通：浏览器播原画，前端叠框
     codec: str = "h264"  # h264（GPU 中继 + 前端叠框）| jpeg（服务端画框）
 
@@ -88,6 +88,9 @@ class RadarCalibRequest(BaseModel):
 
 def _normalize_quality(value: str) -> str:
     text = str(value).lower()
+    # auto/空值：自动选择源可用的最高画质（在线视频受 H.264 限制最高 1080p）
+    if text in ("", "auto", "best", "max"):
+        return "auto"
     if text in ("4k", "2160", "2160p"):
         return "4k"
     if text in ("1440", "1440p", "2k"):
@@ -98,10 +101,10 @@ def _normalize_quality(value: str) -> str:
         return "720p"
     if text in ("480", "480p"):
         return "480p"
-    return "1080p"
+    return "auto"
 
 
-def _start_pipeline(source: str, source_type: str, conf: float, quality: str = "1080p",
+def _start_pipeline(source: str, source_type: str, conf: float, quality: str = "auto",
                     direct: bool = False, codec: str = "h264"):
     global _pipeline
     with _pipeline_lock:
@@ -211,7 +214,7 @@ def start(req: StartRequest):
 
 
 @app.post("/api/upload")
-async def upload(file: UploadFile = File(...), quality: str = Form("1080p"),
+async def upload(file: UploadFile = File(...), quality: str = Form("auto"),
                  codec: str = Form("h264")):
     raw_name = Path(file.filename or "upload.mp4").name
     suffix = Path(raw_name).suffix.lower()

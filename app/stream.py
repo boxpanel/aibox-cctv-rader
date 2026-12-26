@@ -44,20 +44,20 @@ def _probe_stream(url: str, timeout: float = 10.0) -> bool:
         return False
 
 
-def resolve_stream(url: str, quality: str = "1080p") -> tuple[str, str]:
+def resolve_stream(url: str, quality: str = "auto") -> tuple[str, str]:
     """返回 (可播放流地址, 标题)。仅解析地址，不下载视频。
 
-    quality 控制解析出的分辨率上限：4k(2160) / 1440p / 1080p / 720p / 480p；
-    注意 YouTube 的 H.264(avc1) 最高只有 1080p，选 4k/1440p 会回落到 1080p。
+    quality 控制解析出的分辨率上限：auto/4k(2160) / 1440p / 1080p / 720p / 480p；
+    默认 auto 取最高画质；注意 YouTube 的 H.264(avc1) 最高只有 1080p，选更高会回落到 1080p。
     """
     if is_direct_stream(url):
         return url, ""
 
     import yt_dlp
 
-    heights = {"4k": 2160, "2160p": 2160, "1440p": 1440, "2k": 1440,
-               "1080p": 1080, "720p": 720, "480p": 480}
-    max_h = heights.get(str(quality).lower(), 1080)
+    heights = {"auto": 2160, "best": 2160, "4k": 2160, "2160p": 2160, "1440p": 1440,
+               "2k": 1440, "1080p": 1080, "720p": 720, "480p": 480}
+    max_h = heights.get(str(quality).lower(), 2160)
     min_h = int(max_h * 0.9)
     # 优先 H.264（avc1）：中继模式直接透传给浏览器 WebCodecs，无需转码。
     # 同分辨率下优先 30fps 档位（板端解码/下载帧数减半），但绝不能为了 30fps 降分辨率：

@@ -250,11 +250,22 @@ button.ghost:disabled { opacity: 0.35; cursor: not-allowed; }
   display: grid;
   place-items: center;
 }
-.stage canvas { display: none; max-width: 100%; max-height: 100%; width: auto; height: auto; }
+/* 画面铺满舞台并等比缩放：低分辨率源（如 480p/720p）也放大显示，
+   而不是按原始像素居中留大片黑边 */
+.stage canvas,
+.stage video {
+  display: none;
+  position: absolute;
+  inset: 0;
+  width: 100%;
+  height: 100%;
+  object-fit: contain;
+}
+.stage video { background: #000; }
+.stage #feed { background: #000; }
 .stage canvas.on { display: block; }
-.stage video { display: none; max-width: 100%; max-height: 100%; width: auto; height: auto; background: #000; }
 .stage video.on { display: block; }
-.stage #overlay { position: absolute; display: none; pointer-events: none; }
+.stage #overlay { position: absolute; display: none; pointer-events: none; background: transparent; }
 .stage #overlay.on { display: block; }
 .stage:fullscreen { margin: 0; border: 0; border-radius: 0; background: #000; }
 .stage:fullscreen canvas,

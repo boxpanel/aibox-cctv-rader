@@ -4,7 +4,7 @@
   <meta charset="UTF-8">
   <meta name="viewport" content="width=device-width, initial-scale=1.0">
   <title>CCTV Radar · 视频目标识别</title>
-  <link rel="stylesheet" href="/static/style.css?v=23">
+  <link rel="stylesheet" href="/static/style.css?v=24">
 </head>
 <body>
   <div class="app">
@@ -103,12 +103,12 @@
 
       <div class="section-title">画质</div>
       <select class="text-input" id="qualitySelect">
-        <option value="1080p">1080p 高清（推荐）</option>
+        <option value="auto" selected>自动 · 最高画质（推荐）</option>
+        <option value="1080p">1080p</option>
         <option value="720p">720p 流畅（低负载）</option>
         <option value="480p">480p 省流（最低负载）</option>
-        <option value="4k">原画 / 4K（本地或直链最高画质）</option>
       </select>
-      <p class="hint">在线视频（如 YouTube）受 H.264 编码限制最高 1080p，选更高会回落到 1080p；板端建议 720p 及以下更流畅。</p>
+      <p class="hint">默认自动选择最高画质；在线视频（如 YouTube）受 H.264 编码限制最高 1080p。板端负载高时可手动降到 720p/480p。</p>
 
       <div class="section-title">图例</div>
       <div class="legend">
@@ -236,7 +236,7 @@
   </div>
 
   <div class="toast" id="toast"></div>
-  <script src="/static/app.js?v=60"></script>
+  <script src="/static/app.js?v=61"></script>
   <script src="/static/radar_adc.js?v=3"></script>
 </body>
 </html>

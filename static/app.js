@@ -712,8 +712,19 @@ function overlayLoop() {
     return;
   }
 
-  const vr = videoEl.getBoundingClientRect();
-  if (!vr.width || !vr.height) return;
+  const box = videoEl.getBoundingClientRect();
+  if (!box.width || !box.height) return;
+  // <video> 用 object-fit: contain 铺满舞台：实际画面是元素框内居中的等比区域（可能有黑边），
+  // 叠框必须按这个画面区域对齐，直接用元素框会让框整体错位
+  const vw = videoEl.videoWidth || 1;
+  const vh = videoEl.videoHeight || 1;
+  const fit = Math.min(box.width / vw, box.height / vh);
+  const vr = {
+    width: vw * fit,
+    height: vh * fit,
+    left: box.left + (box.width - vw * fit) / 2,
+    top: box.top + (box.height - vh * fit) / 2,
+  };
   const stage = $("#stage").getBoundingClientRect();
   const dpr = window.devicePixelRatio || 1;
   const cw = Math.round(vr.width * dpr);
