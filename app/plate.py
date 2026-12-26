@@ -68,7 +68,8 @@ MEAN, STD = 0.588, 0.193
 # 实测对车牌字符的收益也很小，默认关闭，仅在离线排查时打开。
 USE_SR = False
 
-_lock = threading.Lock()
+# 可重入锁：_get() 持有锁补载边缘模型时会调用 _reload_edge_*（内部需要再次加锁）
+_lock = threading.RLock()
 _detector = None
 _recognizer = None
 _device = None
@@ -342,16 +343,23 @@ def _init_edge() -> bool:
 
 def _get():
     global _detector, _recognizer, _device, _failed
-    if _detector is not None or _edge_det is not None or _failed:
-        return _detector if _detector is not None else _edge_det
+    if _detector is not None or _failed:
+        return _detector
+    if _edge_det is not None and _edge_rec is not None:
+        return _edge_det
     with _lock:
-        if _detector is not None or _edge_det is not None or _failed:
-            return _detector if _detector is not None else _edge_det
+        if _detector is not None or _failed:
+            return _detector
+        if _edge_det is not None and _edge_rec is not None:
+            return _edge_det
+        if _edge_env_active():
+            # 边缘环境：云端按 det → pdet → rec 逐个下发，检测/识别可能先后到达；
+            # 按已落盘的文件补齐 runner，缺任意一个都保持“等待下发”，不回退 PyTorch（板端没有 torch）
+            if _ensure_edge_loaded():
+                return _edge_det
+            log.info("车牌边缘模型尚未就绪（等待云端同步下发）")
+            return None
         if not available():
-            if _edge_env_active():
-                # 边缘盒子刚启动、模型可能还在云端下发流程里：不要永久置失败，等文件到位后可重试
-                log.info("车牌边缘模型尚未就绪（等待云端同步下发）")
-                return None
             _failed = True
             log.warning("车牌专用模型缺失，车牌改用通用 OCR")
             return None
@@ -374,22 +382,21 @@ def _get():
     return _detector if _detector is not None else _edge_det
 
 
-def _edge_reload_ready() -> bool:
-    """边缘模式热更新前确保检测+识别 runner 都已加载。"""
-    if _edge_det is not None and _edge_rec is not None:
-        return True
-    if not _edge_active():
-        return False
-    if _get() is None:
-        return False
+def _ensure_edge_loaded() -> bool:
+    """按 models/rknn 下已落盘的文件补齐边缘车牌检测 / 识别 runner。
+
+    云端首次下发时检测与识别模型分两步到达：先到的先加载保留，
+    另一个到位后即可组成完整可用的车牌模型，不会被当成“未就绪”回滚。
+    """
+    if _edge_det is None and (POSE_RKNN.exists() or POSE_ONNX.exists()):
+        _reload_edge_detector(POSE_RKNN if POSE_RKNN.exists() else POSE_ONNX)
+    if _edge_rec is None and (REC_RKNN.exists() or REC_ONNX.exists()):
+        _reload_edge_recognizer(REC_RKNN if REC_RKNN.exists() else REC_ONNX)
     return _edge_det is not None and _edge_rec is not None
 
 
 def _reload_edge_recognizer(path: Path) -> bool:
     global _edge_rec, _edge_rec_kind, _edge_rec_sha
-    if not _edge_reload_ready():
-        log.warning("车牌识别边缘模型热更新失败：边缘后端未就绪（%s）", path)
-        return False
     if not path.exists():
         log.warning("车牌识别模型文件不存在: %s", path)
         return False
@@ -431,9 +438,6 @@ def _reload_edge_recognizer(path: Path) -> bool:
 
 def _reload_edge_detector(path: Path) -> bool:
     global _edge_det, _edge_det_kind, _edge_det_size, _edge_det_names, _edge_det_sha
-    if not _edge_reload_ready():
-        log.warning("车牌检测边缘模型热更新失败：边缘后端未就绪（%s）", path)
-        return False
     if not path.exists():
         log.warning("车牌检测模型文件不存在: %s", path)
         return False
