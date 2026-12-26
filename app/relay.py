@@ -227,16 +227,13 @@ class RelayPipeline(threading.Thread):
 
         options = {"rtsp_transport": "tcp", "stimeout": "5000000"} \
             if self.source_type == "rtsp" else {}
-        if url.lower().startswith(("https://", "rtsps://", "rtmps://")):
-            # 自签名证书的网络源：跳过 FFmpeg/PyAV 的证书校验，避免 certificate verify failed
-            options["tls_verify"] = "0"
         if self.source_type == "web":
             # 部分 CDN（如 googlevideo）要求带浏览器 UA/Referer，否则返回 403
-            options["headers"] = (
+            options = {"headers": (
                 "User-Agent: Mozilla/5.0 (Windows NT 10.0; Win64; x64) "
                 "AppleWebKit/537.36 (KHTML, like Gecko) Chrome/124.0 Safari/537.36\r\n"
                 "Referer: https://www.youtube.com/\r\n"
-            )
+            )}
         container = av.open(url, options=options) if options else av.open(url)
         stream = container.streams.video[0]
         stream.thread_type = "AUTO"
