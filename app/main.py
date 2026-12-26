@@ -364,6 +364,30 @@ def status():
             st["det_infer_ms"] = getattr(det_obj, "last_infer_ms", 0.0)
             st["det_pred_count"] = getattr(det_obj, "last_pred_count", 0)
             st["det_keep_count"] = getattr(det_obj, "last_keep_count", 0)
+            st["det_last_error"] = getattr(det_obj, "last_error", "") or ""
+    except Exception:
+        pass
+    try:
+        # 中继管线诊断：解复用包数 → 送入解码 → 解码出帧 → 检测阶段，定位「检测 0 FPS」卡在哪
+        p = _pipeline
+        if p is not None and hasattr(p, "_stat_demux"):
+            st["relay_diag"] = {
+                "demux": p._stat_demux,
+                "key": p._stat_key,
+                "fed": p._stat_fed,
+                "frames": p._stat_frames,
+                "dec_err": p._stat_dec_err,
+                "dec_err_msg": p._stat_dec_err_msg,
+                "fmt_err": p._stat_fmt_err,
+                "fmt_err_msg": p._stat_fmt_err_msg,
+                "det_err": p._stat_det_err,
+                "det_err_msg": p._stat_det_err_msg,
+                "detect_stage": p._detect_stage,
+                "detect_busy": bool(getattr(p, "_detect_busy", False)),
+                "decoder": p._dec_mode,
+                "decode_thread": bool(p._decode_thread and p._decode_thread.is_alive()),
+                "detect_thread": bool(p._detect_thread and p._detect_thread.is_alive()),
+            }
     except Exception:
         pass
     st.update(_model_status())

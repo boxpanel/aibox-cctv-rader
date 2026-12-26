@@ -174,6 +174,21 @@ class RelayPipeline(threading.Thread):
         self._pts_origin: tuple[float, float] | None = None
         self._tracker = None
 
+        # 诊断统计（/api/status 暴露，排查「检测 0 FPS」看卡在哪一环）
+        self._stat_demux = 0       # 已解复用的包数
+        self._stat_key = 0         # 关键帧包数
+        self._stat_fed = 0         # 交给检测解码队列的包数
+        self._stat_frames = 0      # 检测解码出帧数
+        self._stat_dec_err = 0     # 解码异常次数
+        self._stat_dec_err_msg = ""
+        self._stat_fmt_err = 0     # 缩放转 BGR 失败次数
+        self._stat_fmt_err_msg = ""
+        self._stat_det_err = 0     # 检测循环异常次数
+        self._stat_det_err_msg = ""
+        self._detect_stage = ""    # 最近一次检测所处阶段（排查卡死用）
+        self._dec_mode = ""        # rkmpp / soft
+        self._dec_logged = False
+
     # ---------- 生命周期 ----------
     def stop(self):
         self.stop_event.set()
@@ -366,6 +381,7 @@ class RelayPipeline(threading.Thread):
                     self._stream_ts = ts
                 state.push_h264(ts, data, key, self._cfg)
                 self._feed_decoder(key, data, ts, mode, pts_sec)
+                self._stat_demux += 1
                 self.predict_and_push()
 
                 next_at += budget
@@ -396,9 +412,11 @@ class RelayPipeline(threading.Thread):
             return
         if key:
             # 关键帧是新的解码起点，先清掉积压的旧包，避免关键帧挤不进队列
+            self._stat_key += 1
             self._drain_packets()
         try:
             self._packets.put_nowait((key, ts, data, mode, pts_sec))
+            self._stat_fed += 1
             self._need_key = False
         except queue.Full:
             self._need_key = True
@@ -453,6 +471,11 @@ class RelayPipeline(threading.Thread):
             try:
                 if ctx is None:
                     ctx, hw_active = self._create_decoder()
+                    self._dec_mode = "rkmpp" if hw_active else "soft"
+                    if not self._dec_logged:
+                        self._dec_logged = True
+                        log.info("检测解码器就绪: %s（%s）", self._codec_name or self._cfg.get("codec"),
+                                 self._dec_mode)
                 payload = data
                 if mode == "avcc":
                     # avcc 长度前缀 → annexb 起始码，并给关键帧补 SPS/PPS
@@ -477,6 +500,7 @@ class RelayPipeline(threading.Thread):
                 # 自带的 pts 按同一条 PTS→挂钟 换算算回显示时刻，否则会把旧帧当成
                 # 当前包时刻（检测结果滞后/错位几帧，表现为框跟在车后面）。
                 if frames:
+                    self._stat_frames += len(frames)
                     try:
                         last = frames[-1]
                         origin = self._pts_origin
@@ -486,11 +510,19 @@ class RelayPipeline(threading.Thread):
                     except Exception:
                         pass
             except Exception as exc:
-                log.debug("解码失败: %s", exc)
-                if hw_active and ctx is not None:
-                    # 硬解异常（输入不兼容等）：销毁后回退软解；从下一个关键帧重新开始解码
-                    log.warning("RKMPP 硬解解码异常，回退软解: %s", exc)
-                    self._hw_decode_failed = True
+                self._stat_dec_err += 1
+                msg = f"{type(exc).__name__}: {exc}"[:200]
+                self._stat_dec_err_msg = msg
+                if self._stat_dec_err <= 3 or self._stat_dec_err % 200 == 0:
+                    log.warning("检测解码失败（第 %d 次，%s）：%s", self._stat_dec_err,
+                                "硬解" if hw_active else "软解", msg)
+                if ctx is not None:
+                    # 硬解失败回退软解；软解也失败同样销毁重建，否则一个坏上下文会
+                    # 一直抛异常、一帧都解不出来（表现为检测 0 FPS）
+                    if hw_active:
+                        self._hw_decode_failed = True
+                        self._dec_mode = "soft"
+                        log.warning("RKMPP 硬解解码异常，回退软解: %s", exc)
                     self._need_key = True
                     try:
                         ctx.close()
@@ -498,6 +530,8 @@ class RelayPipeline(threading.Thread):
                         pass
                     ctx = None
                     hw_active = False
+                else:
+                    time.sleep(0.05)
                 continue
             # 解不出帧时（B 帧乱序，旧帧还在解码器里）不能报「最新帧」时间戳
             if not frames:
@@ -518,7 +552,10 @@ class RelayPipeline(threading.Thread):
                     small = frame.reformat(width=width, height=height, format="bgr24")
                     arr = small.to_ndarray()
                 except Exception as exc:
-                    log.debug("取帧失败: %s", exc)
+                    self._stat_fmt_err += 1
+                    self._stat_fmt_err_msg = f"{type(exc).__name__}: {exc}"[:200]
+                    if self._stat_fmt_err <= 3:
+                        log.warning("检测缩放/转 BGR 失败: %s", exc)
                     continue
                 _timer_decode.add("缩放转BGR", time.perf_counter() - t0)
                 with self._cond:
@@ -573,8 +610,10 @@ class RelayPipeline(threading.Thread):
 
             try:
                 t0 = time.perf_counter()
+                self._detect_stage = "detect"
                 detections = detector.detect(frame, conf=self.conf)
                 _timer_detect.add("YOLO检测", time.perf_counter() - t0)
+                self._detect_stage = "track"
                 weak = detector.last_weak
                 try:
                     cloud_sync.report_detections(frame, detections, weak)
@@ -621,11 +660,22 @@ class RelayPipeline(threading.Thread):
                 _timer_detect.add("快照推送", time.perf_counter() - t0)
                 state.set_status(fps=round(fps, 1), detect_fps=round(fps, 1),
                                  elapsed=round(now - self._start_ts, 1))
+                self._detect_stage = "done"
+            except Exception as exc:
+                # 检测线程不能因单帧异常退出（否则后面全是 0 FPS），记录后继续下一帧
+                self._stat_det_err += 1
+                self._stat_det_err_msg = f"{self._detect_stage}: {type(exc).__name__}: {exc}"[:200]
+                if self._stat_det_err <= 3:
+                    log.exception("检测循环异常（第 %d 次）: %s", self._stat_det_err, exc)
             finally:
                 with self._cond:
                     self._detect_busy = False
             # 检测完立刻按当前播放进度推一次，不用等下一帧码流
-            self.predict_and_push()
+            try:
+                self.predict_and_push()
+            except Exception as exc:
+                if self._stat_det_err <= 3:
+                    log.warning("检测结果推送异常: %s", exc)
 
     def predict_and_push(self):
         """把跟踪结果外推到「码流已经发到的时刻」，供 /ws/targets 推送。
