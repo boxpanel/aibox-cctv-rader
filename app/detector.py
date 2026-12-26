@@ -108,7 +108,17 @@ class Detector:
         if self._init_edge():
             self._warmup_edge()
             return
-        self._init_torch(weights)
+        # 边缘环境（RKNN/ONNX）模型文件未到位时不要直接抛 "No module named 'torch'"：
+        # 板端精简安装本来就没有 torch，报 torch 缺失会误导排查，这里给出明确的“等待模型下发”提示
+        try:
+            self._init_torch(weights)
+        except ModuleNotFoundError as exc:
+            if exc.name in ("torch", "ultralytics"):
+                raise RuntimeError(
+                    "检测模型尚未就绪：models/rknn/ 下缺少本机可用的模型文件，且未安装 "
+                    f"{exc.name}；请确认云端模型服务器已发布对应平台产物，待模型自动下发完成后再开始分析"
+                ) from exc
+            raise
 
     def _init_edge(self) -> bool:
         """优先使用 RKNN/ONNX 边缘模型（RK3568 板端必须有；本机可用 CCTV_BACKEND=ort 验证）。"""
