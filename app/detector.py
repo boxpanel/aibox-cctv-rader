@@ -61,6 +61,38 @@ MAX_ASPECT = {"car": 1.3, "bus": 2.6, "truck": 2.8, "motorcycle": 1.5, "bicycle"
 # 估算车辆框最高不能超过画面高度的这个比例（只拦异常高的远景误检框）
 MAX_H_FRAC = 0.75
 
+def _resolve_head_meta(output, meta_classes: int, meta_names: dict) -> tuple[int, dict]:
+    """用一次真实推理的输出形状校对类别数。
+
+    服务端产物与 meta 可能对不上（例如 meta 写 9 类交通模型，实际权重仍是 80 类 COCO，
+    输出 (84, 8400)）；只按 meta 的类别数解码会直接抛「YOLO 输出形状不匹配」，检测全挂。
+    这里以模型实际输出通道数 4+K 为准，类别名不配套时回退默认 COCO 映射。
+    """
+    try:
+        arr = np.asarray(output)
+        while arr.ndim > 2:
+            arr = arr[0]
+        if arr.ndim != 2:
+            return meta_classes, meta_names
+        channels = min(arr.shape)
+        if channels <= 4 or channels > 512:
+            return meta_classes, meta_names
+        real = channels - 4
+        if real == meta_classes:
+            return meta_classes, meta_names
+        if real == DEFAULT_COCO_CLASSES:
+            fixed = dict(DEFAULT_COCO_NAMES)
+        elif len(meta_names) == real:
+            fixed = meta_names
+        else:
+            fixed = {i: str(i) for i in range(real)}
+        log.warning("检测模型实际输出 %d 类，与 meta 标注的 %d 类不一致，按实际输出解码",
+                    real, meta_classes)
+        return real, fixed
+    except Exception:
+        return meta_classes, meta_names
+
+
 CN_NAMES = {
     "person": "行人",
     "bicycle": "自行车",
@@ -165,9 +197,13 @@ class Detector:
         try:
             with self._infer_lock:
                 t0 = time.perf_counter()
-                self._edge.infer(yolo_input(blank, self._edge_kind))
+                out = self._edge.infer(yolo_input(blank, self._edge_kind))
                 cost = (time.perf_counter() - t0) * 1000
-            log.info("检测模型预热完成（%s，首帧 %.0fms）", self.device_label, cost)
+            if out:
+                self._edge_num_classes, self._edge_names = _resolve_head_meta(
+                    out[0], self._edge_num_classes, self._edge_names)
+            log.info("检测模型预热完成（%s，首帧 %.0fms，%d 类）",
+                     self.device_label, cost, self._edge_num_classes)
         except Exception as exc:
             self.last_error = f"边缘检测模型预热失败: {exc}"
             log.warning("检测模型预热失败（%s）: %s", self.device_label, exc)
@@ -301,8 +337,10 @@ class Detector:
             imgsz = int(meta.get("imgsz") or self.imgsz)
             blank = np.zeros((imgsz, imgsz, 3), dtype=np.uint8)
             t0 = time.perf_counter()
-            runner.infer(yolo_input(blank, kind))
+            out = runner.infer(yolo_input(blank, kind))
             cost = (time.perf_counter() - t0) * 1000
+            if out:
+                num_classes, names = _resolve_head_meta(out[0], num_classes, names)
         except Exception as exc:
             self.last_error = f"边缘检测模型加载/预热失败: {exc}"
             log.warning("边缘检测模型热更新失败，保留旧模型: %s", exc)
@@ -389,10 +427,21 @@ class Detector:
             outs = self._edge.infer(inp)
             cost_ms = (time.perf_counter() - t0) * 1000
         self._watch_edge_latency(cost_ms)
-        preds = decode_detect(
-            outs[0], ratio, pad, conf=min_conf, iou=0.7,
-            num_classes=self._edge_num_classes,
-        )
+        try:
+            preds = decode_detect(
+                outs[0], ratio, pad, conf=min_conf, iou=0.7,
+                num_classes=self._edge_num_classes,
+            )
+        except ValueError:
+            # 运行中模型输出类别数与 meta 不一致：按实际输出自动纠正后重解一次
+            classes, names = _resolve_head_meta(outs[0], self._edge_num_classes, self._edge_names)
+            if classes == self._edge_num_classes:
+                raise
+            self._edge_num_classes, self._edge_names = classes, names
+            preds = decode_detect(
+                outs[0], ratio, pad, conf=min_conf, iou=0.7,
+                num_classes=self._edge_num_classes,
+            )
         out: list[dict] = []
         weak: list[dict] = []
         for cls_id, score, box in preds:
