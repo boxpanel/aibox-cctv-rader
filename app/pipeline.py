@@ -397,7 +397,13 @@ class Pipeline(threading.Thread):
             if cap is not None and cap.isOpened():
                 cap.set(cv2.CAP_PROP_BUFFERSIZE, 1)
             if cap is None or not cap.isOpened():
-                raise RuntimeError("无法打开视频源，请检查路径、RTSP 地址或网络视频链接")
+                low = str(self.source or "").lower()
+                detail = ""
+                if low.startswith(("https://", "rtsps://")):
+                    detail = "（HTTPS 源已跳过自签名证书校验，仍失败请确认地址可访问、网络连通且为有效视频流）"
+                elif low.startswith(("http://", "rtsp://")):
+                    detail = "（请确认地址可访问、网络连通且为有效视频流）"
+                raise RuntimeError("无法打开视频源，请检查路径、RTSP 地址或网络视频链接" + detail)
 
             state.set_status(message="正在分析")
             self._detect_thread = threading.Thread(
@@ -674,11 +680,18 @@ class Pipeline(threading.Thread):
 
     def _open_retry(self, source: str, timeout: float | None, rtsp: bool = False):
         """反复尝试打开视频源；timeout 为 None 表示一直等（直通模式下等 MediaMTX 出流）。"""
-        if rtsp:
-            os.environ.setdefault(
-                "OPENCV_FFMPEG_CAPTURE_OPTIONS",
-                "rtsp_transport;tcp|stimeout;5000000",
-            )
+        low = str(source or "").lower()
+        opts: list[str] = []
+        if rtsp or low.startswith(("rtsp://", "rtsps://")):
+            opts += ["rtsp_transport;tcp", "stimeout;5000000"]
+        if low.startswith(("https://", "rtsps://", "rtmps://")):
+            # 网络摄像头 / 自建服务器常用自签名证书，FFmpeg 默认校验证书会报
+            # "certificate verify failed" 直接打不开，这里统一跳过证书校验
+            opts.append("tls_verify;0")
+        if opts:
+            os.environ["OPENCV_FFMPEG_CAPTURE_OPTIONS"] = "|".join(opts)
+        else:
+            os.environ.pop("OPENCV_FFMPEG_CAPTURE_OPTIONS", None)
         deadline = time.time() + timeout if timeout else None
         while not self.stop_event.is_set():
             if deadline is not None and time.time() >= deadline:
