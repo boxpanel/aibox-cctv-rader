@@ -221,36 +221,48 @@ class RelayPipeline(threading.Thread):
     # ---------- 打开源 ----------
     def _open(self):
         source = self.source
-        if self.source_type == "web":
-            from .stream import resolve_stream
-            state.set_status(message="正在解析视频地址...")
-            url, title = resolve_stream(source, self.quality)
-            state.set_status(title=title or "网络视频流", message="正在连接视频流...")
-        else:
-            url = source
+        url = source
+        container = None
+        # 网络视频直链的签名/节点偶尔会被 googlevideo 403 拒绝，重新解析会换到新链接
+        attempts = 4 if self.source_type == "web" else 1
+        for attempt in range(attempts):
+            if self.source_type == "web":
+                from .stream import resolve_stream
+                state.set_status(message="正在解析视频地址...")
+                url, title = resolve_stream(source, self.quality)
+                state.set_status(title=title or "网络视频流", message="正在连接视频流...")
 
-        options: dict = {}
-        if self.source_type == "rtsp":
-            options.update({"rtsp_transport": "tcp", "stimeout": "5000000"})
-        if url.lower().startswith(("https://", "rtsps://", "rtmps://")):
-            # 系统 CA 包过旧时用 pip 自带的 certifi 证书包（仍正常校验证书）：
-            # SSL_CERT_FILE 给 OpenCV 软解用，ca_file 给 PyAV/FFmpeg 用
+            options: dict = {}
+            if self.source_type == "rtsp":
+                options.update({"rtsp_transport": "tcp", "stimeout": "5000000"})
+            if url.lower().startswith(("https://", "rtsps://", "rtmps://")):
+                # 系统 CA 包过旧时用 pip 自带的 certifi 证书包（仍正常校验证书）：
+                # SSL_CERT_FILE 给 OpenCV 软解用，ca_file 给 PyAV/FFmpeg 用
+                try:
+                    import certifi
+                    if not os.environ.get("SSL_CERT_FILE"):
+                        os.environ["SSL_CERT_FILE"] = certifi.where()
+                    options["ca_file"] = certifi.where()
+                except Exception:
+                    pass
+            if self.source_type == "web":
+                # 部分 CDN（如 googlevideo）要求带 Range 与浏览器 UA/Referer，否则返回 403
+                options["headers"] = (
+                    "Range: bytes=0-\r\n"
+                    "User-Agent: Mozilla/5.0 (Windows NT 10.0; Win64; x64) "
+                    "AppleWebKit/537.36 (KHTML, like Gecko) Chrome/124.0 Safari/537.36\r\n"
+                    "Referer: https://www.youtube.com/\r\n"
+                )
             try:
-                import certifi
-                if not os.environ.get("SSL_CERT_FILE"):
-                    os.environ["SSL_CERT_FILE"] = certifi.where()
-                options["ca_file"] = certifi.where()
-            except Exception:
-                pass
-        if self.source_type == "web":
-            # 部分 CDN（如 googlevideo）要求带 Range 与浏览器 UA/Referer，否则返回 403
-            options["headers"] = (
-                "Range: bytes=0-\r\n"
-                "User-Agent: Mozilla/5.0 (Windows NT 10.0; Win64; x64) "
-                "AppleWebKit/537.36 (KHTML, like Gecko) Chrome/124.0 Safari/537.36\r\n"
-                "Referer: https://www.youtube.com/\r\n"
-            )
-        container = av.open(url, options=options) if options else av.open(url)
+                container = av.open(url, options=options) if options else av.open(url)
+                break
+            except Exception as exc:
+                if attempt >= attempts - 1:
+                    raise
+                log.warning("打开视频流失败（第 %d/%d 次），重新解析地址后重试：%s",
+                            attempt + 1, attempts, exc)
+                state.set_status(message="视频流被拒绝，正在重新解析地址...")
+                time.sleep(0.5)
         stream = container.streams.video[0]
         stream.thread_type = "AUTO"
 
