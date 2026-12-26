@@ -46,7 +46,13 @@ OCR_MIN_CAR_W = 90  # 1080p 下的最小车辆宽度，4K 按比例放大；过�
 # 建轨最小宽度（1080p）：比 OCR 门槛松，保留「远处刚出现、之后会开近」的车；
 # 只挡掉十几像素宽的远景噪声（车位、反光、交通灯），它们永远读不出车牌
 TRACK_MIN_CAR_W = 48
-OCR_RETRY_SEC = 0.6  # 同一辆车两次 OCR 的最小间隔
+# 单核 NPU（RK3568）上 OCR 和整车检测抢同一个核：OCR 重试太密会把检测推理从
+# ~450ms 拖到 700ms+（检测掉到 1.2~1.6 FPS），所以重试间隔放宽、连续失败按
+# 尝试次数线性退避，每轮只优先提交车身最大（最近）的少量车辆
+OCR_RETRY_SEC = 1.5  # 同一辆车两次 OCR 的最小间隔
+OCR_RETRY_BACKOFF = 0.5  # 每失败一次间隔增加的比例，最多加倍 5 次
+OCR_RETRY_BACKOFF_MAX = 5
+OCR_BATCH = 2  # 每轮最多提交 OCR 的车辆数
 OCR_MAX_ATTEMPTS = 16  # 覆盖车辆由远及近的全过程，低置信度结果会被后续结果覆盖
 # 中继推送最多把检测结果外推多久：要盖住「检测帧 → 当前码流帧」的整段滞后
 # （5~7fps 检测时实测 300~650ms），又不能在检测断档时把框推到画面外。
@@ -123,6 +129,13 @@ def _crop_roi_yuv420p(vf, bbox):
     frame = av.VideoFrame.from_ndarray(out.reshape(rh * 3 // 2, rw), format="yuv420p")
     crop = frame.reformat(format="bgr24").to_ndarray()
     return crop.copy(), (x0, y0)
+
+
+def _ocr_retry_interval(track) -> float:
+    """同一辆车两次 OCR 的最小间隔：连续失败越多间隔越长（线性退避）。"""
+    attempts = max(0, int(getattr(track, "ocr_attempts", 0) or 0))
+    factor = 1.0 + OCR_RETRY_BACKOFF * min(attempts, OCR_RETRY_BACKOFF_MAX)
+    return OCR_RETRY_SEC * factor
 
 
 class RelayPipeline(threading.Thread):
@@ -721,11 +734,14 @@ class RelayPipeline(threading.Thread):
         now = time.time()
         min_w = OCR_MIN_CAR_W * self._src_w / 1920
         # 太小的车（车牌不足 40 像素）先不算尝试次数，等开近了再识别；
-        # 同一辆车按间隔重试，避免占满 OCR 队列。
+        # 同一辆车按间隔重试（连续失败按尝试次数退避），避免占满 OCR 队列。
         pending = [t for t in tracks
-                   if t.bbox[2] >= min_w and now - t.ocr_last >= OCR_RETRY_SEC]
+                   if t.bbox[2] >= min_w
+                   and now - t.ocr_last >= _ocr_retry_interval(t)]
         if not pending:
             return
+        # 优先近车（车身大、车牌更可能读得出），减少无效 OCR 占用 NPU
+        pending.sort(key=lambda t: t.bbox[2], reverse=True)
         with self._frame_lock:
             vf = None
             if self._detect_av is not None and self._detect_av[0] == ts:
@@ -783,7 +799,7 @@ class RelayPipeline(threading.Thread):
             hint = None if stale else plate_hint(track)
             self._plate.submit(track, crop, offset, hint)
             count += 1
-            if count >= 4:
+            if count >= OCR_BATCH:
                 break
         if count:
             _timer_ocr.add("排队总耗时", time.perf_counter() - t_all)

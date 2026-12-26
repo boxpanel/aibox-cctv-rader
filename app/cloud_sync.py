@@ -759,6 +759,16 @@ def _model_specs():
     return out
 
 
+def rknn_quant() -> str:
+    """RKNN 模型请求的量化精度（CCTV_RKNN_QUANT，默认 fp16）。
+
+    默认 fp16：INT8 产物对 YOLO 输出张量做单 scale 量化时会把置信度（0~1）压成 0
+    （bbox 坐标占满量化范围）。服务端修好 INT8 输出后可设 CCTV_RKNN_QUANT=int8 切回，
+    RK3568 NPU 上 INT8 吞吐约为 FP16 的 2 倍；服务端没有该量化产物时会自动回落。
+    """
+    return (os.environ.get("CCTV_RKNN_QUANT") or "fp16").strip().lower() or "fp16"
+
+
 def _fetch_latest(kind: str, target: dict | None = None) -> dict | None:
     params = {"kind": kind}
     if target:
@@ -768,9 +778,7 @@ def _fetch_latest(kind: str, target: dict | None = None) -> dict | None:
         if target.get("accelerator"):
             params["accelerator"] = target["accelerator"]
         if target.get("backend") == "rknn":
-            # RKNN 优先取 FP16 产物：INT8 产物对 YOLO 输出张量做单 scale 量化时会把
-            # 置信度（0~1）压成 0（bbox 坐标占满量化范围）；服务端没有 fp16 时会自动回落 int8
-            params["quant"] = "fp16"
+            params["quant"] = rknn_quant()
     resp = _session().get(f"{CLOUD_URL}/api/label/models/latest", params=params,
                           headers=_headers(), timeout=10)
     resp.raise_for_status()

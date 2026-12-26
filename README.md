@@ -97,6 +97,8 @@ start.bat
 | `CCTV_DET_BACKEND` / `CCTV_PLATE_BACKEND` | 分别指定检测 / 车牌推理后端 | 自动判断 |
 | `CCTV_PLATFORM` | 强制平台名（如 `rk3568`、`x86_64`） | 自动识别 |
 | `CCTV_HWDECODE` | 设为 `0` 强制关闭 RKMPP 硬件解码，回退 CPU 软解 | `1`（自动） |
+| `CCTV_HW_OWNED` | 设为 `0` 让 RKMPP 硬解帧每帧自动下载到系统内存（排查用；默认留设备内存按需下载） | `1` |
+| `CCTV_RKNN_QUANT` | RKNN 模型请求的量化精度（服务端 `int8` 输出层修好后可设 `int8` 提速约 2 倍） | `fp16` |
 
 ## 📦 模型文件说明
 

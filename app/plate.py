@@ -778,8 +778,12 @@ def _recognize_best(rect_body, warp_body=None):
     """矩形裁剪是基线；透视校正只在矩形读不出有效车牌时作为补救。
 
     这样角点不准或校正后边缘被裁掉时不会比原来更差，斜视车牌仍有额外机会。
+    基础结果已经读出合法车牌且置信度达标时不再跑增强/放大等 TTA：RK3568 只有
+    单核 NPU，每次多跑 4~6 路 CRNN 会和整车检测抢算力，把检测帧率拖到 1~2 FPS。
     """
     base = _forward(rect_body)
+    if _text_ok(base[0]) and base[1] >= ACCEPT_CONF:
+        return base
     text, conf, color, cconf = _pick([base] + _tta_candidates(rect_body))
     if warp_body is None or (_text_ok(text) and conf >= ACCEPT_CONF):
         return text, conf, color, cconf

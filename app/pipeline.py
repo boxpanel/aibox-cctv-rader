@@ -648,7 +648,12 @@ class Pipeline(threading.Thread):
 
     # ---------- 辅助 ----------
     MIN_PLATE_WIDTH = 90  # 1080p 下的最小车辆宽度，4K 按比例放大；过大会漏掉远处车牌
-    OCR_RETRY_SEC = 0.6
+    # 单核 NPU 上 OCR 和整车检测抢同一个核：重试间隔放宽、连续失败线性退避，
+    # 每轮只优先提交车身最大的少量车辆
+    OCR_RETRY_SEC = 1.5
+    OCR_RETRY_BACKOFF = 0.5
+    OCR_RETRY_BACKOFF_MAX = 5
+    OCR_BATCH = 2
     OCR_MAX_ATTEMPTS = 16
 
     def _queue_ocr(self, frame, tracker: Tracker, frame_idx: int):
@@ -660,12 +665,22 @@ class Pipeline(threading.Thread):
         # 太小/刚识别过的车跳过：太小的车不消耗尝试次数，等开近再识别
         min_width = self.MIN_PLATE_WIDTH * width / 1920
         now = time.time()
-        count = 0
+        pending = []
         for track in tracker.vehicles_needing_ocr(
             max_attempts=self.OCR_MAX_ATTEMPTS, min_good_conf=PLATE_GOOD_CONF
         ):
-            if track.bbox[2] < min_width or now - track.ocr_last < self.OCR_RETRY_SEC:
+            if track.bbox[2] < min_width:
                 continue
+            attempts = max(0, int(getattr(track, "ocr_attempts", 0) or 0))
+            interval = self.OCR_RETRY_SEC * (
+                1.0 + self.OCR_RETRY_BACKOFF * min(attempts, self.OCR_RETRY_BACKOFF_MAX)
+            )
+            if now - track.ocr_last < interval:
+                continue
+            pending.append(track)
+        pending.sort(key=lambda t: t.bbox[2], reverse=True)
+        count = 0
+        for track in pending:
             crop, offset = extract_region(frame, track.bbox)
             if crop is None:
                 continue
@@ -673,7 +688,7 @@ class Pipeline(threading.Thread):
             hint = None if plate_stale(track) else plate_hint(track)
             self._plate_worker.submit(track, crop, offset, hint)
             count += 1
-            if count >= 4:
+            if count >= self.OCR_BATCH:
                 break
 
     def _ocr_now(self, frame, tracker: Tracker):
