@@ -31,7 +31,12 @@ if [ ! -f "$SCRIPT_DIR/app/main.py" ] || [ ! -f "$SCRIPT_DIR/requirements.txt" ]
   REPO_DIR="${CCTV_RADAR_DIR:-$HOME/aibox-cctv-rader}"
   if [ -d "$REPO_DIR/.git" ]; then
     echo "[引导] 检测到已存在的仓库 $REPO_DIR，正在拉取最新代码…"
-    git -C "$REPO_DIR" pull --ff-only
+    if ! git -C "$REPO_DIR" pull --ff-only; then
+      echo "[引导][错误] 拉取最新代码失败（仓库内有本地修改与更新冲突，或网络异常）。"
+      echo "         可先丢弃本地修改再重新执行安装："
+      echo "           git -C \"$REPO_DIR\" checkout -- . && git -C \"$REPO_DIR\" pull --ff-only"
+      exit 1
+    fi
   else
     # 引导克隆依赖 git：缺失时自动安装（root 直接装，非 root 尝试 sudo）
     if ! command -v git &>/dev/null; then
