@@ -734,6 +734,17 @@ class RelayPipeline(threading.Thread):
                 vf = self._last_frame
         if vf is None:
             return
+        # 硬解帧（is_hw_owned）留在设备内存、没有可读的 planes：先下载转成 yuv420p，
+        # 后续按 ROI 平面切片裁剪，避免每次 OCR 都整帧转 BGR
+        try:
+            fmt_name = vf.format.name
+        except Exception:
+            fmt_name = ""
+        if fmt_name != "yuv420p":
+            try:
+                vf = vf.reformat(format="yuv420p")
+            except Exception as exc:
+                log.debug("原始帧转 yuv420p 失败: %s", exc)
         t_all = time.perf_counter()
         full = None
         use_roi = getattr(getattr(vf, "format", None), "name", "") == "yuv420p"

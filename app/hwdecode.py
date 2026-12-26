@@ -59,11 +59,20 @@ def available() -> bool:
     return _avail
 
 
-def _make_hwaccel():
+def hw_owned_enabled() -> bool:
+    """解码帧是否留在设备内存（按需下载）。默认开；CCTV_HW_OWNED=0 可退回每帧自动下载。"""
+    return os.getenv("CCTV_HW_OWNED", "1").strip().lower() not in ("0", "off", "false", "no")
+
+
+def _make_hwaccel(owned: bool | None = None):
     from av.codec.hwaccel import HWAccel
 
-    # is_hw_owned=False：解码帧自动下载到系统内存（yuv420p/nv12），便于转 BGR / numpy
-    return HWAccel("rkmpp", allow_software_fallback=False, is_hw_owned=False)
+    # is_hw_owned=True：解码帧留在设备内存（DRM_PRIME），只有真正要转 BGR（检测取帧 / OCR 裁图）
+    # 时才下载到系统内存。4K60 VP9 每帧都自动下载 ≈ 12MB×60 ≈ 750MB/s 内存拷贝，会把 CPU
+    # 吃满、把 RKNN 推理从 ~350ms 拖慢到 600~850ms（检测只剩 1.2 FPS）。
+    if owned is None:
+        owned = hw_owned_enabled()
+    return HWAccel("rkmpp", allow_software_fallback=False, is_hw_owned=owned)
 
 
 def av_options(source: str, source_type: str = "") -> dict:
@@ -86,8 +95,8 @@ def av_options(source: str, source_type: str = "") -> dict:
     return options
 
 
-def make_decoder(codec_name: str):
-    """创建 RKMPP 硬解 CodecContext（codec_name: h264/hevc）；不可用返回 None。"""
+def make_decoder(codec_name: str, owned: bool | None = None):
+    """创建 RKMPP 硬解 CodecContext（codec_name: h264/hevc/vp9）；不可用返回 None。"""
     if not available():
         return None
     dec = _DECODERS.get(str(codec_name or "").lower())
@@ -95,7 +104,7 @@ def make_decoder(codec_name: str):
         return None
     import av
 
-    ctx = av.CodecContext.create(dec, "r", hwaccel=_make_hwaccel())
+    ctx = av.CodecContext.create(dec, "r", hwaccel=_make_hwaccel(owned))
     codec = getattr(ctx, "codec", None)
     if codec is None or (codec.name or "").lower() != dec:
         raise RuntimeError(f"RKMPP 解码器不可用: {dec}")
@@ -137,7 +146,7 @@ class HwCapture:
         container = av.open(
             source,
             options=options or None,
-            hwaccel=_make_hwaccel(),
+            hwaccel=_make_hwaccel(False),  # HwCapture 逐帧读成 BGR，直接下载更直接
             video_decoder=decoder,
         )
         stream = container.streams.video[0]
