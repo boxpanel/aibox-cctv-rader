@@ -316,6 +316,7 @@ class Pipeline(threading.Thread):
                  quality: str = "4k", direct: bool = False):
         super().__init__(daemon=True, name="pipeline")
         self.source = source
+        self._open_url = source  # 实际打开的地址（web 源会先经 yt-dlp 解析成视频流直链）
         self.source_type = source_type  # file | rtsp | web | image
         self.conf = conf
         self.quality = quality
@@ -370,6 +371,20 @@ class Pipeline(threading.Thread):
             warmup(block=True)
             state.set_status(message="正在分析")
 
+            if self.source_type == "web":
+                # 网页视频链接（如 YouTube）必须先用 yt-dlp 解析成可直接读取的视频流直链；
+                # 非中继模式此前直接拿网页 URL 给 FFmpeg 打开，只会访问到网页而打不开视频
+                from .stream import resolve_stream
+                state.set_status(message="正在解析视频地址...")
+                try:
+                    url, title = resolve_stream(self.source, self.quality)
+                except Exception as exc:
+                    raise RuntimeError(f"无法解析网络视频链接：{exc}") from exc
+                if not url:
+                    raise RuntimeError("无法解析出可播放的视频流地址")
+                self._open_url = url
+                state.set_status(title=title or "网络视频流", message="正在连接视频流...")
+
             if self.source_type == "image":
                 frame = cv2.imread(self.source)
                 if frame is None:
@@ -392,7 +407,7 @@ class Pipeline(threading.Thread):
             state.set_status(message="正在分析")
             # 统一走重试：网络流首次连接经常因为延迟/握手慢直接失败，
             # 只尝试一次会让管线直接退出，页面上什么都不显示
-            cap = self._open_retry(self.source, 20.0, self.source_type == "rtsp")
+            cap = self._open_retry(self._open_url, 20.0, self.source_type == "rtsp")
 
             if cap is not None and cap.isOpened():
                 cap.set(cv2.CAP_PROP_BUFFERSIZE, 1)
@@ -445,7 +460,7 @@ class Pipeline(threading.Thread):
                     # 直通模式下推流/摄像头可能断开，一直等到恢复（stop 会中断）
                     state.set_status(message="视频流中断，正在重连...")
                     cap.release()
-                    cap = self._open_retry(self.source, None)
+                    cap = self._open_retry(self._open_url, None)
                     if cap is None:
                         raise RuntimeError("视频流中断")
                     state.set_status(message="正在分析")
@@ -674,11 +689,29 @@ class Pipeline(threading.Thread):
 
     def _open_retry(self, source: str, timeout: float | None, rtsp: bool = False):
         """反复尝试打开视频源；timeout 为 None 表示一直等（直通模式下等 MediaMTX 出流）。"""
+        low = str(source or "").lower()
+        opts: list[str] = []
         if rtsp:
-            os.environ.setdefault(
-                "OPENCV_FFMPEG_CAPTURE_OPTIONS",
-                "rtsp_transport;tcp|stimeout;5000000",
+            opts += ["rtsp_transport;tcp", "stimeout;5000000"]
+        if low.startswith(("https://", "rtsps://", "rtmps://")):
+            # 板端系统 CA 证书包可能偏旧（如缺 Google Trust Services 根证书），导致 FFmpeg 的
+            # OpenSSL 报 certificate verify failed；改用 pip 自带较新的 certifi 证书包（仍正常校验证书）
+            try:
+                if not os.environ.get("SSL_CERT_FILE"):
+                    import certifi
+                    os.environ["SSL_CERT_FILE"] = certifi.where()
+            except Exception:
+                pass
+        if self.source_type == "web" and low.startswith(("http://", "https://")):
+            # 网络视频直链（如 googlevideo）不带浏览器 UA 可能返回 403，这里补齐请求头
+            opts.append(
+                "headers;User-Agent: Mozilla/5.0 (X11) AppleWebKit/537.36 Chrome/124.0 Safari/537.36\r\n"
+                "Referer: https://www.youtube.com/\r\n"
             )
+        if opts:
+            os.environ["OPENCV_FFMPEG_CAPTURE_OPTIONS"] = "|".join(opts)
+        else:
+            os.environ.pop("OPENCV_FFMPEG_CAPTURE_OPTIONS", None)
         deadline = time.time() + timeout if timeout else None
         while not self.stop_event.is_set():
             if deadline is not None and time.time() >= deadline:

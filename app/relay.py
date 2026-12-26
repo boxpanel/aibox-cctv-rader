@@ -12,6 +12,7 @@ from __future__ import annotations
 
 import base64
 import logging
+import os
 import queue
 import threading
 import time
@@ -227,6 +228,14 @@ class RelayPipeline(threading.Thread):
 
         options = {"rtsp_transport": "tcp", "stimeout": "5000000"} \
             if self.source_type == "rtsp" else {}
+        if url.lower().startswith(("https://", "rtsps://", "rtmps://")):
+            # 系统 CA 包过旧时用 pip 自带的 certifi 证书包（仍正常校验证书）
+            try:
+                if not os.environ.get("SSL_CERT_FILE"):
+                    import certifi
+                    os.environ["SSL_CERT_FILE"] = certifi.where()
+            except Exception:
+                pass
         if self.source_type == "web":
             # 部分 CDN（如 googlevideo）要求带浏览器 UA/Referer，否则返回 403
             options = {"headers": (
