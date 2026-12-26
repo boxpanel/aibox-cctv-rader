@@ -27,13 +27,14 @@ curl -fsSL https://raw.githubusercontent.com/boxpanel/aibox-cctv-rader/main/inst
    - 桌面 / 服务器：`requirements.txt` 全部依赖
    - 瑞芯微开发板（RK3568/RK3588 等）：板端精简依赖 + `rknn-toolkit-lite2`（不安装 torch）
 4. 交互设定 **Web 页面端口**（默认 `8443`，写入 `.cctv_port`；不设置登录账号和密码）
-5. 注册开机自启（systemd `cctv-radar.service`）与全局命令
-6. 自动启动服务并轮询 `/api/status` 确认就绪
+5. 交互设定 **云端模型服务器地址**（默认 `http://192.168.1.223`，写入 `.cctv_cloud`；输入 `off` 关闭云端同步）
+6. 注册开机自启（systemd `cctv-radar.service`）与全局命令
+7. 自动启动服务并轮询 `/api/status` 确认就绪
 
-安装时也可以非交互指定端口：
+安装时也可以非交互指定端口和云端地址：
 
 ```bash
-curl -fsSL https://raw.githubusercontent.com/boxpanel/aibox-cctv-rader/main/install.sh | bash -s -- --port=8443
+curl -fsSL https://raw.githubusercontent.com/boxpanel/aibox-cctv-rader/main/install.sh | bash -s -- --port=8443 --cloud=http://192.168.1.223
 ```
 
 其他参数：`--no-sudo`（跳过系统依赖安装）、`--skip-rknn`（板端不安装 `rknn-toolkit-lite2`）。
@@ -87,7 +88,7 @@ start.bat
 | `PORT` | Web 页面端口 | `8443` |
 | `CCTV_HTTPS_PORT` | HTTPS 监听端口（与 `PORT` 一致时主监听为 HTTPS） | 同 `PORT` |
 | `CCTV_HTTP_COMPAT_PORT` | 桌面 HTTP 兼容入口端口，`0` 关闭 | `8001` |
-| `CLOUD_URL` | 云端模型服务器地址，留空关闭云端同步 | `http://127.0.0.1:8100` |
+| `CLOUD_URL` | 云端模型服务器地址（优先级：环境变量 > `.cctv_cloud` > 默认值），留空关闭云端同步 | 安装时写入 `http://192.168.1.223` |
 | `CLOUD_TOKEN` | 云端写接口令牌（与服务器一致时携带） | 空 |
 | `CLOUD_DEVICE_ID` | 设备唯一标识 | 主机名 |
 | `PLATE_COUNTRY` | 车牌规则国家代码 | `CN` |
@@ -107,7 +108,10 @@ start.bat
   - `models/twinlitenet.onnx`（车道线）、`models/realesr_general_x4v3.onnx`（超分，可选）
 - **瑞芯微开发板（RKNN / ONNX 后端）**：`models/rknn/` 下放置 `.rknn` / `.onnx` 及对应 `.meta.json`
   - `yolo26s_640_rk3568.rknn`、`plate_pose_640_rk3568.rknn`、`plate_rec_rk3568.rknn`
-  - 配置 `CLOUD_URL` 后，客户端启动会自动按平台 / 格式向后端请求并拉取匹配模型（校验 sha256，热加载失败自动回滚）
+  - 配置 `CLOUD_URL` / `.cctv_cloud` 后，客户端启动会自动按平台 / 格式向后端请求并拉取匹配模型（校验 sha256，热加载失败自动回滚）：
+    - 启动约 10 秒后全量检查一次；本地缺模型文件时每 60 秒重试，云端出现匹配产物即自动下载
+    - 之后每 5 分钟只检查 sha 点亮「升级」图标，每 1 小时自动下载并热更新
+    - 服务器需先登记激活源模型，并生成对应平台产物（`model_artifacts`），否则 `/api/label/models/latest` 返回 `{"model": null}`，客户端无可拉取内容
 - **模型转换脚本**：`tools/rknn/`
   - `export_rk3568.py` 导出 ONNX 与 `.meta.json`
   - `make_calib.py` 生成 INT8 校准集

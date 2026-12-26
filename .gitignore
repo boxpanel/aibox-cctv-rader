@@ -9,6 +9,7 @@ venv/
 __pycache__/
 *.pyc
 .cctv_port
+.cctv_cloud
 *.log
 /1
 

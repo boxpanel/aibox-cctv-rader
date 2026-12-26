@@ -800,15 +800,32 @@ def _peek_model(kind: str, local: Path, update_key: str, date_key: str,
         return bool(status().get(update_key))
 
 
+def _missing_models() -> bool:
+    """本地是否还存在尚未落盘的模型文件（首次部署 / 云端刚发布产物时用于加快重试）。"""
+    for _k, local, _reload, _keys, _target in _model_specs():
+        if not Path(local).exists():
+            return True
+    return False
+
+
 def check_updates_now(kind: str | None = None) -> dict:
-    """检查服务端是否有新版本（只比对 sha，不下载），刷新页面上的升级图标。"""
+    """检查服务端是否有新版本（只比对 sha，不下载），刷新页面上的升级图标。
+
+    本地缺模型文件（首次部署 / 云端刚发布对应产物）时不等下一个全量更新周期，
+    发现云端有匹配产物就立即下载并热加载。
+    """
     if not CLOUD_URL:
         return status()
+    missing = False
     for k, local, _reload, keys, target in _model_specs():
         if kind and k != kind:
             continue
-        _peek_model(k, local, keys[4], keys[5], target)
+        newer = _peek_model(k, local, keys[4], keys[5], target)
+        if newer and not Path(local).exists():
+            missing = True
     _set_status(last_peek_ts=time.time())
+    if missing:
+        return update_model_now(kind)
     return status()
 
 
@@ -949,16 +966,24 @@ def check_model_now() -> dict:
 
 def _poll_loop() -> None:
     # 启动 10 秒后先自动更新一次；之后按 POLL_SEC（默认 1 小时）自动下载并热更新；
-    # 中间按 PEEK_SEC 只检查不下载，有新版本就在页面点亮「升级」图标。
+    # 中间按 PEEK_SEC（默认 300，只检查不下载）检查，有新版本就在页面点亮「升级」图标。
+    # 本地还缺模型文件时（首次部署 / 云端刚发布对应产物）缩短到 60 秒重试，
+    # 发现云端有匹配产物立即自动拉取，不用等下一个全量更新周期。
     _stop.wait(10)
     next_update = 0.0
     while not _stop.is_set():
         if time.time() >= next_update:
             update_model_now()
-            next_update = time.time() + max(10.0, POLL_SEC)
+            if _missing_models():
+                next_update = time.time() + min(max(10.0, PEEK_SEC), 60.0)
+            else:
+                next_update = time.time() + max(10.0, POLL_SEC)
         else:
             check_updates_now()
-        _stop.wait(max(10.0, PEEK_SEC))
+        if _missing_models():
+            _stop.wait(min(max(10.0, PEEK_SEC), 60.0))
+        else:
+            _stop.wait(max(10.0, PEEK_SEC))
 
 
 # ---------- 模型指纹上报 ----------

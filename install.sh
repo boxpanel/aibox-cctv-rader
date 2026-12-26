@@ -4,13 +4,14 @@
 # 支持两种执行方式：
 #   1. 远程一键（推荐）：curl -fsSL https://raw.githubusercontent.com/boxpanel/aibox-cctv-rader/main/install.sh | bash
 #      - 自动克隆/更新仓库到 ~/aibox-cctv-rader（目录已存在时自动 git pull，不会报错）
-#   2. 仓库内执行：bash install.sh [--port=端口] [--no-sudo] [--skip-rknn]
+#   2. 仓库内执行：bash install.sh [--port=端口] [--cloud=云端地址] [--no-sudo] [--skip-rknn]
 #
 # 安装内容：
 #   - Web 服务依赖 → 项目 venv 虚拟环境
 #       桌面/服务器：requirements.txt（ultralytics / easyocr / onnxruntime 等）
 #       瑞芯微开发板（RK3568/RK3588 等）：板端精简依赖 + rknn-toolkit-lite2
 #   - 交互设定 Web 页面端口（默认 8443，写入 .cctv_port）
+#   - 交互设定云端模型服务器地址（写入 .cctv_cloud，启动后自动按平台拉取模型）
 #   - 不设置登录账号和密码，浏览器打开页面即可使用
 #   - 开机自启（systemd）与全局命令 cctv-radar / cctv-radar-stop / cctv-radar-uninstall
 # ============================================================
@@ -64,12 +65,14 @@ cd "$SCRIPT_DIR"
 SKIP_RKNN=0
 NO_SUDO=0
 SET_PORT=""
+SET_CLOUD=""
 for arg in "$@"; do
   case "$arg" in
     --skip-rknn) SKIP_RKNN=1 ;;
     --no-sudo)   NO_SUDO=1 ;;
     --port=*)    SET_PORT="${arg#*=}" ;;
-    *) echo "未知参数：$arg（可用：--port=端口 / --no-sudo / --skip-rknn）" ;;
+    --cloud=*)   SET_CLOUD="${arg#*=}" ;;
+    *) echo "未知参数：$arg（可用：--port=端口 / --cloud=云端地址 / --no-sudo / --skip-rknn）" ;;
   esac
 done
 
@@ -229,6 +232,40 @@ echo "  → 未设置登录账号与密码，浏览器打开页面即可使用"
 if [ "$WEB_PORT" -lt 1024 ]; then
   echo "  [提示] 端口 ${WEB_PORT} 低于 1024，服务需以 root 身份运行（建议：sudo cctv-radar）"
 fi
+
+# 云端模型服务器地址：客户端启动后自动按 平台/后端 向该服务器请求匹配的模型产物
+# （RK 板拉 .rknn、无 GPU 拉 .onnx、桌面 GPU 拉 .pt/.pth），下载校验后热加载。
+DEFAULT_CLOUD="http://192.168.1.223"
+if [ -f "$SCRIPT_DIR/.cctv_cloud" ]; then
+  OLD_CLOUD="$(tr -d '[:space:]' < "$SCRIPT_DIR/.cctv_cloud" 2>/dev/null || true)"
+  if [ -n "$OLD_CLOUD" ]; then DEFAULT_CLOUD="$OLD_CLOUD"; fi
+fi
+echo "  云端模型服务器：客户端启动后自动从这里拉取与设备匹配的模型（输入 off 可关闭云端同步）。"
+if [ -n "$SET_CLOUD" ]; then
+  CLOUD_ADDR="$SET_CLOUD"
+else
+  ask_value "  云端模型服务器地址 [${DEFAULT_CLOUD}]: " "$DEFAULT_CLOUD"
+  CLOUD_ADDR="$ASK_VALUE"
+fi
+case "$CLOUD_ADDR" in
+  off|OFF|none|None|NONE|0|-)
+    CLOUD_ADDR="" ;;
+  '')
+    CLOUD_ADDR="" ;;
+  http://*|https://*) ;;
+  *)
+    CLOUD_ADDR="http://${CLOUD_ADDR}" ;;
+esac
+# 去掉末尾斜杠
+while [ -n "$CLOUD_ADDR" ] && [ "${CLOUD_ADDR%/}" != "$CLOUD_ADDR" ]; do
+  CLOUD_ADDR="${CLOUD_ADDR%/}"
+done
+echo "$CLOUD_ADDR" > "$SCRIPT_DIR/.cctv_cloud"
+if [ -n "$CLOUD_ADDR" ]; then
+  echo "  → 云端模型服务器：${CLOUD_ADDR}（已写入 .cctv_cloud）"
+else
+  echo "  → 云端同步：已关闭（需要时写入 .cctv_cloud 后重启）"
+fi
 echo "---------------------------------------------------------------"
 
 # ---------- 6. GPU 检测（可选） ----------
@@ -356,9 +393,14 @@ echo "  启动服务:   cctv-radar"
 echo "  停止服务:   cctv-radar-stop"
 echo "  删除程序:   cctv-radar-uninstall"
 echo "  更换端口:   修改 $SCRIPT_DIR/.cctv_port，然后 cctv-radar-stop && cctv-radar"
+echo "  云端服务器: ${CLOUD_ADDR:-未启用（写入 $SCRIPT_DIR/.cctv_cloud 后重启生效）}"
 echo "  启动日志:   $START_LOG"
 if ! find "$SCRIPT_DIR/models" -type f \( -name '*.pt' -o -name '*.pth' -o -name '*.onnx' -o -name '*.rknn' \) -print -quit 2>/dev/null | grep -q .; then
-  echo "  [提示] models/ 中没有模型权重：边缘端首次启动后会自动从云端拉取；桌面端请手动将模型复制到 models/"
+  if [ -n "$CLOUD_ADDR" ]; then
+    echo "  [提示] models/ 暂无模型权重：服务启动约 10 秒后会自动从云端按平台拉取（之后缺模型时每 60 秒重试）"
+  else
+    echo "  [提示] models/ 暂无模型权重且未配置云端服务器：请在页面/日志中确认模型或配置 .cctv_cloud"
+  fi
 fi
 if [ "$SVC_OK" = "1" ]; then
   echo "  开机自启:   已启用（systemd: ${SERVICE_NAME}.service）"

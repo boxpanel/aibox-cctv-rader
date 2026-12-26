@@ -53,7 +53,12 @@ export PORT
 # 页面端口即 HTTPS 端口（main.py 按 PORT==CCTV_HTTPS_PORT 进入 HTTPS 主监听 + HTTP 兼容入口）
 export CCTV_HTTPS_PORT="${CCTV_HTTPS_PORT:-$PORT}"
 
-# 云端与车牌规则默认值（与 start.bat 保持一致；需要显式关闭云端时设置 CLOUD_URL=）
+# 云端模型服务器地址：环境变量 CLOUD_URL > .cctv_cloud（安装时写入）> 默认值
+# 需要显式关闭云端同步时设置 CLOUD_URL=（空串），或在 .cctv_cloud 中写入空内容
+CLOUD_FILE="$SCRIPT_DIR/.cctv_cloud"
+if [ -z "${CLOUD_URL+x}" ] && [ -f "$CLOUD_FILE" ]; then
+  CLOUD_URL="$(tr -d '[:space:]' < "$CLOUD_FILE" 2>/dev/null || true)"
+fi
 export CLOUD_URL="${CLOUD_URL-http://127.0.0.1:8100}"
 export PLATE_COUNTRY="${PLATE_COUNTRY:-CN}"
 export CLOUD_DEVICE_ID="${CLOUD_DEVICE_ID:-$(hostname 2>/dev/null || echo cctv-client)}"
