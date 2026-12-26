@@ -102,6 +102,10 @@ class Detector:
         self.weight_sha = ""
         # 最近一次边缘模型加载/热更新失败的原因（供云端同步把真实原因回显到页面）
         self.last_error = ""
+        # 最近一次检测的诊断数据：推理耗时(ms) / 模型原始输出框数 / 过滤后框数
+        self.last_infer_ms = 0.0
+        self.last_pred_count = 0
+        self.last_keep_count = 0
         self.sign_model = None
         self.device = "cpu"
         self.half = False
@@ -413,7 +417,11 @@ class Detector:
                 "source": "coco",
             })
         self.last_weak = weak
-        return _cap_vehicle_boxes(_dedupe(out), w, h)
+        self.last_infer_ms = round(float(cost_ms), 1)
+        self.last_pred_count = len(preds)
+        out = _cap_vehicle_boxes(_dedupe(out), w, h)
+        self.last_keep_count = len(out)
+        return out
 
     def _watch_edge_latency(self, cost_ms: float) -> None:
         if cost_ms < SLOW_MS:

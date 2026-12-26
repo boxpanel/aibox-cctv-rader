@@ -40,7 +40,8 @@ try:
 except Exception:  # pragma: no cover
     av = None
 
-DETECT_WIDTH = 960
+# 检测帧宽度：直接对齐 RKNN 模型 640 输入，避免 1080p→960→640 两次缩放（省 CPU 与延迟）
+DETECT_WIDTH = 640
 OCR_MIN_CAR_W = 90  # 1080p 下的最小车辆宽度，4K 按比例放大；过大会漏掉远处车牌
 # 建轨最小宽度（1080p）：比 OCR 门槛松，保留「远处刚出现、之后会开近」的车；
 # 只挡掉十几像素宽的远景噪声（车位、反光、交通灯），它们永远读不出车牌

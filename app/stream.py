@@ -22,19 +22,26 @@ def resolve_stream(url: str, quality: str = "4k") -> tuple[str, str]:
 
     import yt_dlp
 
-    # 优先 H.264（avc1）：中继模式直接透传给浏览器 WebCodecs，无需转码
+    # 优先 H.264（avc1）：中继模式直接透传给浏览器 WebCodecs，无需转码；
+    # 优先 30fps 档位：板端解码/下载帧数减半，检测帧率更稳（60fps 作为兜底）
     if quality == "4k":
-        fmt = ("bestvideo[height<=2160][vcodec^=avc1][dynamic_range=SDR][ext=mp4]/"
+        fmt = ("bestvideo[height<=2160][vcodec^=avc1][dynamic_range=SDR][ext=mp4][fps<=30]/"
+               "bestvideo[height<=2160][vcodec^=avc1][fps<=30]/"
+               "bestvideo[height<=2160][vcodec^=avc1][dynamic_range=SDR][ext=mp4]/"
                "bestvideo[height<=2160][vcodec^=avc1]/"
                "bestvideo[height<=2160][dynamic_range=SDR][ext=mp4]/"
                "bestvideo[height<=2160][ext=mp4]/bestvideo[height<=2160]/best")
     elif quality == "1440p":
-        fmt = ("bestvideo[height<=1440][vcodec^=avc1][dynamic_range=SDR][ext=mp4]/"
+        fmt = ("bestvideo[height<=1440][vcodec^=avc1][dynamic_range=SDR][ext=mp4][fps<=30]/"
+               "bestvideo[height<=1440][vcodec^=avc1][fps<=30]/"
+               "bestvideo[height<=1440][vcodec^=avc1][dynamic_range=SDR][ext=mp4]/"
                "bestvideo[height<=1440][vcodec^=avc1]/"
                "bestvideo[height<=1440][dynamic_range=SDR][ext=mp4]/"
                "bestvideo[height<=1440][ext=mp4]/bestvideo[height<=1440]/best")
     else:
-        fmt = ("bestvideo[height<=1080][vcodec^=avc1][dynamic_range=SDR][ext=mp4]/"
+        fmt = ("bestvideo[height<=1080][vcodec^=avc1][dynamic_range=SDR][ext=mp4][fps<=30]/"
+               "bestvideo[height<=1080][vcodec^=avc1][fps<=30]/"
+               "bestvideo[height<=1080][vcodec^=avc1][dynamic_range=SDR][ext=mp4]/"
                "bestvideo[height<=1080][vcodec^=avc1]/"
                "bestvideo[height<=1080][ext=mp4]/bestvideo[height<=1080]/best")
 

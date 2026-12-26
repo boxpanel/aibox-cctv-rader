@@ -337,6 +337,16 @@ def status():
         st["hwdecode"] = hwdecode.available()
     except Exception:
         st["hwdecode"] = False
+    try:
+        # 检测诊断：推理耗时 / 模型原始输出框数 / 过滤后框数（排查检测不出目标用）
+        from . import pipeline
+        det_obj = getattr(pipeline, "_detector", None)
+        if det_obj is not None:
+            st["det_infer_ms"] = getattr(det_obj, "last_infer_ms", 0.0)
+            st["det_pred_count"] = getattr(det_obj, "last_pred_count", 0)
+            st["det_keep_count"] = getattr(det_obj, "last_keep_count", 0)
+    except Exception:
+        pass
     st.update(_model_status())
     try:
         st["radar"] = radar_mod.manager.summary()
