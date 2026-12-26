@@ -262,10 +262,12 @@ def letterbox(im: np.ndarray, new_shape=640, color=(114, 114, 114)):
 
 
 def yolo_input(letterboxed_bgr: np.ndarray, kind: str) -> np.ndarray:
-    """把 letterbox 后的 BGR 图转成模型输入：RKNN=uint8 RGB HWC，ONNX=float32 RGB NCHW。"""
+    """把 letterbox 后的 BGR 图转成模型输入：RKNN=uint8 RGB NHWC(1,H,W,3)，ONNX=float32 RGB NCHW。"""
     rgb = cv2.cvtColor(letterboxed_bgr, cv2.COLOR_BGR2RGB)
     if kind == "rknn":
-        return np.ascontiguousarray(rgb)
+        # RKNNLite 需要带 batch 维的 NHWC 输入（与 lane3d/depth3d 一致），
+        # 传 3 维 (H,W,3) 会 inference 返回 None
+        return np.ascontiguousarray(rgb[None])
     x = rgb.astype(np.float32) / 255.0
     return np.ascontiguousarray(x.transpose(2, 0, 1)[None])
 

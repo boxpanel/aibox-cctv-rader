@@ -152,7 +152,11 @@ class Detector:
         return True
 
     def _warmup_edge(self):
-        """预热一次边缘推理，确认模型和 NPU 运行时可用并记录首帧耗时。"""
+        """预热一次边缘推理，确认模型和 NPU 运行时可用并记录首帧耗时。
+
+        预热失败说明该模型在当前 NPU 运行时上跑不起来（如输入布局不对/模型不兼容），
+        直接抛错让上层走失败/回滚流程，不要带着坏模型继续初始化。
+        """
         blank = np.zeros((self.imgsz, self.imgsz, 3), dtype=np.uint8)
         try:
             with self._infer_lock:
@@ -161,7 +165,14 @@ class Detector:
                 cost = (time.perf_counter() - t0) * 1000
             log.info("检测模型预热完成（%s，首帧 %.0fms）", self.device_label, cost)
         except Exception as exc:
+            self.last_error = f"边缘检测模型预热失败: {exc}"
             log.warning("检测模型预热失败（%s）: %s", self.device_label, exc)
+            try:
+                self._edge.release()
+            except Exception:
+                pass
+            self._edge = None
+            raise RuntimeError(self.last_error) from exc
 
     def _init_torch(self, weights: str):
         """原有桌面 GPU 路径：PyTorch + Ultralytics。"""

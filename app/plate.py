@@ -298,10 +298,11 @@ def _load_recognizer(device, weights_path: Path):
 
 
 def _rec_input(x_bgr: np.ndarray, kind: str) -> np.ndarray:
-    """CRNN 输入：RKNN 用 uint8 BGR HWC（归一化写在模型里），ONNX 用 float32 NCHW。"""
+    """CRNN 输入：RKNN 用 uint8 BGR NHWC(1,H,W,3)（归一化写在模型里），ONNX 用 float32 NCHW。"""
     x = cv2.resize(x_bgr, (REC_INPUT_W, REC_INPUT_H))
     if kind == "rknn":
-        return np.ascontiguousarray(x)
+        # RKNNLite 需要带 batch 维的 NHWC 输入，3 维会 inference 返回 None
+        return np.ascontiguousarray(x[None])
     xf = (x.astype(np.float32) / 255.0 - MEAN) / STD
     return np.ascontiguousarray(xf.transpose(2, 0, 1)[None])
 
