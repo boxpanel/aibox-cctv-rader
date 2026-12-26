@@ -934,7 +934,18 @@ def _sync_model(kind: str, local: Path, reload_fn, keys: tuple[str, str, str, st
                             meta_path.unlink(missing_ok=True)
                     except OSError:
                         pass
-            raise RuntimeError("模型热加载失败（保留旧模型运行，重启后生效）")
+            # 把热加载失败的具体原因（如 RKNN 加载/预热异常、模型文件缺失）带出来，便于定位
+            detail = ""
+            try:
+                if kind in ("pdet", "rec"):
+                    detail = plate_mod.last_edge_error()
+                else:
+                    from . import pipeline
+                    detail = getattr(pipeline.get_detector(), "last_error", "") or ""
+            except Exception:
+                detail = ""
+            msg = "模型热加载失败（保留旧模型运行，重启后生效）"
+            raise RuntimeError(f"{msg}：{detail}" if detail else msg)
     except Exception as exc:
         log.debug("检查云端模型失败(%s): %s", kind, exc)
         _set_status(**{err_key: str(exc)[:200]})

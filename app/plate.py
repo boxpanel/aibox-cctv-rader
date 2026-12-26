@@ -85,6 +85,13 @@ _edge_det_names = {0: "single", 1: "double"}
 # 最近一次加载的边缘模型文件 sha256（热更新时若文件未变则跳过重复加载）
 _edge_det_sha = ""
 _edge_rec_sha = ""
+# 最近一次边缘车牌模型加载/热更新的失败原因（供云端同步把真实原因回显到页面）
+_edge_last_error = ""
+
+
+def last_edge_error() -> str:
+    """最近一次车牌边缘模型加载失败的原因（成功加载后清空）。"""
+    return _edge_last_error
 
 
 def __getattr__(name: str):
@@ -396,8 +403,9 @@ def _ensure_edge_loaded() -> bool:
 
 
 def _reload_edge_recognizer(path: Path) -> bool:
-    global _edge_rec, _edge_rec_kind, _edge_rec_sha
+    global _edge_rec, _edge_rec_kind, _edge_rec_sha, _edge_last_error
     if not path.exists():
+        _edge_last_error = f"识别模型文件不存在: {path.name}"
         log.warning("车牌识别模型文件不存在: %s", path)
         return False
     try:
@@ -414,6 +422,7 @@ def _reload_edge_recognizer(path: Path) -> bool:
         runner, kind = open_runner_path(path, label="车牌识别")
         runner.infer(_rec_input(np.zeros((REC_INPUT_H, REC_INPUT_W, 3), dtype=np.uint8), kind))
     except Exception as exc:
+        _edge_last_error = f"识别模型加载/预热失败: {exc}"
         log.warning("车牌识别边缘模型热更新失败，保留旧模型: %s", exc)
         if runner is not None:
             try:
@@ -432,13 +441,16 @@ def _reload_edge_recognizer(path: Path) -> bool:
             old.release()
         except Exception:
             pass
+    _edge_last_error = ""
     log.info("车牌识别模型已热更新（%s）：%s", kind, path.name)
     return True
 
 
 def _reload_edge_detector(path: Path) -> bool:
     global _edge_det, _edge_det_kind, _edge_det_size, _edge_det_names, _edge_det_sha
+    global _edge_last_error
     if not path.exists():
+        _edge_last_error = f"检测模型文件不存在: {path.name}"
         log.warning("车牌检测模型文件不存在: %s", path)
         return False
     try:
@@ -458,6 +470,7 @@ def _reload_edge_detector(path: Path) -> bool:
         size = int(meta.get("imgsz") or _edge_det_size)
         runner.infer(yolo_input(np.zeros((size, size, 3), dtype=np.uint8), kind))
     except Exception as exc:
+        _edge_last_error = f"检测模型加载/预热失败: {exc}"
         log.warning("车牌检测边缘模型热更新失败，保留旧模型: %s", exc)
         if runner is not None:
             try:
@@ -478,6 +491,7 @@ def _reload_edge_detector(path: Path) -> bool:
             old.release()
         except Exception:
             pass
+    _edge_last_error = ""
     log.info("车牌检测模型已热更新（%s）：%s", kind, path.name)
     return True
 

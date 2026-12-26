@@ -100,6 +100,8 @@ class Detector:
         self.model = None
         self.model_path = None
         self.weight_sha = ""
+        # 最近一次边缘模型加载/热更新失败的原因（供云端同步把真实原因回显到页面）
+        self.last_error = ""
         self.sign_model = None
         self.device = "cpu"
         self.half = False
@@ -264,6 +266,7 @@ class Detector:
     def _reload_edge(self, path: Path) -> bool:
         """边缘后端热替换：按后缀重载 .rknn/.onnx 并预热，成功后原子切换 runner。"""
         if not path.exists():
+            self.last_error = f"模型文件不存在: {path.name}"
             log.warning("检测模型文件不存在: %s", path)
             return False
         try:
@@ -286,6 +289,7 @@ class Detector:
             runner.infer(yolo_input(blank, kind))
             cost = (time.perf_counter() - t0) * 1000
         except Exception as exc:
+            self.last_error = f"边缘检测模型加载/预热失败: {exc}"
             log.warning("边缘检测模型热更新失败，保留旧模型: %s", exc)
             if runner is not None:
                 try:
@@ -307,6 +311,7 @@ class Detector:
                 old.release()
             except Exception:
                 pass
+        self.last_error = ""
         log.info("检测模型已热替换（%s）: %s（sha %s，首帧 %.0fms）",
                  self.device_label, path.name, self.weight_sha, cost)
         return True
