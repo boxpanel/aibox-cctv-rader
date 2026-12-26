@@ -61,6 +61,11 @@ MAX_ASPECT = {"car": 1.3, "bus": 2.6, "truck": 2.8, "motorcycle": 1.5, "bicycle"
 # 估算车辆框最高不能超过画面高度的这个比例（只拦异常高的远景误检框）
 MAX_H_FRAC = 0.75
 
+# 自检参考图（画面内有明确车辆）：用于识别「加载/预热都成功、但输出恒无检出」的坏模型
+# （例如服务端 INT8 量化把 bbox 与置信度放进同一张量共用一套量化参数，置信度全部变成 0）
+SELFTEST_IMAGE = Path(__file__).resolve().parent / "assets" / "det_selftest.jpg"
+SELFTEST_MIN_CONF = 0.4
+
 def _resolve_head_meta(output, meta_classes: int, meta_names: dict) -> tuple[int, dict]:
     """用一次真实推理的输出形状校对类别数。
 
@@ -144,7 +149,14 @@ class Detector:
         self.imgsz = 640
         self.device_label = "CPU"
         if self._init_edge():
-            self._warmup_edge()
+            try:
+                self._warmup_edge()
+            except Exception as exc:
+                # RKNN 模型预热失败（不可用）：先尝试 ONNX 回退模型，没有可用的再抛出
+                if not self._fallback_onnx(f"RKNN 检测模型预热失败: {exc}"):
+                    raise
+            else:
+                self._maybe_fallback_onnx()
             return
         # 边缘环境（RKNN/ONNX）模型文件未到位时不要直接抛 "No module named 'torch'"：
         # 板端精简安装本来就没有 torch，报 torch 缺失会误导排查，这里给出明确的“等待模型下发”提示
@@ -213,6 +225,100 @@ class Detector:
                 pass
             self._edge = None
             raise RuntimeError(self.last_error) from exc
+
+    def _selftest_runner(self, runner, kind: str, num_classes: int,
+                         names: dict) -> tuple[bool, int, dict]:
+        """用内置参考图验证模型是否真能检出目标（加载成功 ≠ 能检出）。
+
+        服务端 INT8 量化可能把输出置信度压成 0：不报错、预热通过，但每帧 0 个框。
+        返回 (是否检出参考图中的目标, 校正后的类别数, 类别名)；参考图缺失时不拦截。
+        """
+        try:
+            import cv2
+            im = cv2.imread(str(SELFTEST_IMAGE))
+            if im is None:
+                return True, num_classes, names
+            lb, ratio, pad = letterbox(im, self.imgsz)
+            outs = runner.infer(yolo_input(lb, kind))
+            if not outs:
+                return False, num_classes, names
+            num_classes, names = _resolve_head_meta(outs[0], num_classes, names)
+            preds = decode_detect(outs[0], ratio, pad, conf=SELFTEST_MIN_CONF, iou=0.7,
+                                  num_classes=num_classes)
+            hit = any(names.get(cid, str(cid)) in KEEP_CLASSES for cid, _s, _b in preds)
+            return hit, num_classes, names
+        except Exception as exc:
+            log.warning("检测模型自检异常: %s", exc)
+            return False, num_classes, names
+
+    def _maybe_fallback_onnx(self):
+        """RKNN 模型通过预热但自检不通过（如服务端 INT8 量化异常）时，回退 ONNX 模型。"""
+        if self._edge is None or self._edge_kind != "rknn":
+            return
+        hit, num_classes, names = self._selftest_runner(
+            self._edge, self._edge_kind, self._edge_num_classes, self._edge_names)
+        if hit:
+            self._edge_num_classes, self._edge_names = num_classes, names
+            return
+        log.warning("RKNN 检测模型自检未通过（参考图里的车辆未检出，疑似模型量化/导出异常）")
+        self._fallback_onnx("RKNN 检测模型自检未通过")
+
+    def _fallback_onnx(self, reason: str) -> bool:
+        """回退到 ONNX 检测模型（onnxruntime CPU 推理），RKNN 模型不可用/坏掉时使用。"""
+        log.warning("%s，尝试回退 ONNX 检测模型", reason)
+        runner = None
+        try:
+            if not ONNX_WEIGHTS.exists():
+                from . import cloud_sync
+                if not cloud_sync.fetch_det_onnx(ONNX_WEIGHTS):
+                    log.warning("ONNX 检测模型下载失败，回退失败")
+                    return False
+            runner, kind = open_runner_path(ONNX_WEIGHTS, label="整车检测")
+            if runner is None:
+                return False
+            meta = load_meta(META_PATH)
+            names = meta.get("names") or self._edge_names
+            num_classes = int(meta.get("num_classes") or self._edge_num_classes)
+            imgsz = int(meta.get("imgsz") or self.imgsz)
+            blank = np.zeros((imgsz, imgsz, 3), dtype=np.uint8)
+            out = runner.infer(yolo_input(blank, kind))
+            if out:
+                num_classes, names = _resolve_head_meta(out[0], num_classes, names)
+            hit, num_classes, names = self._selftest_runner(runner, kind, num_classes, names)
+            if not hit:
+                log.warning("ONNX 检测模型自检也未通过，放弃回退")
+                try:
+                    runner.release()
+                except Exception:
+                    pass
+                return False
+            old = self._edge
+            self._edge = runner
+            self._edge_kind = kind
+            self._edge_names = names
+            self._edge_num_classes = num_classes
+            self.imgsz = imgsz
+            self.model_path = ONNX_WEIGHTS
+            self.weight_sha = _file_sha256(ONNX_WEIGHTS)[:12]
+            self.device = "cpu"
+            self.device_label = "ONNX · CPU（RKNN 模型异常回退）"
+            if old is not None and old is not runner:
+                try:
+                    old.release()
+                except Exception:
+                    pass
+            self.last_error = ""
+            log.warning("检测已切到 ONNX 回退模型：%s（sha %s，CPU 推理，帧率会明显低于 NPU）",
+                        ONNX_WEIGHTS.name, self.weight_sha)
+            return True
+        except Exception as exc:
+            log.warning("ONNX 检测模型回退失败: %s", exc)
+            if runner is not None:
+                try:
+                    runner.release()
+                except Exception:
+                    pass
+            return False
 
     def _init_torch(self, weights: str):
         """原有桌面 GPU 路径：PyTorch + Ultralytics。"""
@@ -341,6 +447,9 @@ class Detector:
             cost = (time.perf_counter() - t0) * 1000
             if out:
                 num_classes, names = _resolve_head_meta(out[0], num_classes, names)
+            hit, num_classes, names = self._selftest_runner(runner, kind, num_classes, names)
+            if not hit:
+                raise RuntimeError("新检测模型自检未通过：参考图中的车辆未检出（疑似模型量化/导出异常）")
         except Exception as exc:
             self.last_error = f"边缘检测模型加载/预热失败: {exc}"
             log.warning("边缘检测模型热更新失败，保留旧模型: %s", exc)

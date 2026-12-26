@@ -773,6 +773,58 @@ def _fetch_latest(kind: str, target: dict | None = None) -> dict | None:
     return (resp.json() or {}).get("model") or None
 
 
+def fetch_det_onnx(dest: Path | str | None = None) -> bool:
+    """下载检测模型的 ONNX 产物（RKNN 模型不可用/量化异常时作回退模型）。
+
+    走和其它模型相同的公开接口，只请求 format=onnx 的产物并校验 sha256；成功返回 True。
+    """
+    if not CLOUD_URL:
+        return False
+    try:
+        from . import edge_infer
+        from .detector import META_PATH as DET_META, ONNX_WEIGHTS
+
+        dest_path = Path(dest) if dest else ONNX_WEIGHTS
+        target = {
+            "backend": "onnx",
+            "format": "onnx",
+            "platform": edge_infer.platform_name(),
+            "accelerator": edge_infer.accelerator_name("onnx"),
+            "meta": DET_META,
+        }
+        model = _fetch_latest("det", target)
+        if not model:
+            return False
+        version = model.get("version") or ""
+        sha = model.get("sha256") or ""
+        if dest_path.exists() and sha and _sha256(dest_path) == sha:
+            return True
+        resp = _session().get(_model_url(model, version), headers=_headers(), timeout=180)
+        resp.raise_for_status()
+        data = resp.content
+        if not data:
+            return False
+        if sha and hashlib.sha256(data).hexdigest() != sha:
+            log.warning("下载的 ONNX 检测模型 sha256 校验失败（%s）", version)
+            return False
+        dest_path.parent.mkdir(parents=True, exist_ok=True)
+        tmp = dest_path.with_name(dest_path.name + ".tmp")
+        tmp.write_bytes(data)
+        os.replace(tmp, dest_path)
+        meta_bytes = _fetch_meta(model, target)
+        if meta_bytes and DET_META is not None:
+            try:
+                DET_META.parent.mkdir(parents=True, exist_ok=True)
+                DET_META.write_bytes(meta_bytes)
+            except OSError:
+                pass
+        log.info("已下载检测 ONNX 回退模型：%s（sha %s）", version, sha[:12])
+        return True
+    except Exception as exc:
+        log.warning("下载检测 ONNX 回退模型失败: %s", exc)
+        return False
+
+
 def _peek_model(kind: str, local: Path, update_key: str, date_key: str,
                 target: dict | None = None) -> bool:
     """只查询云端最新模型是否比本地新，不下载。"""
