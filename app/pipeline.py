@@ -313,7 +313,7 @@ class PlateWorker(threading.Thread):
 
 class Pipeline(threading.Thread):
     def __init__(self, source: str, source_type: str, conf: float = 0.35,
-                 quality: str = "4k", direct: bool = False):
+                 quality: str = "1080p", direct: bool = False):
         super().__init__(daemon=True, name="pipeline")
         self.source = source
         self._open_url = source  # 实际打开的地址（web 源会先经 yt-dlp 解析成视频流直链）
@@ -321,7 +321,8 @@ class Pipeline(threading.Thread):
         self.conf = conf
         self.quality = quality
         self.direct = direct  # 直通模式：浏览器直接播原画，这里只做检测和坐标推送
-        self.max_width = {"4k": 3840, "1440p": 2560}.get(quality, 1920)
+        self.max_width = {"4k": 3840, "1440p": 2560, "1080p": 1920,
+                          "720p": 1280, "480p": 854}.get(quality, 1920)
         self.stop_event = threading.Event()
         self._final_message = "已停止"
         self._start_ts = 0.0

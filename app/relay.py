@@ -127,7 +127,7 @@ def _crop_roi_yuv420p(vf, bbox):
 
 class RelayPipeline(threading.Thread):
     def __init__(self, source: str, source_type: str, conf: float = 0.42,
-                 quality: str = "4k"):
+                 quality: str = "1080p"):
         super().__init__(daemon=True, name="relay")
         self.source = source
         self.source_type = source_type  # file | rtsp | web
