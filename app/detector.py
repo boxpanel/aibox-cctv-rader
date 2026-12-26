@@ -468,6 +468,14 @@ class Detector:
             self.imgsz = imgsz
             self.model_path = path
             self.weight_sha = _file_sha256(path)[:12]
+            # 之前可能因模型异常回退到 ONNX（device_label 是 ONNX），热更新成功后要恢复设备标识
+            if kind == "rknn":
+                soc = soc_name()
+                self.device = "npu"
+                self.device_label = "NPU · " + (soc.upper() if soc else "RK3568")
+            else:
+                self.device = "cpu"
+                self.device_label = "ONNX · CPU"
         if old is not None:
             try:
                 old.release()
