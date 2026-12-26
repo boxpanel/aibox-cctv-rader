@@ -703,9 +703,10 @@ class Pipeline(threading.Thread):
             except Exception:
                 pass
         if self.source_type == "web" and low.startswith(("http://", "https://")):
-            # 网络视频直链（如 googlevideo）不带浏览器 UA 可能返回 403，这里补齐请求头
+            # 网络视频直链（如 googlevideo）不带 Range 会直接返回 403，这里补齐请求头
             opts.append(
-                "headers;User-Agent: Mozilla/5.0 (X11) AppleWebKit/537.36 Chrome/124.0 Safari/537.36\r\n"
+                "headers;Range: bytes=0-\r\n"
+                "User-Agent: Mozilla/5.0 (X11) AppleWebKit/537.36 Chrome/124.0 Safari/537.36\r\n"
                 "Referer: https://www.youtube.com/\r\n"
             )
         if opts:

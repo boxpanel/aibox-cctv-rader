@@ -237,8 +237,9 @@ class RelayPipeline(threading.Thread):
             except Exception:
                 pass
         if self.source_type == "web":
-            # 部分 CDN（如 googlevideo）要求带浏览器 UA/Referer，否则返回 403
+            # 部分 CDN（如 googlevideo）要求带 Range 与浏览器 UA/Referer，否则返回 403
             options = {"headers": (
+                "Range: bytes=0-\r\n"
                 "User-Agent: Mozilla/5.0 (Windows NT 10.0; Win64; x64) "
                 "AppleWebKit/537.36 (KHTML, like Gecko) Chrome/124.0 Safari/537.36\r\n"
                 "Referer: https://www.youtube.com/\r\n"
