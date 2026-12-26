@@ -338,7 +338,17 @@ def _model_status() -> dict:
 def status():
     _, _, _, st = state.get()
     st["server_ts"] = time.time()
-    st["video_codec"] = "h264" if state.h264_cfg else "jpeg"
+    hcodec = str((state.h264_cfg or {}).get("codec") or "")
+    if not hcodec:
+        st["video_codec"] = "jpeg"
+    elif hcodec.startswith(("avc1", "avc3")):
+        st["video_codec"] = "h264"
+    elif hcodec.startswith(("hvc1", "hev1")):
+        st["video_codec"] = "hevc"
+    elif hcodec.startswith("vp09"):
+        st["video_codec"] = "vp9"
+    else:
+        st["video_codec"] = hcodec.split(".")[0]
     st["jpeg_viewers"], st["h264_viewers"] = state.viewers()
     st["https_port"] = HTTPS_PORT
     try:
@@ -617,9 +627,15 @@ async def ws_stream(ws: WebSocket):
                     await _wait_wake(wake)
                     continue
                 packets = keys[-1:]
-            for seq, ts, data, _key in packets:
+            # raw（VP9/AV1 裸帧）没有 Annex-B 起始码，前端无法自行判断关键帧，
+            # 在时间戳后补 1 字节关键帧标记
+            raw = (cfg or {}).get("format") == "raw"
+            for seq, ts, data, key in packets:
                 last = seq
-                await ws.send_bytes(struct.pack("<d", ts) + data)
+                if raw:
+                    await ws.send_bytes(struct.pack("<dB", ts, 1 if key else 0) + data)
+                else:
+                    await ws.send_bytes(struct.pack("<d", ts) + data)
     except (WebSocketDisconnect, RuntimeError):
         pass
     finally:

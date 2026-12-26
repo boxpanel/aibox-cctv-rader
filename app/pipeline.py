@@ -378,7 +378,7 @@ class Pipeline(threading.Thread):
                 from .stream import resolve_stream
                 state.set_status(message="正在解析视频地址...")
                 try:
-                    url, title = resolve_stream(self.source, self.quality)
+                    url, title, _vcodec = resolve_stream(self.source, self.quality)
                 except Exception as exc:
                     raise RuntimeError(f"无法解析网络视频链接：{exc}") from exc
                 if not url:

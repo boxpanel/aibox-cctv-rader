@@ -22,7 +22,8 @@ WEB_HEADERS = (
     "Referer: https://www.youtube.com/\r\n"
 )
 
-_DECODERS = {"h264": "h264_rkmpp", "hevc": "hevc_rkmpp", "h265": "hevc_rkmpp"}
+_DECODERS = {"h264": "h264_rkmpp", "hevc": "hevc_rkmpp", "h265": "hevc_rkmpp",
+             "vp9": "vp9_rkmpp"}
 # Rockchip BSP 内核的 MPP 设备节点
 _MPP_DEVICES = ("/dev/mpp_service", "/dev/mpp_service_ext", "/dev/rkvdec", "/dev/vpu_service")
 

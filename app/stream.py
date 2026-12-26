@@ -44,14 +44,31 @@ def _probe_stream(url: str, timeout: float = 10.0) -> bool:
         return False
 
 
-def resolve_stream(url: str, quality: str = "auto") -> tuple[str, str]:
-    """返回 (可播放流地址, 标题)。仅解析地址，不下载视频。
+def _vp9_codec_string(height: int) -> str:
+    """按分辨率给出 WebCodecs 5 段式 VP9 codec 串（vp09.00.LL.08，8bit Profile0）。"""
+    if height >= 2160:
+        level = "51"
+    elif height >= 1440:
+        level = "50"
+    elif height >= 1080:
+        level = "41"
+    elif height >= 720:
+        level = "31"
+    else:
+        level = "30"
+    return f"vp09.00.{level}.08"
 
-    quality 控制解析出的分辨率上限：auto/4k(2160) / 1440p / 1080p / 720p / 480p；
-    默认 auto 取最高画质；注意 YouTube 的 H.264(avc1) 最高只有 1080p，选更高会回落到 1080p。
+
+def resolve_stream(url: str, quality: str = "auto") -> tuple[str, str, str]:
+    """返回 (可播放流地址, 标题, 浏览器 WebCodecs codec 串)。仅解析地址，不下载视频。
+
+    quality 控制解析出的分辨率上限：auto/4k(2160) / 1440p / 1080p / 720p / 480p。
+    auto 取最高画质：YouTube 的 H.264(avc1) 最高只有 1080p，2K/4K 只有 VP9/AV1；
+    RK3568 VPU 支持 VP9 硬件解码（不支持 AV1），浏览器 WebCodecs 也能解 VP9，
+    所以高于 1080p 时优先选直链 webm 的 VP9，没有更高分辨率再回落 H.264 1080p。
     """
     if is_direct_stream(url):
-        return url, ""
+        return url, "", ""
 
     import yt_dlp
 
@@ -59,15 +76,23 @@ def resolve_stream(url: str, quality: str = "auto") -> tuple[str, str]:
                "2k": 1440, "1080p": 1080, "720p": 720, "480p": 480}
     max_h = heights.get(str(quality).lower(), 2160)
     min_h = int(max_h * 0.9)
-    # 优先 H.264（avc1）：中继模式直接透传给浏览器 WebCodecs，无需转码。
+    # 高于 1080p 的档位优先 VP9：只取直链 webm（mp4 的 vp09 是 HLS 清单地址，稳定性差且
+    # 需要 FFmpeg 走 HLS 解析），没有 2K/4K 时自动回落到下面的 H.264 链（≤1080p）
+    hi = ""
+    if max_h > 1080:
+        hi = (f"bestvideo[height<={max_h}][height>1080][ext=webm][vcodec^=vp9]/"
+              f"bestvideo[height<={max_h}][height>1080][vcodec^=vp09][ext=mp4]/")
+    # 1080p 及以下优先 H.264（avc1）：RK3568/浏览器都硬解，负载最低。
     # 同分辨率下优先 30fps 档位（板端解码/下载帧数减半），但绝不能为了 30fps 降分辨率：
     # 很多 YouTube 1080p/720p 的 avc1 只有 60fps，所以第一条只在接近目标分辨率时才命中。
-    fmt = (f"bestvideo[height<={max_h}][height>={min_h}][vcodec^=avc1][dynamic_range=SDR][ext=mp4][fps<=30]/"
+    fmt = (hi +
+           f"bestvideo[height<={max_h}][height>={min_h}][vcodec^=avc1][dynamic_range=SDR][ext=mp4][fps<=30]/"
            f"bestvideo[height<={max_h}][height>={min_h}][vcodec^=avc1][fps<=30]/"
            f"bestvideo[height<={max_h}][height>={min_h}][vcodec^=avc1][dynamic_range=SDR][ext=mp4]/"
            f"bestvideo[height<={max_h}][height>={min_h}][vcodec^=avc1]/"
            f"bestvideo[height<={max_h}][vcodec^=avc1][dynamic_range=SDR][ext=mp4]/"
            f"bestvideo[height<={max_h}][vcodec^=avc1]/"
+           f"bestvideo[height<={max_h}][ext=webm][vcodec^=vp9]/"
            f"bestvideo[height<={max_h}][dynamic_range=SDR][ext=mp4]/"
            f"bestvideo[height<={max_h}][ext=mp4]/"
            f"bestvideo[height<={max_h}]/best[height<={max_h}]/best")
@@ -98,8 +123,13 @@ def resolve_stream(url: str, quality: str = "auto") -> tuple[str, str]:
             continue
 
         if _probe_stream(direct):
-            log.info("视频流解析完成: %s (%s)", title, info.get("format_id"))
-            return direct, title
+            vcodec = str(info.get("vcodec") or "")
+            if vcodec in ("vp9", "vp09"):
+                # webm 格式 yt-dlp 只给 "vp9"，WebCodecs 需要完整的 vp09.00.LL.08
+                vcodec = _vp9_codec_string(int(info.get("height") or 0))
+            log.info("视频流解析完成: %s (%s %s %sx%s vcodec=%s)", title, info.get("format_id"),
+                     info.get("ext"), info.get("width"), info.get("height"), vcodec)
+            return direct, title, vcodec
         last_err = "视频直链被服务器拒绝（403）"
         log.warning("第 %d/%d 次解析出的直链不可用，重新解析...", attempt + 1, RESOLVE_ATTEMPTS)
         time.sleep(0.3)

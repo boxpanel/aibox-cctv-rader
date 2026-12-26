@@ -329,7 +329,10 @@ function startH264(cfg, sock) {
     optimizeForLatency: true,
     hardwareAcceleration: "prefer-hardware",
   };
-  if (cfg.description) {
+  const raw = h264Format === "raw";  // VP9 等裸帧：无描述块，关键帧标记由服务端附带
+  if (raw) {
+    // 无需 description / avc 配置，codec 串（如 vp09.00.51.08）已足够
+  } else if (cfg.description) {
     // avcC 配置（mp4/网络源）：解码器需要 SPS/PPS 描述块
     const bin = atob(cfg.description);
     const bytes = new Uint8Array(bin.length);
@@ -343,8 +346,15 @@ function startH264(cfg, sock) {
     if (typeof ev.data === "string" || !h264dec) return;
     const buf = ev.data;
     const ts = new DataView(buf, 0, 8).getFloat64(0, true);
-    const data = new Uint8Array(buf, 8);
-    const key = isKeyChunk(data, h264Format);
+    let data, key;
+    if (raw) {
+      // [8 字节时间戳][1 字节关键帧标记][裸帧数据]
+      key = new Uint8Array(buf, 8, 1)[0] === 1;
+      data = new Uint8Array(buf, 9);
+    } else {
+      data = new Uint8Array(buf, 8);
+      key = isKeyChunk(data, h264Format);
+    }
     if (h264NeedKey && !key) return;
     h264NeedKey = false;
     try {

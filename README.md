@@ -8,7 +8,7 @@
 - **车辆与车牌识别**：YOLO 车辆检测、车牌定位（带 4 角点透视校正）、CRNN 车牌字符识别；桌面端 PyTorch，边缘端 RKNN / ONNX 自动切换
 - **雷达 ADC 信号面板**：由雷达目标合成 77GHz FMCW ADC 信号（时域波形 / 距离谱 / 距离-多普勒 / 目标表）
 - **边缘端自动适配**：自动判断操作系统、平台（RK3568/RK3588/x86_64…）、推理后端（RKNN / ONNXRuntime / PyTorch）与加速器（NPU/GPU/CPU）
-- **RK3568/RK3588 硬件解码**：板端自动安装 `pyav-rkmpp`，视频 H.264/H.265 解码走 VPU（RKMPP）硬解，不可用或失败时自动回退 OpenCV 软解（`CCTV_HWDECODE=0` 可强制关闭）
+- **RK3568/RK3588 硬件解码**：板端自动安装 `pyav-rkmpp`，视频 H.264/H.265/VP9 解码走 VPU（RKMPP）硬解，不可用或失败时自动回退 OpenCV 软解（`CCTV_HWDECODE=0` 可强制关闭）；网络视频高于 1080p 时自动选 VP9（如 YouTube 4K），原始码流透传浏览器 WebCodecs 解码
 - **云端模型同步**：按设备平台向后端请求匹配的模型产物（`.rknn` / `.onnx` / `.pt`），校验 sha256 后热更新，失败自动回滚
 - **Web 页面无登录**：不设置账号和密码，打开页面即可使用
 

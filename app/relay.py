@@ -142,6 +142,9 @@ class RelayPipeline(threading.Thread):
         self._cfg: dict = {}
         self._fps = 30.0
         self._annexb_head = b""
+        # 源编码名（h264 / hevc / vp9）与浏览器 WebCodecs 用的 codec 串（如 vp09.00.51.08）
+        self._codec_name = ""
+        self._src_vcodec = ""
 
         self._packets: queue.Queue = queue.Queue(maxsize=60)
         self._latest: tuple[float, np.ndarray] | None = None
@@ -223,13 +226,14 @@ class RelayPipeline(threading.Thread):
         source = self.source
         url = source
         container = None
+        vcodec = ""
         # 网络视频直链的签名/节点偶尔会被 googlevideo 403 拒绝，重新解析会换到新链接
         attempts = 4 if self.source_type == "web" else 1
         for attempt in range(attempts):
             if self.source_type == "web":
                 from .stream import resolve_stream
                 state.set_status(message="正在解析视频地址...")
-                url, title = resolve_stream(source, self.quality)
+                url, title, vcodec = resolve_stream(source, self.quality)
                 state.set_status(title=title or "网络视频流", message="正在连接视频流...")
 
             options: dict = {}
@@ -268,25 +272,38 @@ class RelayPipeline(threading.Thread):
 
         cc = stream.codec_context
         name = (cc.name or "").lower()
-        if name not in ("h264", "hevc"):
-            raise RuntimeError(f"中继模式暂只支持 H.264/H.265，当前是 {name}")
+        if name not in ("h264", "hevc", "vp9"):
+            raise RuntimeError(f"中继模式暂只支持 H.264/H.265/VP9，当前是 {name}")
         extra = bytes(cc.extradata or b"")
-        mode = "avcc" if extra[:1] == b"\x01" else "annexb"
-        if mode == "avcc":
-            self._annexb_head = _annexb_from_avcc(extra)
+        if name == "vp9":
+            # VP9（webm）：裸帧原样透传，没有 SPS/PPS 描述块；浏览器 WebCodecs 按 codec 串解码
+            mode = "raw"
+            extra = b""
+            codec_str = vcodec if vcodec.startswith("vp09") else ""
+            if not codec_str:
+                is_2k = (cc.height or 0) >= 1440
+                codec_str = "vp09.00.51.08" if is_2k else "vp09.00.41.08"
+        else:
+            mode = "avcc" if extra[:1] == b"\x01" else "annexb"
+            if mode == "avcc":
+                self._annexb_head = _annexb_from_avcc(extra)
+            codec_str = _codec_string(extra) if mode == "avcc" else "avc1.42E01E"
 
         self._src_w = cc.width
         self._src_h = cc.height
+        self._codec_name = name
+        self._src_vcodec = codec_str
         fps = float(stream.average_rate) if stream.average_rate else 30.0
         self._fps = fps if 5 <= fps <= 61 else 30.0
         self._cfg = {
-            "codec": _codec_string(extra) if mode == "avcc" else "avc1.42E01E",
+            "codec": codec_str,
             "w": self._src_w,
             "h": self._src_h,
             "format": mode,
             "description": base64.b64encode(extra).decode() if mode == "avcc" else "",
         }
-        log.info("中继就绪: %s %dx%d @%.1ffps %s", name, self._src_w, self._src_h, self._fps, mode)
+        log.info("中继就绪: %s %dx%d @%.1ffps %s codec=%s",
+                 name, self._src_w, self._src_h, self._fps, mode, codec_str)
         state.set_status(message="正在分析", width=self._src_w, height=self._src_h)
         return container, stream, mode
 
@@ -397,7 +414,7 @@ class RelayPipeline(threading.Thread):
     # ---------- 解码 ----------
     def _create_decoder(self):
         """创建检测用解码器：优先 RKMPP 硬解（VPU），不可用/失败回退 PyAV 软解。"""
-        name = "h264" if self._cfg["codec"].startswith("avc1") else "hevc"
+        name = self._codec_name or ("h264" if self._cfg["codec"].startswith("avc1") else "hevc")
         if not self._hw_decode_failed:
             try:
                 from . import hwdecode

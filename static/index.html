@@ -108,7 +108,7 @@
         <option value="720p">720p 流畅（低负载）</option>
         <option value="480p">480p 省流（最低负载）</option>
       </select>
-      <p class="hint">默认自动选择最高画质；在线视频（如 YouTube）受 H.264 编码限制最高 1080p。板端负载高时可手动降到 720p/480p。</p>
+      <p class="hint">默认自动选择最高画质：在线视频高于 1080p 时自动走 VP9（4K/2K，RK3568 硬解），否则走 H.264；浏览器需支持 VP9 WebCodecs（新版 Chrome/Edge/Firefox）。板端负载高时可手动降到 1080p/720p。</p>
 
       <div class="section-title">图例</div>
       <div class="legend">
@@ -236,7 +236,7 @@
   </div>
 
   <div class="toast" id="toast"></div>
-  <script src="/static/app.js?v=61"></script>
+  <script src="/static/app.js?v=62"></script>
   <script src="/static/radar_adc.js?v=3"></script>
 </body>
 </html>
