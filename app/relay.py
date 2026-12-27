@@ -55,8 +55,8 @@ OCR_RETRY_BACKOFF_MAX = 5
 OCR_BATCH = 2  # 每轮最多提交 OCR 的车辆数
 # 单核 NPU（RK3568）上牌照检测/识别和整车检测共用同一个 NPU 核：有车时 OCR 会把
 # det_infer 从 ~460ms 拖到 ~660ms（检测 1.9→1.4 FPS）。边缘推理时进一步收紧：
-# 每 2 秒最多提交 1 辆车做 OCR，把 NPU 让给整车检测
-OCR_EDGE_GAP = 2.0
+# 每 2 秒最多提交 1 辆车做 OCR，把 NPU 让给整车检测（可用 CCTV_OCR_EDGE_GAP 调整）
+OCR_EDGE_GAP = float(os.environ.get("CCTV_OCR_EDGE_GAP", "2.0") or 2.0)
 OCR_EDGE_BATCH = 1
 OCR_MAX_ATTEMPTS = 16  # 覆盖车辆由远及近的全过程，低置信度结果会被后续结果覆盖
 # 中继推送最多把检测结果外推多久：要盖住「检测帧 → 当前码流帧」的整段滞后

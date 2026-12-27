@@ -781,10 +781,13 @@ def _recognize_best(rect_body, warp_body=None):
     基础结果已经读出合法车牌且置信度达标时不再跑增强/放大等 TTA：RK3568 只有
     单核 NPU，每次多跑 4~6 路 CRNN 会和整车检测抢算力，把检测帧率拖到 1~2 FPS。
     """
+    # 边缘（RKNN NPU）上不做多路 TTA：CRNN 连续多次推理会和整车检测抢同一个 NPU 核，
+    # 只保留基线一次（透视校正作为兜底也各一次）。
+    edge = _edge_rec is not None
     base = _forward(rect_body)
     if _text_ok(base[0]) and base[1] >= ACCEPT_CONF:
         return base
-    text, conf, color, cconf = _pick([base] + _tta_candidates(rect_body))
+    text, conf, color, cconf = _pick([base] if edge else [base] + _tta_candidates(rect_body))
     if warp_body is None or (_text_ok(text) and conf >= ACCEPT_CONF):
         return text, conf, color, cconf
 
@@ -793,7 +796,7 @@ def _recognize_best(rect_body, warp_body=None):
         w_text, w_conf, w_color, w_cconf = w_base
     else:
         w_text, w_conf, w_color, w_cconf = _pick(
-            [w_base] + _tta_candidates(warp_body)
+            [w_base] if edge else [w_base] + _tta_candidates(warp_body)
         )
     if _rank(w_text, w_conf, w_color) > _rank(text, conf, color):
         return w_text, w_conf, w_color, w_cconf
@@ -1044,7 +1047,8 @@ def recognize_crop(crop: np.ndarray, offset=(0, 0), conf: float = DETECT_CONF):
     found.extend(_detect_region(crop, offset, conf, DETECT_SIZE, weak_raw))
     too_small = any(item.get("_too_small") for item in weak_raw)
     weak_raw = [item for item in weak_raw if not item.get("_too_small")]
-    if not found and h >= 48:
+    # 边缘 NPU 上每跑一次车牌检测都要几百毫秒并与整车检测抢核：不再做分带二次扫描
+    if not found and h >= 48 and _edge_det is None:
         for top, bottom in SCAN_BANDS:
             y0, y1 = int(h * top), int(h * bottom)
             if y1 - y0 < 40:
