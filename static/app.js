@@ -177,7 +177,7 @@ videoEl.addEventListener("playing", () => {
   if (directActive) setSyncUi(true);
 });
 
-// 统计真实上屏帧数；断流 2 秒后交回 canvas 通道
+// 统计真实上屏帧数；卡顿超过 4 秒才判定通道卡住并重建连接
 function watchVideoFrames() {
   const tick = (now, meta) => {
     displayFrames++;
@@ -206,13 +206,28 @@ function watchVideoFrames() {
   };
   if (videoEl.requestVideoFrameCallback) videoEl.requestVideoFrameCallback(tick);
   setInterval(() => {
-    if (videoOn && lastVideoTs && Date.now() - lastVideoTs > 2000) {
+    // 后台/被遮挡的标签页浏览器会暂停上屏回调，不代表断流，不能触发重连
+    if (document.hidden) return;
+    if (videoOn && lastVideoTs && Date.now() - lastVideoTs > 4000) {
       videoOn = false;
       videoEl.classList.remove("on");
       // H.264 通道卡住（换源后编码参数变化、解码器报错）时重建连接
       if (!directActive && lastRunning && h264ws) {
         stopH264();
         connectStream();
+      }
+      return;
+    }
+    // 真实上屏帧率远低于服务端检测帧率：常见于浏览器没走硬件解码 4K VP9
+    //（Trae 内置 Electron 浏览器、关闭硬件加速等），只提示，不反复重连
+    if (lastRunning && videoOn && !directActive && h264ws) {
+      const disp = Number(($("#displayFps") || {}).textContent) || 0;
+      const srv = Number(($("#detectFps") || {}).textContent) || 0;
+      if (srv >= 15 && disp > 0 && disp < 8) slowDecodeSec += 1;
+      else slowDecodeSec = 0;
+      if (slowDecodeSec >= 5 && !slowDecodeHinted) {
+        slowDecodeHinted = true;
+        showToast("视频解码很慢（约 " + disp + " FPS）：请用 Chrome/Edge 打开页面，或把画质切到 1080p", true);
       }
     }
   }, 1000);
@@ -248,6 +263,8 @@ let h264ws = null;
 let h264dec = null;
 let h264NeedKey = true;
 let h264Format = "annexb";
+let slowDecodeSec = 0;
+let slowDecodeHinted = false;
 
 function stopH264() {
   if (h264ws) {
@@ -313,6 +330,8 @@ function pushFrame(frame) {
 
 function startH264(cfg, sock) {
   h264NeedKey = true;
+  slowDecodeSec = 0;
+  slowDecodeHinted = false;
   h264Format = cfg.format || (cfg.description ? "avcc" : "annexb");
   h264dec = new VideoDecoder({
     output: (frame) => {
