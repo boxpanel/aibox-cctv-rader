@@ -178,6 +178,7 @@ class RelayPipeline(threading.Thread):
 
         self._decode_thread: threading.Thread | None = None
         self._detect_thread: threading.Thread | None = None
+        self._detector = None
         self._plate = None
         self._ocr_next = 0.0
         self._ocr_edge = False  # 边缘 NPU 推理：OCR 与整车检测共用单核，需要让路
@@ -225,6 +226,7 @@ class RelayPipeline(threading.Thread):
         )
         try:
             detector = get_detector()
+            self._detector = detector
             state.set_status(device=getattr(detector, "device_label", ""), message="正在分析")
             self._plate = PlateWorker()
             self._plate.start()
@@ -481,8 +483,6 @@ class RelayPipeline(threading.Thread):
         """只服务检测：硬解/软解到缩略尺寸，不进主链路。"""
         ctx = None
         hw_active = False
-        width = DETECT_WIDTH
-        height = max(2, int(self._src_h * DETECT_WIDTH / max(1, self._src_w)) // 2 * 2)
         while not self.stop_event.is_set():
             try:
                 key, ts, data, mode, pts_sec = self._packets.get(timeout=0.2)
@@ -571,6 +571,10 @@ class RelayPipeline(threading.Thread):
                         continue
                 t0 = time.perf_counter()
                 try:
+                    # 直接缩到模型输入尺寸（如 416/320），避免先缩到 640 再由 letterbox 二次缩放；
+                    # 模型热更新改变 imgsz 后这里也会自动跟随。
+                    width = int(getattr(self._detector, "imgsz", 0) or DETECT_WIDTH)
+                    height = max(2, int(self._src_h * width / max(1, self._src_w)) // 2 * 2)
                     small = frame.reformat(width=width, height=height, format="bgr24")
                     arr = small.to_ndarray()
                 except Exception as exc:
