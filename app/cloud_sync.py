@@ -802,13 +802,10 @@ def _fetch_latest(kind: str, target: dict | None = None) -> dict | None:
     return (resp.json() or {}).get("model") or None
 
 
-def fetch_det_onnx(dest: Path | str | None = None) -> bool:
-    """下载检测模型的 ONNX 产物（RKNN 模型不可用/量化异常时作回退模型）。
-
-    走和其它模型相同的公开接口，只请求 format=onnx 的产物并校验 sha256；成功返回 True。
-    """
+def _download_det_onnx(dest: Path | str | None = None) -> dict | None:
+    """下载检测模型的 ONNX 产物，成功返回服务端 model 结构（失败返回 None）。"""
     if not CLOUD_URL:
-        return False
+        return None
     try:
         from . import edge_infer
         from .detector import META_PATH as DET_META, ONNX_WEIGHTS
@@ -823,19 +820,19 @@ def fetch_det_onnx(dest: Path | str | None = None) -> bool:
         }
         model = _fetch_latest("det", target)
         if not model:
-            return False
+            return None
         version = model.get("version") or ""
         sha = model.get("sha256") or ""
         if dest_path.exists() and sha and _sha256(dest_path) == sha:
-            return True
+            return model
         resp = _session().get(_model_url(model, version), headers=_headers(), timeout=180)
         resp.raise_for_status()
         data = resp.content
         if not data:
-            return False
+            return None
         if sha and hashlib.sha256(data).hexdigest() != sha:
             log.warning("下载的 ONNX 检测模型 sha256 校验失败（%s）", version)
-            return False
+            return None
         dest_path.parent.mkdir(parents=True, exist_ok=True)
         tmp = dest_path.with_name(dest_path.name + ".tmp")
         tmp.write_bytes(data)
@@ -848,10 +845,15 @@ def fetch_det_onnx(dest: Path | str | None = None) -> bool:
             except OSError:
                 pass
         log.info("已下载检测 ONNX 回退模型：%s（sha %s）", version, sha[:12])
-        return True
+        return model
     except Exception as exc:
         log.warning("下载检测 ONNX 回退模型失败: %s", exc)
-        return False
+        return None
+
+
+def fetch_det_onnx(dest: Path | str | None = None) -> bool:
+    """下载检测模型的 ONNX 产物（RKNN 模型不可用/量化异常时作回退模型）。"""
+    return _download_det_onnx(dest) is not None
 
 
 def _peek_model(kind: str, local: Path, update_key: str, date_key: str,
@@ -945,6 +947,34 @@ def _sync_model(kind: str, local: Path, reload_fn, keys: tuple[str, str, str, st
     try:
         model = _fetch_latest(kind, target or None)
         if not model:
+            if kind == "det" and backend == "rknn":
+                # 云端暂无当前平台的 RKNN 检测产物（新平台通常要先在服务端转换）：
+                # 先用通用的 ONNX 检测产物兜底，避免新设备一直卡在「检测模型尚未就绪」；
+                # 后续 RKNN 产物生成后，上面的正常分支会自动下载并切回 NPU。
+                fb = _download_det_onnx()
+                if fb is not None:
+                    try:
+                        from .detector import ONNX_WEIGHTS
+                        reloaded = bool(reload_fn(Path(ONNX_WEIGHTS)))
+                    except Exception as exc:
+                        reloaded = False
+                        log.warning("检测 ONNX 兜底模型加载失败: %s", exc)
+                    if reloaded:
+                        ver = str(fb.get("version") or "")
+                        sha = str(fb.get("sha256") or "")
+                        _set_status(**{ver_key: ver, sha_key: sha,
+                                       date_key: _model_date(fb), upd_key: False,
+                                       err_key: ""})
+                        fb_key = (kind, "onnx-fallback", ver)
+                        with _lock:
+                            first = fb_key not in _skip_logged
+                            if first:
+                                _skip_logged.add(fb_key)
+                        if first:
+                            log.warning("云端尚无 %s 平台的 RKNN 检测产物，已用 ONNX 模型兜底"
+                                        "（%s，CPU 推理）；待服务端生成 RKNN 产物后会自动切回 NPU",
+                                        target.get("platform") or "当前", ver)
+                        return
             _set_status(**{err_key: "", upd_key: False})
             return
         if target:
