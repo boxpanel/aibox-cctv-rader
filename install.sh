@@ -305,8 +305,8 @@ write_service_unit() {
     "" \
     "[Service]" \
     "Type=simple" \
-    "WorkingDirectory=\"$SCRIPT_DIR\"" \
-    "ExecStart=/bin/bash \"$SCRIPT_DIR/start.sh\"" \
+    "WorkingDirectory=$SCRIPT_DIR" \
+    "ExecStart=/bin/bash $SCRIPT_DIR/start.sh" \
     "Restart=on-failure" \
     "RestartSec=5" \
     "" \
