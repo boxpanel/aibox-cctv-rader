@@ -227,10 +227,11 @@ class Detector:
             raise RuntimeError(self.last_error) from exc
 
     def _selftest_runner(self, runner, kind: str, num_classes: int,
-                         names: dict) -> tuple[bool, int, dict]:
+                         names: dict, imgsz: int | None = None) -> tuple[bool, int, dict]:
         """用内置参考图验证模型是否真能检出目标（加载成功 ≠ 能检出）。
 
         服务端 INT8 量化可能把输出置信度压成 0：不报错、预热通过，但每帧 0 个框。
+        imgsz 为新模型输入尺寸（热更新时 self.imgsz 尚未切过去，必须用新尺寸自检）。
         返回 (是否检出参考图中的目标, 校正后的类别数, 类别名)；参考图缺失时不拦截。
         """
         try:
@@ -238,7 +239,7 @@ class Detector:
             im = cv2.imread(str(SELFTEST_IMAGE))
             if im is None:
                 return True, num_classes, names
-            lb, ratio, pad = letterbox(im, self.imgsz)
+            lb, ratio, pad = letterbox(im, int(imgsz or self.imgsz))
             outs = runner.infer(yolo_input(lb, kind))
             if not outs:
                 return False, num_classes, names
@@ -284,7 +285,8 @@ class Detector:
             out = runner.infer(yolo_input(blank, kind))
             if out:
                 num_classes, names = _resolve_head_meta(out[0], num_classes, names)
-            hit, num_classes, names = self._selftest_runner(runner, kind, num_classes, names)
+            hit, num_classes, names = self._selftest_runner(
+                runner, kind, num_classes, names, imgsz=imgsz)
             if not hit:
                 log.warning("ONNX 检测模型自检也未通过，放弃回退")
                 try:
@@ -447,7 +449,8 @@ class Detector:
             cost = (time.perf_counter() - t0) * 1000
             if out:
                 num_classes, names = _resolve_head_meta(out[0], num_classes, names)
-            hit, num_classes, names = self._selftest_runner(runner, kind, num_classes, names)
+            hit, num_classes, names = self._selftest_runner(
+                runner, kind, num_classes, names, imgsz=imgsz)
             if not hit:
                 raise RuntimeError("新检测模型自检未通过：参考图中的车辆未检出（疑似模型量化/导出异常）")
         except Exception as exc:
