@@ -1438,12 +1438,18 @@ function renderStatus(st) {
   const fmtPct = (v) => (typeof v === "number" && isFinite(v) ? v.toFixed(0) + "%" : "--");
   const fmtSize = (gb) => {
     if (typeof gb !== "number" || !isFinite(gb)) return "";
-    if (gb >= 1024) return (gb / 1024).toFixed(2) + "T";
-    if (gb >= 1) return gb.toFixed(1) + "G";
+    if (gb >= 1024) return Math.round((gb / 1024) * 100) / 100 + "T";
+    if (gb >= 1) return Math.round(gb * 100) / 100 + "G";
     return Math.round(gb * 1024) + "M";
   };
   setSysText("#useCpu", fmtPct(su.cpu));
-  setSysText("#useMem", fmtPct(su.mem));
+  const memPct = fmtPct(su.mem);
+  const memUsed = fmtSize(su.mem_used_gb);
+  const memTotal = fmtSize(su.mem_total_gb);
+  setSysText(
+    "#useMem",
+    memUsed && memTotal ? `${memPct}（已用 ${memUsed} / 共 ${memTotal}）` : memPct
+  );
   setSysText("#useNpu", fmtPct(su.npu));
   const diskPct = fmtPct(su.disk);
   const diskUsed = fmtSize(su.disk_used_gb);

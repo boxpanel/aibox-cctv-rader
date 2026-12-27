@@ -74,7 +74,8 @@ def _cpu_windows() -> float | None:
     return round(max(0.0, min(100.0, (1.0 - di / dt) * 100.0)), 1)
 
 
-def _mem_linux() -> float | None:
+def _mem_info_linux() -> dict:
+    """内存占用：百分比 + 已用 / 总容量（GB，保留 2 位小数）。"""
     try:
         info: dict[str, int] = {}
         with open("/proc/meminfo", encoding="utf-8") as f:
@@ -86,13 +87,19 @@ def _mem_linux() -> float | None:
         if avail is None:
             avail = info.get("MemFree", 0) + info.get("Buffers", 0) + info.get("Cached", 0)
     except (OSError, ValueError, IndexError):
-        return None
+        return {"mem": None}
     if total <= 0:
-        return None
-    return round((1.0 - avail / total) * 100.0, 1)
+        return {"mem": None}
+    used = max(0, total - avail)
+    mb_gb = 1024 * 1024  # kB → GB
+    return {
+        "mem": round(used / total * 100.0, 1),
+        "mem_used_gb": round(used / mb_gb, 2),
+        "mem_total_gb": round(total / mb_gb, 2),
+    }
 
 
-def _mem_windows() -> float | None:
+def _mem_info_windows() -> dict:
     try:
         import ctypes
         from ctypes import wintypes
@@ -113,10 +120,20 @@ def _mem_windows() -> float | None:
         ms = MEMORYSTATUSEX()
         ms.dwLength = ctypes.sizeof(ms)
         if not ctypes.windll.kernel32.GlobalMemoryStatusEx(ctypes.byref(ms)):
-            return None
-        return float(ms.dwMemoryLoad)
+            return {"mem": None}
+        total = int(ms.ullTotalPhys)
+        avail = int(ms.ullAvailPhys)
     except Exception:
-        return None
+        return {"mem": None}
+    if total <= 0:
+        return {"mem": None}
+    used = max(0, total - avail)
+    gb = 1024 ** 3
+    return {
+        "mem": round(used / total * 100.0, 1),
+        "mem_used_gb": round(used / gb, 2),
+        "mem_total_gb": round(total / gb, 2),
+    }
 
 
 def _disk_info() -> dict:
@@ -172,9 +189,9 @@ def snapshot() -> dict:
         win = os.name == "nt"
         _cache = {
             "cpu": _cpu_windows() if win else _cpu_linux(),
-            "mem": _mem_windows() if win else _mem_linux(),
             "npu": _npu(),
         }
+        _cache.update(_mem_info_windows() if win else _mem_info_linux())
         _cache.update(_disk_info())
         _cache_at = now
         return _cache
