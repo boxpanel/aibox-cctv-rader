@@ -856,6 +856,31 @@ def fetch_det_onnx(dest: Path | str | None = None) -> bool:
     return _download_det_onnx(dest) is not None
 
 
+def _pick_rknn_det_fallback(target: dict):
+    """云端 latest 没路由到当前平台 RKNN 检测产物时，从平台可用版本里挑一个。
+
+    例如 RK3576 上只有 det-yolo11n-160/320/640 等平台产物的下载接口可用、但
+    /models/latest 仍路由到通用 yolo26s（尚未转换出 rk3576 产物）。按设备档位
+    的目标输入宽度优先选择接近的版本，避免新平台一直退回慢速 ONNX。
+    """
+    try:
+        from . import det_input, hardware
+        variants = det_input._probe_variants(target)
+        if not variants:
+            return None
+        try:
+            prof = hardware.route()
+            want_w = int((prof.get("input") or [640, 384])[0] or 640)
+        except Exception:
+            want_w = 640
+        le = [v for v in variants if v[2] <= want_w]
+        if le:
+            return sorted(le, key=lambda v: (abs(v[2] - want_w), v[2]))[0]
+        return min(variants, key=lambda v: v[2])
+    except Exception:
+        return None
+
+
 def _peek_model(kind: str, local: Path, update_key: str, date_key: str,
                 target: dict | None = None) -> bool:
     """只查询云端最新模型是否比本地新，不下载。"""
@@ -948,8 +973,59 @@ def _sync_model(kind: str, local: Path, reload_fn, keys: tuple[str, str, str, st
         model = _fetch_latest(kind, target or None)
         if not model:
             if kind == "det" and backend == "rknn":
-                # 云端暂无当前平台的 RKNN 检测产物（新平台通常要先在服务端转换）：
-                # 先用通用的 ONNX 检测产物兜底，避免新设备一直卡在「检测模型尚未就绪」；
+                # latest 没路由到当前平台 RKNN 检测产物时，先尝试平台下其它可用版本
+                # （如新平台先从已转换的较小输入版本恢复 NPU 推理）
+                picked = _pick_rknn_det_fallback(target)
+                if picked:
+                    sv, fam, w, _h = picked
+                    try:
+                        from . import det_input
+                        data, filename = det_input._download_variant(sv, target)
+                        dest = Path(local)
+                        meta_path = Path(str(target.get("meta") or "")) if target.get("meta") else Path("")
+                        old_dest = dest.read_bytes() if dest.is_file() else None
+                        old_meta = meta_path.read_bytes() if meta_path and meta_path.is_file() else None
+                        ok = False
+                        try:
+                            det_input._write_model_files(dest, meta_path, data, w)
+                            ok = bool(reload_fn(dest))
+                            if not ok:
+                                raise RuntimeError("模型加载/预热未通过")
+                        except Exception:
+                            try:
+                                if old_dest is not None:
+                                    tmp = dest.with_name(dest.name + ".rollback.tmp")
+                                    tmp.write_bytes(old_dest)
+                                    os.replace(tmp, dest)
+                                else:
+                                    dest.unlink(missing_ok=True)
+                                if meta_path:
+                                    if old_meta is not None:
+                                        meta_path.write_bytes(old_meta)
+                                    else:
+                                        meta_path.unlink(missing_ok=True)
+                            except Exception:
+                                pass
+                            raise
+                        ver = det_input._version_from_filename(sv, filename, target)
+                        sha = hashlib.sha256(data).hexdigest()
+                        _set_status(**{ver_key: ver, sha_key: sha,
+                                       date_key: time.strftime("%Y-%m-%d"),
+                                       upd_key: False, err_key: ""})
+                        fb_key = (kind, "rknn-variant", sv, w)
+                        with _lock:
+                            first = fb_key not in _skip_logged
+                            if first:
+                                _skip_logged.add(fb_key)
+                        if first:
+                            log.warning("云端 latest 暂未路由 %s 检测产物，已自动选用平台可用版本"
+                                        " %s（imgsz=%d，%s）",
+                                        target.get("platform") or "当前", sv, w, ver)
+                        return
+                    except Exception as exc:
+                        log.warning("平台 RKNN 检测兜底版本切换失败（%s）: %s", sv, exc)
+                # 没有任何平台 RKNN 产物可用：用通用 ONNX 检测产物兜底，
+                # 避免新设备一直卡在「检测模型尚未就绪」；
                 # 后续 RKNN 产物生成后，上面的正常分支会自动下载并切回 NPU。
                 fb = _download_det_onnx()
                 if fb is not None:

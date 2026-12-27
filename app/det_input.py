@@ -167,27 +167,53 @@ def _candidates() -> list[str]:
     return out
 
 
+def _quant_candidates(target: dict) -> list[str]:
+    """RKNN 产物实际可用量化候选：优先设备请求的量化，其次 fp16 / int8。
+
+    服务端 find_artifact 会先按量化筛掉其它平台产物：请求 int8 时若只有
+    rk3576 的 fp16 产物、同时 rk3568 有 int8 产物，会误判为不存在；这里逐个
+    量化兜底探测，避免新平台只有 fp16 产物时永远拿不到模型。
+    """
+    if str(target.get("backend") or "") != "rknn":
+        return [""]
+    base = ""
+    try:
+        from . import cloud_sync
+        base = cloud_sync.rknn_quant()
+    except Exception:
+        pass
+    out: list[str] = []
+    for q in (base, "fp16", "int8"):
+        if q and q not in out:
+            out.append(q)
+    return out or ["fp16", "int8"]
+
+
 def _probe_one(source_version: str, target: dict) -> bool:
     try:
         from . import cloud_sync
         if not cloud_sync.CLOUD_URL:
             return False
-        params = {
+        base_params = {
             "kind": "det",
             "source_version": source_version,
             "platform": str(target.get("platform") or ""),
             "format": str(target.get("format") or ""),
         }
-        if str(target.get("backend") or "") == "rknn":
-            params["quant"] = cloud_sync.rknn_quant()
         headers = dict(cloud_sync._headers())
         headers["Range"] = "bytes=0-0"
         url = f"{cloud_sync.CLOUD_URL}/api/label/models/artifact/download"
-        resp = cloud_sync._session().get(url, params=params, headers=headers,
-                                         timeout=4, stream=True)
-        ok = resp.status_code in (200, 206)
-        resp.close()
-        return ok
+        for q in _quant_candidates(target):
+            params = dict(base_params)
+            if q:
+                params["quant"] = q
+            resp = cloud_sync._session().get(url, params=params, headers=headers,
+                                             timeout=4, stream=True)
+            ok = resp.status_code in (200, 206)
+            resp.close()
+            if ok:
+                return True
+        return False
     except Exception:
         return False
 
@@ -340,19 +366,29 @@ def _download_variant(source_version: str, target: dict) -> tuple[bytes, str]:
     from . import cloud_sync
     if not cloud_sync.CLOUD_URL:
         raise RuntimeError("未配置云端模型服务器")
-    params = {
+    base_params = {
         "kind": "det",
         "source_version": source_version,
         "platform": str(target.get("platform") or ""),
         "format": str(target.get("format") or ""),
     }
-    if str(target.get("backend") or "") == "rknn":
-        params["quant"] = cloud_sync.rknn_quant()
-    resp = cloud_sync._session().get(
-        f"{cloud_sync.CLOUD_URL}/api/label/models/artifact/download",
-        params=params, headers=cloud_sync._headers(), timeout=180)
-    if resp.status_code != 200:
-        raise RuntimeError(f"云端产物下载失败（HTTP {resp.status_code}）")
+    url = f"{cloud_sync.CLOUD_URL}/api/label/models/artifact/download"
+    last = None
+    resp = None
+    for q in _quant_candidates(target):
+        params = dict(base_params)
+        if q:
+            params["quant"] = q
+        resp = cloud_sync._session().get(url, params=params,
+                                         headers=cloud_sync._headers(), timeout=180)
+        if resp.status_code == 200:
+            break
+        last = resp
+        if resp.status_code not in (400, 404):
+            break
+    if resp is None or resp.status_code != 200:
+        code = resp.status_code if resp is not None else "?"
+        raise RuntimeError(f"云端产物下载失败（HTTP {code}）")
     data = resp.content
     if not data:
         raise RuntimeError("下载的模型文件为空")
