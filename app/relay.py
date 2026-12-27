@@ -53,6 +53,11 @@ OCR_RETRY_SEC = 1.5  # 同一辆车两次 OCR 的最小间隔
 OCR_RETRY_BACKOFF = 0.5  # 每失败一次间隔增加的比例，最多加倍 5 次
 OCR_RETRY_BACKOFF_MAX = 5
 OCR_BATCH = 2  # 每轮最多提交 OCR 的车辆数
+# 单核 NPU（RK3568）上牌照检测/识别和整车检测共用同一个 NPU 核：有车时 OCR 会把
+# det_infer 从 ~460ms 拖到 ~660ms（检测 1.9→1.4 FPS）。边缘推理时进一步收紧：
+# 每 2 秒最多提交 1 辆车做 OCR，把 NPU 让给整车检测
+OCR_EDGE_GAP = 2.0
+OCR_EDGE_BATCH = 1
 OCR_MAX_ATTEMPTS = 16  # 覆盖车辆由远及近的全过程，低置信度结果会被后续结果覆盖
 # 中继推送最多把检测结果外推多久：要盖住「检测帧 → 当前码流帧」的整段滞后
 # （5~7fps 检测时实测 300~650ms），又不能在检测断档时把框推到画面外。
@@ -175,6 +180,7 @@ class RelayPipeline(threading.Thread):
         self._detect_thread: threading.Thread | None = None
         self._plate = None
         self._ocr_next = 0.0
+        self._ocr_edge = False  # 边缘 NPU 推理：OCR 与整车检测共用单核，需要让路
         self._detect_busy = False
         # 最近一次推送检测结果时，码流里已经排到哪一帧（秒）。前端显示的那一帧
         # 一定不晚于它，检测结果按这个时刻外推才不会跑到车前面。
@@ -395,7 +401,10 @@ class RelayPipeline(threading.Thread):
                 state.push_h264(ts, data, key, self._cfg)
                 self._feed_decoder(key, data, ts, mode, pts_sec)
                 self._stat_demux += 1
-                self.predict_and_push()
+                # 外推推送不需要每包都算（60 次/秒的 Python 快照在板端白占 CPU），
+                # 约 12 次/秒；检测完成时还会再推一次
+                if self._stat_demux % 5 == 0:
+                    self.predict_and_push()
 
                 next_at += budget
                 wait = next_at - time.time()
@@ -595,6 +604,7 @@ class RelayPipeline(threading.Thread):
     # ---------- 检测 ----------
     def _detect_loop(self, detector):
         from .tracker import Tracker
+        self._ocr_edge = str(getattr(detector, "device", "")).lower() == "npu"
         # 小目标过滤：远景十几像素宽的噪声目标不建轨（详见 tracker.update）
         tracker = Tracker(min_vehicle_w=TRACK_MIN_CAR_W * self._src_w / 1920,
                           frame_size=(self._src_w, self._src_h))
@@ -653,7 +663,7 @@ class RelayPipeline(threading.Thread):
                 # 车牌裁图要把 4K 原帧整帧转成 numpy，开销不小；限频提交，
                 # 避免检测线程被 OCR 预处理拖慢而让框更滞后
                 if now >= self._ocr_next:
-                    self._ocr_next = now + 0.25
+                    self._ocr_next = now + (OCR_EDGE_GAP if self._ocr_edge else 0.25)
                     self._queue_ocr(tracker, ts)
                 _timer_detect.add("跟踪+排队", time.perf_counter() - t0)
 
@@ -799,7 +809,7 @@ class RelayPipeline(threading.Thread):
             hint = None if stale else plate_hint(track)
             self._plate.submit(track, crop, offset, hint)
             count += 1
-            if count >= OCR_BATCH:
+            if count >= (OCR_EDGE_BATCH if self._ocr_edge else OCR_BATCH):
                 break
         if count:
             _timer_ocr.add("排队总耗时", time.perf_counter() - t_all)
