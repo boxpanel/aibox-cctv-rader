@@ -68,8 +68,13 @@ def quality_height(quality: str) -> int:
     return _QUALITY_HEIGHTS.get(str(quality).lower(), 2160)
 
 
-def _extract_info(url: str, quality: str) -> tuple[dict, str, str, str]:
-    """解析视频地址，返回 (yt-dlp info, 可播放直链, 标题, WebCodecs codec 串)。"""
+def _extract_info(url: str, quality: str, prefer_av1: bool = False) -> tuple[dict, str, str, str]:
+    """解析视频地址，返回 (yt-dlp info, 可播放直链, 标题, WebCodecs codec 串)。
+
+    prefer_av1=True（检测走独立低清流、主码流只透传不解码）时，高于 1080p 优先选
+    AV1（mp4 av01）：多数独显/核显对 AV1 4K 是硬件解码（Chrome mediaCapabilities
+    powerEfficient=true），而 VP9 4K 很多机器只能软解，上屏帧率会随画面复杂度波动。
+    """
     if is_direct_stream(url):
         return {}, url, "", ""
 
@@ -77,12 +82,14 @@ def _extract_info(url: str, quality: str) -> tuple[dict, str, str, str]:
 
     max_h = quality_height(quality)
     min_h = int(max_h * 0.9)
-    # 高于 1080p 的档位优先 VP9：只取直链 webm（mp4 的 vp09 是 HLS 清单地址，稳定性差且
-    # 需要 FFmpeg 走 HLS 解析），没有 2K/4K 时自动回落到下面的 H.264 链（≤1080p）
+    # 高于 1080p 的档位优先 AV1/VP9：只取直链（mp4 的 vp09 是 HLS 清单地址，稳定性差
+    # 且需要 FFmpeg 走 HLS 解析），没有 2K/4K 时自动回落到下面的 H.264 链（≤1080p）
     hi = ""
     if max_h > 1080:
-        hi = (f"bestvideo[height<={max_h}][height>1080][ext=webm][vcodec^=vp9]/"
-              f"bestvideo[height<={max_h}][height>1080][vcodec^=vp09][ext=mp4]/")
+        if prefer_av1:
+            hi += f"bestvideo[height<={max_h}][height>1080][vcodec^=av01][ext=mp4]/"
+        hi += (f"bestvideo[height<={max_h}][height>1080][ext=webm][vcodec^=vp9]/"
+               f"bestvideo[height<={max_h}][height>1080][vcodec^=vp09][ext=mp4]/")
     # 1080p 及以下优先 H.264（avc1）：RK3568/浏览器都硬解，负载最低。
     # 同分辨率下优先 30fps 档位（板端解码/下载帧数减半），但绝不能为了 30fps 降分辨率：
     # 很多 YouTube 1080p/720p 的 avc1 只有 60fps，所以第一条只在接近目标分辨率时才命中。
@@ -190,13 +197,15 @@ def pick_detect_url(info: dict, max_h: int = 1080) -> str:
 
 
 def resolve_stream_ex(url: str, quality: str = "auto",
-                      detect_quality: str = "1080p") -> tuple[str, str, str, str]:
+                      detect_quality: str = "1080p",
+                      prefer_av1: bool = False) -> tuple[str, str, str, str]:
     """返回 (主直链, 标题, WebCodecs codec 串, 低分辨率检测直链)。
 
     同一份 yt-dlp 解析结果同时给出两路：主直链给浏览器显示（原始码流透传），
     检测直链给板端解码做目标检测。解析不到检测流时第四项为空串（回退单流）。
+    prefer_av1=True 时高分辨率主直链优先 AV1（浏览器可硬解）。
     """
-    info, direct, title, vcodec = _extract_info(url, quality)
+    info, direct, title, vcodec = _extract_info(url, quality, prefer_av1=prefer_av1)
     det_url = ""
     try:
         if info:

@@ -95,6 +95,19 @@ def _codec_string(extradata: bytes) -> str:
     return "avc1.42E01E"
 
 
+def _av1_codec_string(height: int) -> str:
+    """按分辨率兜底给 AV1 WebCodecs codec 串（Main profile 0，8bit，Main tier）。"""
+    if height >= 2160:
+        level = "13"
+    elif height >= 1440:
+        level = "12"
+    elif height >= 1080:
+        level = "08"
+    else:
+        level = "04"
+    return f"av01.0.{level}M.08"
+
+
 def _crop_roi_yuv420p(vf, bbox):
     """从 yuv420p AV 帧直接裁出车辆区域并转 BGR，避免整帧转换。
 
@@ -382,7 +395,16 @@ class RelayPipeline(threading.Thread):
             if self.source_type == "web":
                 from .stream import resolve_stream_ex
                 state.set_status(message="正在解析视频地址...")
-                url, title, vcodec, det_url = resolve_stream_ex(source, self.quality, det_quality)
+                # 检测走独立低清流时主码流只透传、板端不解码，可优先选浏览器能硬解的
+                # AV1 4K（VP9 4K 很多 PC 只能软解，上屏帧率会忽高忽低）
+                try:
+                    from .stream import quality_height
+                    prefer_av1 = (self._want_lowres_detect()
+                                  and quality_height(self.quality) > 1080)
+                except Exception:
+                    prefer_av1 = False
+                url, title, vcodec, det_url = resolve_stream_ex(
+                    source, self.quality, det_quality, prefer_av1=prefer_av1)
                 state.set_status(title=title or "网络视频流", message="正在连接视频流...")
 
             options: dict = {}
@@ -421,8 +443,8 @@ class RelayPipeline(threading.Thread):
 
         cc = stream.codec_context
         name = (cc.name or "").lower()
-        if name not in ("h264", "hevc", "vp9"):
-            raise RuntimeError(f"中继模式暂只支持 H.264/H.265/VP9，当前是 {name}")
+        if name not in ("h264", "hevc", "vp9", "av1"):
+            raise RuntimeError(f"中继模式暂只支持 H.264/H.265/VP9/AV1，当前是 {name}")
         extra = bytes(cc.extradata or b"")
         if name == "vp9":
             # VP9（webm）：裸帧原样透传，没有 SPS/PPS 描述块；浏览器 WebCodecs 按 codec 串解码
@@ -432,6 +454,11 @@ class RelayPipeline(threading.Thread):
             if not codec_str:
                 is_2k = (cc.height or 0) >= 1440
                 codec_str = "vp09.00.51.08" if is_2k else "vp09.00.41.08"
+        elif name == "av1":
+            # AV1（mp4 av01）：包是长度前缀 OBU，原样透传；av1C 描述块（extradata）随 cfg
+            # 下发，浏览器 WebCodecs 用 description 配硬件解码器，关键帧标记用 raw 帧头
+            mode = "raw"
+            codec_str = vcodec if vcodec.startswith("av01") else _av1_codec_string(cc.height or 0)
         else:
             mode = "avcc" if extra[:1] == b"\x01" else "annexb"
             if mode == "avcc":
@@ -463,7 +490,9 @@ class RelayPipeline(threading.Thread):
             "w": self._src_w,
             "h": self._src_h,
             "format": mode,
-            "description": base64.b64encode(extra).decode() if mode == "avcc" else "",
+            # avcc（H.264/HEVC）与 AV1（av1C）都需要描述块；VP9 裸帧没有
+            "description": (base64.b64encode(extra).decode()
+                            if (mode == "avcc" or name == "av1") else ""),
         }
         log.info("中继就绪: %s %dx%d @%.1ffps %s codec=%s",
                  name, self._src_w, self._src_h, self._fps, mode, codec_str)

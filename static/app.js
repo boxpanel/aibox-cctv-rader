@@ -57,10 +57,16 @@ function showStage() {
 }
 
 let displayFrames = 0;
+let displayWinStart = performance.now();
 setInterval(() => {
   const el = $("#displayFps");
-  if (el) el.textContent = displayFrames;
+  const now = performance.now();
+  const dt = (now - displayWinStart) / 1000;
+  // 按真实窗口时长折算帧率：setInterval 会被主线程抢占（晚触发就把多出来的帧
+  // 算进这一格、下一格偏少），直接用计数显示会出现「一会 45 一会 68」的假波动
+  if (el) el.textContent = dt > 0.2 ? Math.round(displayFrames / dt) : 0;
   displayFrames = 0;
+  displayWinStart = now;
 }, 1000);
 
 let ws = null;
@@ -178,9 +184,20 @@ videoEl.addEventListener("playing", () => {
 });
 
 // 统计真实上屏帧数；卡顿超过 4 秒才判定通道卡住并重建连接
+let lastPresentedFrames = -1;
 function watchVideoFrames() {
   const tick = (now, meta) => {
-    displayFrames++;
+    // 主线程忙时 rVFC 回调会被合并（一帧一次的回调少发，实测 60fps 画面回调只有
+    // 40~55 次/秒），按回调次数算帧率数字会忽高忽低；用 meta.presentedFrames
+    // （浏览器真实上屏帧计数）的增量统计，数字才是真实帧率
+    if (meta && typeof meta.presentedFrames === "number") {
+      if (lastPresentedFrames >= 0 && meta.presentedFrames > lastPresentedFrames) {
+        displayFrames += meta.presentedFrames - lastPresentedFrames;
+      }
+      lastPresentedFrames = meta.presentedFrames;
+    } else {
+      displayFrames++;
+    }
     lastVideoTs = Date.now();
     if (meta && typeof meta.mediaTime === "number" && relayFrameTs) {
       // relayFrameTs 是「刚送进播放管线」的帧，真正上屏还要排队几十到几百毫秒。
@@ -348,16 +365,15 @@ function startH264(cfg, sock) {
     optimizeForLatency: true,
     hardwareAcceleration: "prefer-hardware",
   };
-  const raw = h264Format === "raw";  // VP9 等裸帧：无描述块，关键帧标记由服务端附带
-  if (raw) {
-    // 无需 description / avc 配置，codec 串（如 vp09.00.51.08）已足够
-  } else if (cfg.description) {
-    // avcC 配置（mp4/网络源）：解码器需要 SPS/PPS 描述块
+  const raw = h264Format === "raw";  // VP9/AV1 直通帧：关键帧标记由服务端附带
+  if (cfg.description) {
+    // 描述块：avcC（H.264/HEVC 的 SPS/PPS）或 av1C（AV1 配置），WebCodecs 配置解码器必需
     const bin = atob(cfg.description);
     const bytes = new Uint8Array(bin.length);
     for (let i = 0; i < bin.length; i++) bytes[i] = bin.charCodeAt(i);
     conf.description = bytes;
-  } else {
+  } else if (!raw) {
+    // H.264 Annex-B 裸流：无描述块时按 annexb 解
     conf.avc = { format: "annexb" };
   }
   h264dec.configure(conf);
