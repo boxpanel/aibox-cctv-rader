@@ -680,15 +680,17 @@ class RelayPipeline(threading.Thread):
                 ts = time.time()
                 if pts_sec is not None and origin is not None:
                     ts = origin[1] + (pts_sec - origin[0])
-                    wait = ts - time.time()
-                    if wait > 0:
-                        # 检测空闲时允许解码最多超前 0.12s（约 2~7 帧）：不然后续帧要等
-                        # 满整帧间隔才送来（60fps 流 ~16ms），白白拉低检测帧率；
-                        # 检测忙时按显示时间轴严格节流，避免积压出很旧的待检帧。
+                    # 检测空闲时允许解码最多超前 0.12s（约 1~7 帧），避免等满整帧间隔；
+                    # 检测忙时按显示时间轴节流，但用 _cond.wait 等待（检测完成会 notify）：
+                    # 否则解码线程睡到下一帧到点才醒来，检测线程白等最多 16ms 拉低帧率。
+                    while not self.stop_event.is_set():
+                        wait = ts - time.time()
+                        if wait <= 0:
+                            break
                         with self._cond:
-                            busy = self._detect_busy
-                        if busy or wait > 0.12:
-                            time.sleep(min(wait, 1.0))
+                            if not self._detect_busy and wait <= 0.12:
+                                break
+                            self._cond.wait(timeout=min(wait, 1.0))
                 payload = data
                 if mode == "avcc":
                     payload = self._avcc_to_annexb(data)
@@ -729,12 +731,14 @@ class RelayPipeline(threading.Thread):
         for frame in frames:
             with self._frame_lock:
                 self._last_frame = frame
-            # 高分辨率下缩放开销不小；检测线程还在推理时跳过缩放，让解码线程尽快
-            # 追上码流，否则队列积压会让被检测帧越来越旧，框整体滞后。只在算完的
-            # 那一刻才检查忙闲，中间被打断时结果直接覆盖旧帧，检测拿到的永远是最新帧。
+            # 低清检测流（≤1080p）缩放只要 ~5ms，检测忙时也照常缩放：这样检测一完成
+            # 就能立刻拿到最新帧，不必等下一个码流帧（16ms 后）才被唤醒，帧率不再被
+            # 码流帧间隔砍半（60fps 流原先只能跑 30fps）。高分辨率主码流缩放开销太大，
+            # 仍跳过让解码线程追上码流，避免队列积压让被检测帧越来越旧。
             with self._cond:
-                if self._detect_busy:
-                    continue
+                busy = self._detect_busy
+            if busy and getattr(frame, "width", 0) > 1920:
+                continue
             t0 = time.perf_counter()
             try:
                 # 直接缩到模型输入尺寸（如 416/320），避免先缩到 640 再由 letterbox 二次缩放；
@@ -947,6 +951,8 @@ class RelayPipeline(threading.Thread):
             finally:
                 with self._cond:
                     self._detect_busy = False
+                    # 唤醒等待检测空闲的解码线程，立即解码/缩放下一帧
+                    self._cond.notify_all()
             # 检测完立刻按当前播放进度推一次，不用等下一帧码流
             try:
                 self.predict_and_push()

@@ -6,12 +6,15 @@ x86 桌面 GPU / 纯 CPU、ARM 盒子……），靠硬编码机型判断强弱�
 这里统一探测本机硬件，归一成能力档位（tier），并给出一套资源策略（policy）：
 
     tier          dual_stream  detect_quality  light_ocr  ocr_gap  ocr_batch
-    npu_single    True         1080p           True       2.0      1
+    npu_single    True         720p            True       2.0      1
     npu_multi     False        -               False      0.5      2
     gpu           False        -               False      0.25     2
     cpu           False        -               False      1.0      1
 
 - dual_stream：高分辨率源是否给检测单独解一路低分辨率流（显示端仍透传原画质）；
+  检测流选 720p（而非 1080p）：模型输入只有 192~320，1080p 缩放到输入尺寸的
+  CPU 开销与内存拷贝更大，会抢检测线程的 CPU（实测 RK3568 上 1080p 只能 ~45fps，
+  720p 可到 50~55fps）；
 - light_ocr：车牌 OCR 关闭多路 TTA 与分带扫描，把 NPU 让给整车检测；
 - ocr_gap / ocr_batch：OCR 提交间隔（秒）与每轮最多车辆数；
 - cv2_threads：OpenCV 缩放线程数（0 表示保持默认，低配设备限制线程避免抢 CPU）。
@@ -41,7 +44,7 @@ _NPU_CORES_BY_SOC = {
 }
 
 _TIERS = {
-    "npu_single": {"dual_stream": True, "detect_quality": "1080p",
+    "npu_single": {"dual_stream": True, "detect_quality": "720p",
                    "light_ocr": True, "ocr_gap": 2.0, "ocr_batch": 1, "cv2_threads": 1},
     "npu_multi": {"dual_stream": False, "detect_quality": "",
                   "light_ocr": False, "ocr_gap": 0.5, "ocr_batch": 2, "cv2_threads": 0},

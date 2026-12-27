@@ -45,6 +45,14 @@ if os.name == "nt":
     except Exception:
         pass
 
+# 解码/检测/OCR 多线程共用 GIL：默认 5ms 切换间隔会让刚完成 NPU 推理的检测线程
+# 最多白等 5ms 才拿回 GIL（192 输入单帧仅 ~16ms），收紧到 1ms 降低帧间抖动
+try:
+    import sys
+    sys.setswitchinterval(0.001)
+except Exception:
+    pass
+
 BASE_DIR = Path(__file__).resolve().parent.parent
 UPLOAD_DIR = BASE_DIR / "uploads"
 UPLOAD_DIR.mkdir(exist_ok=True)
