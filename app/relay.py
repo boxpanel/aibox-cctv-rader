@@ -232,6 +232,29 @@ class RelayPipeline(threading.Thread):
         self._plate = None
         self._ocr_next = 0.0
         self._detect_busy = False
+
+        # 检测难例样本后台上报：4K 关键帧抓图 / 重检 / 上传都在独立线程里做，
+        # 检测热路径只把最新一帧的检测结果放进邮箱，不等待抓图，保证检测帧率
+        self._det_req_lock = threading.Lock()
+        self._det_evt = threading.Event()
+        self._det_req = None
+        self._det_submit_at = 0.0
+        self._det_reporter: threading.Thread | None = None
+
+        # 主码流高清（如 4K）关键帧按需抓取：上报标注样本时等下一个主码流关键帧，
+        # 用 RKMPP 硬解一帧原分辨率画面；平时主码流只透传给浏览器不解码
+        self._hi_codec = ""
+        self._hi_extradata = b""
+        self._hi_mode = ""
+        self._hi_head = b""
+        self._hi_enabled = False
+        self._hi_batch_pkts = 14
+        self._hi_lock = threading.Lock()
+        self._hi_evt_req = threading.Event()
+        self._hi_evt_batch = threading.Event()
+        self._hi_collecting = False
+        self._hi_batch: list = []
+
         # 资源策略（run() 里按 detector 的实际推理设备从 hardware.policy() 取）：
         # 轻量化 OCR（关闭 TTA/分带）、OCR 间隔/批量、双流检测、cv2 线程数都随设备档位变
         self._policy: dict = {}
@@ -586,6 +609,137 @@ class RelayPipeline(threading.Thread):
             log.debug("检测样本原图转换失败: %s", exc)
             return None
 
+    def _request_hi_capture(self, timeout: float = 6.0):
+        """等下一个主码流关键帧并硬解一帧原分辨率 BGR（4K 抓图），失败返回 None。"""
+        if not self._hi_enabled:
+            return None
+        with self._hi_lock:
+            self._hi_batch = []
+            self._hi_collecting = False
+            self._hi_evt_batch.clear()
+            self._hi_evt_req.set()
+        t0 = time.time()
+        if not self._hi_evt_batch.wait(timeout):
+            with self._hi_lock:
+                self._hi_evt_req.clear()
+                self._hi_collecting = False
+            log.debug("高清关键帧抓取超时（%.1fs）", timeout)
+            return None
+        with self._hi_lock:
+            batch = self._hi_batch
+            self._hi_batch = []
+        if not batch:
+            return None
+        dec_name = {"av1": "av1_rkmpp", "h264": "h264_rkmpp",
+                    "hevc": "hevc_rkmpp", "vp9": "vp9_rkmpp"}.get(self._hi_codec, "")
+        if not dec_name:
+            return None
+        try:
+            from av.codec.hwaccel import HWAccel
+            hw = HWAccel("rkmpp", allow_software_fallback=False, is_hw_owned=True)
+            ctx = av.CodecContext.create(dec_name, "r", hwaccel=hw)
+            if self._hi_codec in ("av1", "vp9") and self._hi_extradata:
+                try:
+                    ctx.extradata = self._hi_extradata
+                except Exception:
+                    pass
+            frame = None
+            for payload, pts_sec, _ts in batch:
+                pkt = av.Packet(payload)
+                if pts_sec is not None:
+                    try:
+                        pkt.pts = int(round(pts_sec * 1_000_000))
+                        pkt.time_base = Fraction(1, 1_000_000)
+                    except Exception:
+                        pass
+                fr = ctx.decode(pkt)
+                if fr:
+                    frame = fr[-1]
+                    break
+            try:
+                ctx.close()
+            except Exception:
+                pass
+            if frame is None:
+                log.debug("高清关键帧解码未出帧（%s，包数=%d）", self._hi_codec, len(batch))
+                return None
+            arr = frame.to_ndarray(format="bgr24")
+            log.info("高清样本抓图成功: %dx%d %s（等待 %.0fms）",
+                     arr.shape[1], arr.shape[0], self._hi_codec, (time.time() - t0) * 1000)
+            return np.ascontiguousarray(arr)
+        except Exception as exc:
+            log.debug("高清关键帧解码失败: %s", exc)
+            return None
+
+    def _capture_det_hi_sample(self):
+        """为标注样本抓一张高清原图，并在该图上重跑检测让框与图对齐。"""
+        if not self._hi_enabled or self._detector is None:
+            return None
+        img = self._request_hi_capture()
+        if img is None:
+            return None
+        h, w = img.shape[:2]
+        boxes: list[dict] = []
+        try:
+            dets = self._detector.detect(img, conf=float(self.conf or 0.42))
+            weak = list(getattr(self._detector, "last_weak", None) or [])
+        except Exception as exc:
+            log.debug("高清样本重检失败: %s", exc)
+            dets, weak = [], []
+        for d in dets:
+            bbox = d.get("bbox") or []
+            if len(bbox) != 4:
+                continue
+            x, y, bw, bh = (float(v) for v in bbox)
+            boxes.append({
+                "cls": d.get("cls") or "",
+                "bbox": [round(max(0.0, min(x / w, 1.0)), 5),
+                         round(max(0.0, min(y / h, 1.0)), 5),
+                         round(max(0.0, min(bw / w, 1.0)), 5),
+                         round(max(0.0, min(bh / h, 1.0)), 5)],
+                "conf": round(float(d.get("conf") or 0.0), 4),
+            })
+        for b in weak:
+            nb = b.get("bbox") or []
+            if len(nb) != 4:
+                continue
+            try:
+                boxes.append({"cls": b.get("cls") or "",
+                              "bbox": [round(float(v), 5) for v in nb],
+                              "conf": round(float(b.get("conf") or 0.0), 4)})
+            except (TypeError, ValueError):
+                continue
+        return img, boxes
+
+    def _queue_det_report(self, detections, weak, det_w: int, det_h: int, ts: float):
+        with self._det_req_lock:
+            self._det_req = (list(detections or []), list(weak or []),
+                             int(det_w), int(det_h), float(ts))
+        self._det_evt.set()
+
+    def _det_reporter_loop(self):
+        """后台线程：决定是否上报检测样本，必要时抓 4K 关键帧/重检/编码上传。"""
+        from . import cloud_sync
+        while not self.stop_event.is_set():
+            if not self._det_evt.wait(0.5):
+                continue
+            self._det_evt.clear()
+            with self._det_req_lock:
+                req = self._det_req
+                self._det_req = None
+            if not req:
+                continue
+            dets, weak, dw, dh, ts = req
+            try:
+                cloud_sync.report_detections(
+                    None, dets, weak,
+                    frame_fn=lambda: self._report_frame_bgr(ts),
+                    det_size=(dw, dh),
+                    hi_capture_fn=self._capture_det_hi_sample,
+                )
+            except Exception as exc:
+                log.debug("检测样本上报异常: %s", exc)
+
     def _far_crop(self, cfg: dict, ts: float):
         """从被检测帧的 YUV 平面裁出远景 ROI（或整帧）并转 BGR，返回 (bgr, (x0, y0))。"""
         if self._fast is not None:
@@ -821,6 +975,23 @@ class RelayPipeline(threading.Thread):
         self._src_h = cc.height
         self._codec_name = name
         self._src_vcodec = codec_str
+        # 主码流高清抓图能力（4K 源 + RKMPP 硬解可用）：上报标注样本时按需解一帧
+        self._hi_codec = name
+        self._hi_extradata = extra
+        self._hi_mode = mode
+        self._hi_head = self._annexb_head if mode == "avcc" else b""
+        try:
+            from . import hwdecode
+            dec = {"av1": "av1_rkmpp", "h264": "h264_rkmpp",
+                   "hevc": "hevc_rkmpp", "vp9": "vp9_rkmpp"}.get(name, "")
+            self._hi_enabled = bool(
+                dec and dec in av.codecs_available and hwdecode.available()
+                and max(self._src_w or 0, self._src_h or 0) >= 2560)
+        except Exception:
+            self._hi_enabled = False
+        if self._hi_enabled:
+            log.info("样本高清抓图就绪：主码流 %dx%d %s（按需硬解关键帧）",
+                     self._src_w, self._src_h, name)
         # 主码流明显高于检测流档位、且设备策略要求双流时，检测改解低分辨率流（显示仍透传主码流）
         try:
             from .stream import quality_height
@@ -904,6 +1075,28 @@ class RelayPipeline(threading.Thread):
                         ts = t_base + seq * budget
                 key = bool(packet.is_keyframe)
                 last_key = key
+                # 4K 高清抓图：有请求时，从下一个主码流关键帧起收集一小段包（AV1 首帧
+                # 通常要几包才出图），交给后台请求线程硬解一帧原分辨率画面
+                if self._hi_enabled and (self._hi_collecting
+                                         or (key and self._hi_evt_req.is_set())):
+                    try:
+                        hi_payload = data
+                        if self._hi_mode == "avcc":
+                            hi_payload = self._avcc_to_annexb(data)
+                            if key and self._hi_head:
+                                hi_payload = self._hi_head + hi_payload
+                        with self._hi_lock:
+                            if self._hi_collecting:
+                                self._hi_batch.append((hi_payload, pts_sec, ts))
+                                if len(self._hi_batch) >= self._hi_batch_pkts:
+                                    self._hi_collecting = False
+                                    self._hi_evt_batch.set()
+                            elif key and self._hi_evt_req.is_set():
+                                self._hi_evt_req.clear()
+                                self._hi_batch = [(hi_payload, pts_sec, ts)]
+                                self._hi_collecting = True
+                    except Exception as exc:
+                        log.debug("高清抓图收集异常: %s", exc)
                 # 记下码流已经发到哪一帧：检测结果要外推到这里（见 predict_and_push）。
                 # 取最大值：B 帧的 PTS 在解码顺序上会前后跳，显示时钟只往前走。
                 if ts > self._stream_ts:
@@ -1286,6 +1479,11 @@ class RelayPipeline(threading.Thread):
     # ---------- 检测 ----------
     def _detect_loop(self, detector):
         from .tracker import Tracker
+        self._detector = detector
+        if self._det_reporter is None:
+            self._det_reporter = threading.Thread(
+                target=self._det_reporter_loop, daemon=True, name="det-sample-reporter")
+            self._det_reporter.start()
         # 小目标过滤：远景十几像素宽的噪声目标不建轨（详见 tracker.update）
         tracker = Tracker(min_vehicle_w=TRACK_MIN_CAR_W * self._src_w / 1920,
                           frame_size=(self._src_w, self._src_h))
@@ -1369,14 +1567,15 @@ class RelayPipeline(threading.Thread):
                     _timer_detect.add("远景检测", time.perf_counter() - t_far)
                 self._detect_stage = "track"
                 weak = detector.last_weak
-                try:
-                    cloud_sync.report_detections(
-                        None, detections, weak,
-                        frame_fn=lambda: self._report_frame_bgr(ts),
-                        det_size=(det_w, det_h),
-                    )
-                except Exception:
-                    pass
+                now_t = time.time()
+                # 低成本预筛后交给后台线程：只在存在弱检出/低置信框/漏检时入队，
+                # 避免在检测热路径上等待 4K 关键帧抓图与上传（保持在后台线程完成）
+                if now_t - self._det_submit_at >= 0.3:
+                    maybe = bool(weak) or not detections or any(
+                        float(d.get("conf") or 0.0) < 0.9 for d in detections)
+                    if maybe:
+                        self._det_submit_at = now_t
+                        self._queue_det_report(detections, weak, det_w, det_h, ts)
                 _calls += 1
                 if _calls == 1:
                     log.info("检测首帧 %dx%d 设备 %s 耗时 %.0fms%s", det_w, det_h,

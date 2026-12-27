@@ -380,7 +380,8 @@ def report_result(track, result, prev_plate: str | None = None,
 
 def report_detections(frame, detections: list[dict] | None,
                       weak: list[dict] | None, extra: dict | None = None,
-                      frame_fn=None, det_size: tuple[int, int] | None = None) -> bool:
+                      frame_fn=None, det_size: tuple[int, int] | None = None,
+                      hi_capture_fn=None) -> bool:
     """从检测线程调用：有低可信度检出时上报单帧小图 + 归一化预测框，供云端人工审核标注。
 
     低可信度包括：介于弱检出下限与正式阈值之间的边界框，以及正式检出里置信度低于
@@ -389,10 +390,12 @@ def report_detections(frame, detections: list[dict] | None,
 
     frame 可为 None，通过 frame_fn 延迟获取原分辨率大图（仅在上报条件满足时取图，
     避免把模型输入尺寸的缩略图当样本上传）；det_size 为 detections 像素坐标对应的
-    检测帧尺寸，缺省用 frame 尺寸。
+    检测帧尺寸，缺省用 frame 尺寸。hi_capture_fn 可选：返回 (高清原图, 归一化框列表)
+    时优先用高清原图与匹配框上传（如 4K 关键帧抓图后的重新检测结果）。
     """
     global _det_last_ts
-    if not CLOUD_URL or not AUTO_UPLOAD or (frame is None and frame_fn is None):
+    if not CLOUD_URL or not AUTO_UPLOAD or (
+            frame is None and frame_fn is None and hi_capture_fn is None):
         return False
     # 太弱的框基本是噪声，人工审核标注价值低，直接丢弃
     useful = [b for b in (weak or []) if float(b.get("conf") or 0.0) >= DET_WEAK_MIN_CONF]
@@ -426,64 +429,93 @@ def report_detections(frame, detections: list[dict] | None,
             for k in [k for k, v in _det_recent.items() if now - v > 600]:
                 _det_recent.pop(k, None)
 
-    if frame is None:
+    # 额度先扣：没额度时不必再花时间抓高清大图
+    if not _take_quota("det", DET_REPORT_DAILY):
+        return False
+
+    hi_used = False
+    boxes: list[dict] = []
+    if hi_capture_fn is not None:
         try:
-            frame = frame_fn() if frame_fn is not None else None
+            hi = hi_capture_fn()
         except Exception as exc:
-            log.debug("获取检测样本原图失败: %s", exc)
-            frame = None
+            log.debug("高清样本抓取失败: %s", exc)
+            hi = None
+        if hi:
+            frame, boxes = hi
+            hi_used = True
+    if not hi_used:
         if frame is None:
-            return False
+            try:
+                frame = frame_fn() if frame_fn is not None else None
+            except Exception as exc:
+                log.debug("获取检测样本原图失败: %s", exc)
+                frame = None
+            if frame is None:
+                return False
+        if det_size:
+            dw, dh = int(det_size[0]), int(det_size[1])
+        else:
+            dw, dh = int(frame.shape[1]), int(frame.shape[0])
+        if dw <= 0 or dh <= 0:
+            dw, dh = int(frame.shape[1]), int(frame.shape[0])
+        for det in unsure:
+            bbox = det.get("bbox") or [0, 0, 0, 0]
+            if len(bbox) != 4:
+                continue
+            x, y, bw, bh = (float(v) for v in bbox)
+            boxes.append({
+                "cls": det.get("cls") or "",
+                "bbox": [round(max(0.0, min(x / dw, 1.0)), 5),
+                         round(max(0.0, min(y / dh, 1.0)), 5),
+                         round(max(0.0, min(bw / dw, 1.0)), 5),
+                         round(max(0.0, min(bh / dh, 1.0)), 5)],
+                "conf": round(float(det.get("conf") or 0.0), 4),
+            })
+        for b in useful:
+            bbox = b.get("bbox") or [0, 0, 0, 0]
+            if len(bbox) != 4:
+                continue
+            boxes.append({"cls": b.get("cls") or "", "bbox": [round(float(v), 5) for v in bbox],
+                          "conf": round(float(b.get("conf") or 0.0), 4)})
+    if frame is None:
+        return False
     h, w = frame.shape[:2]
     if w <= 0 or h <= 0:
         return False
-    if det_size:
-        dw, dh = int(det_size[0]), int(det_size[1])
-    else:
-        dw, dh = w, h
-    if dw <= 0 or dh <= 0:
-        dw, dh = w, h
-    boxes: list[dict] = []
-    for det in unsure:
-        bbox = det.get("bbox") or [0, 0, 0, 0]
-        if len(bbox) != 4:
-            continue
-        x, y, bw, bh = (float(v) for v in bbox)
-        boxes.append({
-            "cls": det.get("cls") or "",
-            "bbox": [round(max(0.0, min(x / dw, 1.0)), 5),
-                     round(max(0.0, min(y / dh, 1.0)), 5),
-                     round(max(0.0, min(bw / dw, 1.0)), 5),
-                     round(max(0.0, min(bh / dh, 1.0)), 5)],
-            "conf": round(float(det.get("conf") or 0.0), 4),
-        })
-    for b in useful:
-        bbox = b.get("bbox") or [0, 0, 0, 0]
-        if len(bbox) != 4:
-            continue
-        boxes.append({"cls": b.get("cls") or "", "bbox": [round(float(v), 5) for v in bbox],
-                      "conf": round(float(b.get("conf") or 0.0), 4)})
     boxes = [b for b in boxes
-             if b["cls"] and b["bbox"][2] > 0.001 and b["bbox"][3] > 0.001]
+             if b.get("cls") and len(b.get("bbox") or []) == 4
+             and b["bbox"][2] > 0.001 and b["bbox"][3] > 0.001]
     boxes = boxes[:DET_REPORT_MAX_BOXES]
 
     import cv2
 
     img = frame
     # 1080p 原图直接上传（保留标注细节）；超过 1920 宽的再等比缩到 1920
-    if w > 1920:
+    if not hi_used and w > 1920:
         scale = 1920 / w
         img = cv2.resize(frame, (1920, max(1, int(h * scale))), interpolation=cv2.INTER_AREA)
-    ok, buf = cv2.imencode(".jpg", img, [cv2.IMWRITE_JPEG_QUALITY, 82])
+    quality = 85 if hi_used else 82
+    ok, buf = cv2.imencode(".jpg", img, [cv2.IMWRITE_JPEG_QUALITY, quality])
     if not ok:
         return False
     image_bytes = buf.tobytes()
-    if len(image_bytes) > 4 * 1024 * 1024:
-        ok, buf = cv2.imencode(".jpg", img, [cv2.IMWRITE_JPEG_QUALITY, 60])
+    limit = 4 * 1024 * 1024
+    while len(image_bytes) > limit and quality > 45:
+        quality -= 15
+        ok, buf = cv2.imencode(".jpg", img, [cv2.IMWRITE_JPEG_QUALITY, quality])
         if not ok:
             return False
         image_bytes = buf.tobytes()
-        if len(image_bytes) > 4 * 1024 * 1024:
+    if len(image_bytes) > limit and img.shape[1] > 1920:
+        scale = 1920 / img.shape[1]
+        img = cv2.resize(img, (1920, max(1, int(img.shape[0] * scale))),
+                         interpolation=cv2.INTER_AREA)
+        ok, buf = cv2.imencode(".jpg", img, [cv2.IMWRITE_JPEG_QUALITY, 82])
+        if not ok:
+            return False
+        image_bytes = buf.tobytes()
+        if len(image_bytes) > limit:
             return False
 
     info = dict(extra or {})
@@ -491,8 +523,7 @@ def report_detections(frame, detections: list[dict] | None,
     info["unsure"] = len(unsure)
     info["accepted"] = len(detections or [])
     info["missed"] = bool(missed)
-    if not _take_quota("det", DET_REPORT_DAILY):
-        return False
+    info["hi"] = bool(hi_used)
     ok = submit_report(image_bytes, kind="det", boxes=boxes, source="auto", extra=info)
     if ok:
         _det_last_ts = now
