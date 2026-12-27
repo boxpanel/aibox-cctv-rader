@@ -28,7 +28,7 @@ CONFIG_PATH = ROOT / "models" / "det_input.json"
 
 # 常见云端源版本候选（服务端 /api/label/models/artifact/download 支持按 source_version 下载）
 _FAMILY_CANDIDATES = ("det-yolo11n", "det-yolo26n", "det-yolo26s")
-_SIZE_CANDIDATES = (160, 192, 224, 320, 416, 480, 640, 1088)
+_SIZE_CANDIDATES = (160, 192, 224, 320, 416, 480, 640, 704, 768, 800, 832, 896, 1088)
 _EXTRA = [s.strip() for s in (os.environ.get("CCTV_DET_VARIANTS") or "").split(",") if s.strip()]
 
 # PyTorch 动态输入尺寸选项
