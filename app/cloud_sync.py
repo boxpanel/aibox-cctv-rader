@@ -770,7 +770,8 @@ def rknn_quant() -> str:
 
 
 def _fetch_latest(kind: str, target: dict | None = None) -> dict | None:
-    params = {"kind": kind}
+    # 带上设备标识：服务端除按平台/格式匹配产物外，还可按设备路由模型、记录缺失请求
+    params = {"kind": kind, "device_id": DEVICE_ID}
     if target:
         params["platform"] = target.get("platform") or ""
         params["format"] = target.get("format") or ""
