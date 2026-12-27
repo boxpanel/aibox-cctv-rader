@@ -29,7 +29,7 @@ from .drawing import draw_annotations
 from . import encoder as encoder_mod
 from .ocr import extract_region, read_plate, read_plate_crop, warmup
 from .state import state
-from .timing import SegmentTimer
+from .timing import SegmentTimer, WindowFps
 from .tracker import Tracker, plate_stale, project_plate
 
 log = logging.getLogger(__name__)
@@ -372,6 +372,8 @@ class Pipeline(threading.Thread):
         # 当前渲染帧所画检测结果对应的检测时刻，供前端把叠框对齐到播放帧
         self._latest_targets_ts = 0.0
         self._detect_fps = 0.0
+        self._detect_fps_win = WindowFps(1.0)
+        self._detect_fps_ts = 0.0
         self._detect_thread: threading.Thread | None = None
         self._render_thread: threading.Thread | None = None
         # 源分辨率（检测、标注、坐标都按它算）
@@ -553,8 +555,6 @@ class Pipeline(threading.Thread):
         radar_mod.manager.set_live_provider(
             radar_mod.make_track_provider(tracker, lambda: detector.last_weak))
         last_seq = 0
-        fps = 0.0
-        last_ts = time.time()
 
         while not self.stop_event.is_set():
             with self._frame_cond:
@@ -586,12 +586,11 @@ class Pipeline(threading.Thread):
             _timer_detect.add("跟踪+排队", time.perf_counter() - t0)
             targets = self._snapshot(tracker, now)
 
-            dt = now - last_ts
-            last_ts = now
-            if dt > 0:
-                inst = 1.0 / dt
-                fps = inst if fps == 0 else fps * 0.85 + inst * 0.15
+            # 真实窗口帧率：窗口内完成检测的帧数 / 窗口真实时长，
+            # 不再用 1/dt EWMA（结果脉冲式到达会把瞬时帧率放大到上百）
+            fps = self._detect_fps_win.tick()
             self._detect_fps = fps
+            self._detect_fps_ts = now
 
             with self._result_lock:
                 self._latest_tracks = list(active)
@@ -638,9 +637,11 @@ class Pipeline(threading.Thread):
             if h264_viewers:
                 self._push_h264(annotated, now, fps, det_ts=self._latest_targets_ts)
             state.update_frame(jpeg, None, targets, fps, self._src_w, self._src_h)
+            # 检测线程停帧超过 2 秒时显示 0，避免页面一直停在旧帧率
+            det_fps = self._detect_fps if now - self._detect_fps_ts < 2.0 else 0.0
             state.set_status(
                 elapsed=round(now - self._start_ts, 1),
-                detect_fps=round(self._detect_fps, 1),
+                detect_fps=round(det_fps, 1),
             )
 
     def _push_h264(self, frame, ts: float, fps: float, det_ts: float | None = None):

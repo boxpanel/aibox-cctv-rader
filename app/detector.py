@@ -33,6 +33,8 @@ RKNN_DIR = ROOT / "models" / "rknn"
 RKNN_WEIGHTS = RKNN_DIR / "yolo26s_640_rk3568.rknn"
 ONNX_WEIGHTS = RKNN_DIR / "yolo26s_640.onnx"
 META_PATH = RKNN_DIR / "yolo26s_640.meta.json"
+# 远景检测（远景 ROI 裁切 / 大模型定期补检）配置：由 relay 在管线启动时读取并下传
+FAR_CONFIG_PATH = RKNN_DIR / "far.json"
 
 # COCO 中与交通场景相关的类别
 KEEP_CLASSES = {
@@ -143,6 +145,12 @@ class Detector:
         self.last_infer_ms = 0.0
         self.last_pred_count = 0
         self.last_keep_count = 0
+        # 远景检测（远景 ROI 裁切 / 大模型定期补检）：未配置时为 None，不影响主检测
+        self._far: dict | None = None
+        self.far_error = ""
+        self.last_far_ms = 0.0
+        self.last_far_count = 0
+        self.far_passes = 0
         self.sign_model = None
         self.device = "cpu"
         self.half = False
@@ -331,6 +339,14 @@ class Detector:
         self.half = self.device != "cpu"
         # 有显卡时用更高推理分辨率，兼顾远处目标与画质
         self.imgsz = 960 if self.device != "cpu" else 640
+        try:
+            # Web 页面手动固定过检测输入尺寸时，重启后沿用该尺寸
+            from . import det_input
+            saved = det_input.pinned_imgsz()
+            if saved:
+                self.imgsz = saved
+        except Exception:
+            pass
         if self.device != "cpu":
             self.device_label = f"GPU · {torch.cuda.get_device_name(0)}"
         else:
@@ -562,6 +578,18 @@ class Detector:
                 outs[0], ratio, pad, conf=min_conf, iou=0.7,
                 num_classes=self._edge_num_classes,
             )
+        return self.format_edge_preds(preds, w, h, conf, cost_ms=cost_ms)
+
+    def format_edge_preds(self, preds, w: int, h: int, conf: float,
+                          cost_ms: float | None = None) -> list[dict]:
+        """把 (cls_id, score, xyxy) 序列过滤成项目统一的检测框结构。
+
+        原生零拷贝 C++ 后处理路径与 RKNNLite 路径共用：按类别最低置信度过滤、
+        弱检出留给难例上报、车辆框做高度约束与去重。
+        """
+        if cost_ms is not None:
+            self._watch_edge_latency(float(cost_ms))
+            self.last_infer_ms = round(float(cost_ms), 1)
         out: list[dict] = []
         weak: list[dict] = []
         for cls_id, score, box in preds:
@@ -586,7 +614,6 @@ class Detector:
                 "source": "coco",
             })
         self.last_weak = weak
-        self.last_infer_ms = round(float(cost_ms), 1)
         self.last_pred_count = len(preds)
         out = _cap_vehicle_boxes(_dedupe(out), w, h)
         self.last_keep_count = len(out)
@@ -606,6 +633,154 @@ class Detector:
         self._last_recover = now
         log.warning("边缘检测推理缓慢（%.0fms/帧，%s，imgsz=%d）",
                     cost_ms, self.device_label, self.imgsz)
+
+    # ---------- 远景检测（远景 ROI 裁切 / 大模型定期补检） ----------
+    def set_far_config(self, cfg: dict | None) -> bool:
+        """配置或热切换远景检测模型（mode=roi/full；None/off 关闭），失败保留原状。
+
+        cfg: {"mode": "roi"|"full", "path": 模型绝对路径, "imgsz": int,
+              "roi": [cx, cy, w, h]（归一化，mode=roi 时生效）, "interval": 秒}
+        主检测模型热更新不受影响（远景检测是独立 runner，单独加载）。
+        """
+        mode = str((cfg or {}).get("mode") or "").strip().lower()
+        if not cfg or mode not in ("roi", "full"):
+            self._release_far()
+            return False
+        try:
+            path = Path(str(cfg.get("path") or ""))
+            imgsz = int(cfg.get("imgsz") or 640)
+            roi = [float(v) for v in (cfg.get("roi") or [0.5, 0.55, 0.5, 0.5])]
+            if len(roi) != 4:
+                roi = [0.5, 0.55, 0.5, 0.5]
+            interval = float(cfg.get("interval") or 1.0)
+        except Exception as exc:
+            self.far_error = f"远景检测配置无效: {exc}"
+            log.warning(self.far_error)
+            return False
+        cur = self._far
+        if (cur is not None and cur.get("path") == path and cur.get("imgsz") == imgsz
+                and cur.get("mode") == mode and cur.get("roi") == roi
+                and cur.get("interval") == interval):
+            return True
+        if not path.is_file():
+            self.far_error = f"远景检测模型不存在: {path}"
+            log.warning(self.far_error)
+            self._release_far()
+            return False
+        runner = None
+        try:
+            runner, kind = open_runner_path(path, label="远景检测")
+            names = dict(DEFAULT_COCO_NAMES)
+            num_classes = DEFAULT_COCO_CLASSES
+            blank = np.zeros((imgsz, imgsz, 3), dtype=np.uint8)
+            t0 = time.perf_counter()
+            out = runner.infer(yolo_input(blank, kind))
+            cost = (time.perf_counter() - t0) * 1000
+            if out:
+                num_classes, names = _resolve_head_meta(out[0], num_classes, names)
+        except Exception as exc:
+            self.far_error = f"远景检测模型加载失败: {exc}"
+            log.warning("远景检测模型加载失败（%s）: %s", path.name, exc)
+            if runner is not None:
+                try:
+                    runner.release()
+                except Exception:
+                    pass
+            self._release_far()
+            return False
+        old = self._far
+        self._far = {
+            "mode": mode, "path": path, "runner": runner, "kind": kind,
+            "imgsz": imgsz, "names": names, "num_classes": num_classes,
+            "roi": roi, "interval": max(0.01, interval),
+            "sha": _file_sha256(path)[:12],
+        }
+        if old is not None:
+            try:
+                old["runner"].release()
+            except Exception:
+                pass
+        self.far_error = ""
+        log.info("远景检测模型已加载（%s）: %s（mode=%s imgsz=%d roi=%s，首帧 %.0fms）",
+                 kind, path.name, mode, imgsz, roi, cost)
+        return True
+
+    def _release_far(self) -> None:
+        old, self._far = self._far, None
+        if old is not None:
+            try:
+                old["runner"].release()
+            except Exception:
+                pass
+
+    def far_info(self) -> dict:
+        """远景检测诊断信息（/api/status 暴露）。"""
+        far = self._far
+        if far is None:
+            return {"far_mode": "", "far_model": "", "far_imgsz": 0,
+                    "far_ms": 0.0, "far_count": 0, "far_passes": 0, "far_error": self.far_error}
+        return {
+            "far_mode": far["mode"],
+            "far_model": Path(far["path"]).name,
+            "far_imgsz": int(far["imgsz"]),
+            "far_ms": round(float(self.last_far_ms), 1),
+            "far_count": int(self.last_far_count),
+            "far_passes": int(self.far_passes),
+            "far_error": self.far_error,
+        }
+
+    def detect_far(self, crop: np.ndarray, offset: tuple[int, int] = (0, 0),
+                   conf: float = 0.35, edge_guard: bool = False) -> list[dict]:
+        """在远景裁图（或整帧）上跑独立模型，返回换算回源帧坐标的检测框。
+
+        edge_guard=True（ROI 裁切）时丢掉贴着裁切边界的框（被 ROI 边界截断的半个
+        车身），避免把截断框当完整车辆建轨。
+        """
+        far = self._far
+        if far is None or crop is None or getattr(crop, "size", 0) == 0:
+            return []
+        h, w = crop.shape[:2]
+        if h < 8 or w < 8:
+            return []
+        runner = far["runner"]
+        min_conf = max(0.05, conf * WEAK_CONF_RATIO)
+        lb, ratio, pad = letterbox(crop, far["imgsz"])
+        inp = yolo_input(lb, far["kind"])
+        with self._infer_lock:
+            t0 = time.perf_counter()
+            outs = runner.infer(inp)
+            cost_ms = (time.perf_counter() - t0) * 1000
+        try:
+            preds = decode_detect(outs[0], ratio, pad, conf=min_conf, iou=0.7,
+                                  num_classes=far["num_classes"])
+        except Exception:
+            preds = []
+        ox, oy = int(offset[0]), int(offset[1])
+        out: list[dict] = []
+        for cls_id, score, box in preds:
+            name = far["names"].get(cls_id, str(cls_id))
+            if name not in KEEP_CLASSES:
+                continue
+            if score < MIN_CONF.get(name, conf):
+                continue
+            x1, y1, x2, y2 = box
+            if x2 - x1 < 4 or y2 - y1 < 4:
+                continue
+            if edge_guard and (x1 <= 1.5 or y1 <= 1.5 or x2 >= w - 1.5 or y2 >= h - 1.5):
+                continue
+            out.append({
+                "cls": name,
+                "label": CN_NAMES.get(name, name),
+                "conf": round(score, 4),
+                "bbox": [x1 + ox, y1 + oy, x2 - x1, y2 - y1],
+                "source": "far",
+            })
+        # ROI 裁切后同一辆车会出多个重叠框（NMS 阈值偏松），按主检测同样的规则合并
+        out = _dedupe(out)
+        self.last_far_ms = round(float(cost_ms), 1)
+        self.last_far_count = len(out)
+        self.far_passes += 1
+        return out
 
     def _detect_torch(self, frame, conf: float) -> list[dict]:
         # 推理阈值压低到正式阈值的一半，把边界弱检出留给难例上报

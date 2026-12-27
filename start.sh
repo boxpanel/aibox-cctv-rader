@@ -66,6 +66,20 @@ export CLOUD_DEVICE_ID="${CLOUD_DEVICE_ID:-$(hostname 2>/dev/null || echo cctv-c
 # 云端没有 int8 产物时服务端会自动回退下发 fp16。
 export CCTV_RKNN_QUANT="${CCTV_RKNN_QUANT:-int8}"
 export PYTHONUNBUFFERED=1
+export RKNN_LOG_LEVEL="${RKNN_LOG_LEVEL:-1}"
+
+# 安装时由 tools/probe_hardware.py 自动写入的设备档位（用户显式设置 CCTV_PROFILE 时优先）
+PROFILE_FILE="$SCRIPT_DIR/.cctv_profile"
+if [ -f "$PROFILE_FILE" ] && [ -z "${CCTV_PROFILE+x}" ]; then
+  set -a
+  # shellcheck disable=SC1090
+  . "$PROFILE_FILE" 2>/dev/null || true
+  set +a
+fi
+if [ -n "${CCTV_PROFILE:-}" ] && [ -z "${CCTV_PROFILE_LOGGED:-}" ]; then
+  echo "设备档位: profile=${CCTV_PROFILE} backend=${CCTV_BACKEND:-auto} decode=${CCTV_DECODE:-auto}"
+  export CCTV_PROFILE_LOGGED=1
+fi
 
 # ---------- Python 环境 ----------
 VENV_PY="$SCRIPT_DIR/venv/bin/python"
@@ -97,7 +111,13 @@ if [ ! -x "$VENV_PY" ]; then
       "$VENV_PY" -m pip install "pyav-rkmpp>=18.1.0" \
         || echo "[提示] pyav-rkmpp 安装失败（需 Python 3.10+ aarch64）；视频解码继续使用 CPU 软解"
       "$VENV_PY" -m pip install "rknn-toolkit-lite2>=2.3.0" \
-        || echo "[警告] rknn-toolkit-lite2 安装失败，请按板端文档安装（否则无法使用 NPU 推理）"
+        || echo "[警告] rknn-toolkit-lite2 安装失败，请按板端文档手动安装（否则无法使用 NPU 推理）"
+      "$VENV_PY" -m pip install "pybind11>=2.11" \
+        || echo "[提示] pybind11 安装失败，跳过 rk_fast_det.so 编译"
+      if [ -f "$SCRIPT_DIR/tools/build_fastdet.sh" ]; then
+        bash "$SCRIPT_DIR/tools/build_fastdet.sh" \
+          || echo "[提示] 原生扩展编译失败，回退 Python 路径"
+      fi
       ;;
     *)
       "$VENV_PY" -m pip install -r requirements.txt || {

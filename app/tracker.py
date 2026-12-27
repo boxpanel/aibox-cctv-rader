@@ -363,9 +363,12 @@ class Tracker:
         # 检测到也读不出车牌，直接不建轨。阈值按 1080p 校准，高分辨率按宽度比例放大。
         min_w = self.min_vehicle_w
         if min_w > 0:
+            # 远景检测（source="far"，ROI 高分辨率裁图）的小框更可信，不吃建轨最小宽度限制，
+            # 否则远处小车（ROI 内 24~40px）在换算到显示坐标后会被这里直接过滤掉
             detections = [
                 d for d in detections
                 if d.get("cls") not in VEHICLE_CLASSES or d["bbox"][2] >= min_w
+                or d.get("source") == "far"
             ]
         # ByteTrack 两段匹配：先用高分框匹配，剩下的轨迹再用低分框找回。
         # 车辆被护栏/前车短暂遮挡时框会掉到低分区，直接丢弃会让 ID 断开、

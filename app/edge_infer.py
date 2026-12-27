@@ -165,17 +165,41 @@ def backend_plan(rknn_path, onnx_path, force_env: str = "") -> str:
     return ""
 
 
+def _pick_ort_providers() -> list[str]:
+    """自动挑选可用的 ONNX Runtime 执行提供者（TensorRT/CUDA/DirectML/OpenVINO/CPU）。"""
+    try:
+        import onnxruntime as ort
+        avail = set(ort.get_available_providers() or [])
+    except Exception:
+        return ["CPUExecutionProvider"]
+    pref: list[str] = []
+    for p in ("TensorrtExecutionProvider", "CUDAExecutionProvider",
+              "DmlExecutionProvider", "OpenVINOExecutionProvider"):
+        if p in avail:
+            pref.append(p)
+    pref.append("CPUExecutionProvider")
+    return pref
+
+
 class OnnxRunner:
-    """ONNXRuntime CPU 推理封装（开发机验证 / 板端无 rknnlite 时兜底）。"""
+    """ONNXRuntime 推理封装（自动选择 GPU/核显 EP，失败回退 CPU）。"""
 
     kind = "onnx"
 
     def __init__(self, model_path, providers=None):
         import onnxruntime as ort
         self.path = str(model_path)
-        self._sess = ort.InferenceSession(
-            self.path, providers=providers or ["CPUExecutionProvider"]
-        )
+        use = list(providers) if providers else _pick_ort_providers()
+        try:
+            self._sess = ort.InferenceSession(self.path, providers=use)
+        except Exception as exc:
+            if use == ["CPUExecutionProvider"]:
+                raise
+            log.warning("ONNXRuntime EP %s 初始化失败（%s），回退 CPUExecutionProvider", use, exc)
+            use = ["CPUExecutionProvider"]
+            self._sess = ort.InferenceSession(self.path, providers=use)
+        self.providers = [p for p in use if p.endswith("ExecutionProvider")]
+        log.info("ONNXRuntime 后端: %s providers=%s", Path(self.path).name, self.providers)
         self._input_names = [i.name for i in self._sess.get_inputs()]
 
     def infer(self, *inputs):

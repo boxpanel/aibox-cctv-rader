@@ -1,0 +1,1274 @@
+// 原生零拷贝检测管线（RK3568/RK3588）：
+//   MPP 硬解（dma-buf fd）→ RGA 硬件缩放/裁剪，直接写入 rknn_create_mem 物理内存
+//   → rknn_run（双缓冲 Ping-Pong 异步）→ C++ 后处理（阈值过滤 + 反量化 + NMS）
+//
+// 设计要点：
+// 1. 全链路 DMA-BUF：MPP 帧用 mpp_buffer_get_fd 取 fd，RGA 用 wrapbuffer_fd_t 直接读写
+//    dma-buf，rknn 输入用 rknn_create_mem 分配并用 rknn_set_io_mem 绑定，全程无 CPU 拷贝；
+// 2. 双缓冲异步：生产者线程（MPP decode_get_frame + RGA）与消费者线程（RKNN + 后处理）
+//    通过 state[2] + 条件变量解耦，NPU 永远只等数据就绪，不等解码/缩放；
+// 3. C++ 后处理：先按类别通道扫描阈值（fp16 位比较 / int8 整数比较）过滤掉绝大部分锚点，
+//    只对命中的极少数框做反量化、坐标映射与类内 NMS，避开 numpy/Python 开销。
+#include "fastdet.h"
+#include "detector_backend.h"
+
+#include <algorithm>
+#include <atomic>
+#include <cmath>
+#include <condition_variable>
+#include <cstdint>
+#include <cstdio>
+#include <cstdlib>
+#include <cstring>
+#include <deque>
+#include <memory>
+#include <mutex>
+#include <string>
+#include <thread>
+#include <vector>
+
+#include <fcntl.h>
+#include <unistd.h>
+
+#include "rknn_api.h"
+#include "im2d.h"
+extern "C" {
+#include "rk_mpi.h"
+#include "mpp_frame.h"
+#include "mpp_buffer.h"
+#include "mpp_packet.h"
+#include "rk_vdec_cfg.h"
+}
+
+namespace {
+
+double now_ms() {
+    struct timespec ts;
+    clock_gettime(CLOCK_MONOTONIC, &ts);
+    return ts.tv_sec * 1000.0 + ts.tv_nsec / 1e6;
+}
+
+// ---------------- fp16 位操作 ----------------
+inline float h2f(uint16_t h) {
+    uint32_t sign = (h >> 15) & 1u, exp = (h >> 10) & 0x1fu, mant = h & 0x3ffu;
+    uint32_t f;
+    if (exp == 0) {
+        if (mant == 0) {
+            f = sign << 31;
+        } else {
+            float v = mant / 1024.0f;
+            int e = 127 - 15 + 1;
+            while (v < 1.0f) { v *= 2.0f; e--; }
+            f = (sign << 31) | ((uint32_t)e << 23) | (uint32_t)((v - 1.0f) * 8388608.0f);
+        }
+    } else if (exp == 31) {
+        f = (sign << 31) | 0x7f800000u | (mant << 13);
+    } else {
+        f = (sign << 31) | ((exp + 112u) << 23) | (mant << 13);
+    }
+    float out;
+    memcpy(&out, &f, 4);
+    return out;
+}
+
+// 正数 fp16 的位模式随数值单调递增，阈值直接做成位模式做整数比较
+inline uint16_t f2h(float x) {
+    if (x <= 0) return 0;
+    uint32_t f;
+    memcpy(&f, &x, 4);
+    int32_t exp = (int32_t)((f >> 23) & 0xffu) - 127 + 15;
+    uint32_t mant = (f >> 13) & 0x3ffu;
+    if (exp <= 0) return 0;
+    if (exp >= 31) return 0x7c00;
+    return (uint16_t)(((uint32_t)exp << 10) | mant);
+}
+
+struct Det {
+    int cls;
+    float score;
+    float x1, y1, x2, y2;
+};
+
+inline float iou_xyxy(const Det& a, const Det& b) {
+    float ix1 = std::max(a.x1, b.x1), iy1 = std::max(a.y1, b.y1);
+    float ix2 = std::min(a.x2, b.x2), iy2 = std::min(a.y2, b.y2);
+    float iw = std::max(0.0f, ix2 - ix1), ih = std::max(0.0f, iy2 - iy1);
+    float inter = iw * ih;
+    float ua = (a.x2 - a.x1) * (a.y2 - a.y1) + (b.x2 - b.x1) * (b.y2 - b.y1) - inter;
+    return ua > 0 ? inter / ua : 0.0f;
+}
+
+// ---------------- 后处理 ----------------
+struct PostCtx {
+    // COCO 交通相关类别：person bicycle car motorcycle bus truck traffic light stop sign
+    static constexpr int KEEP_CLS[8] = {0, 1, 2, 3, 5, 7, 9, 11};
+
+    int C = 84, N = 0;
+    bool anchor_major = false;
+    int out_type = 1;  // 0=FP32 1=FP16 2=INT8
+    float scale = 1.0f;
+    int zp = 0;
+    float scan_conf = 0.2f;
+    float thr_f = 0.2f;
+    uint16_t thr_h = 0;
+    int thr_q = 0;
+
+    // 模型输入坐标 → 源帧坐标：src = (model - pad) / ratio + crop_origin
+    float ratio = 1.0f, pad_l = 0.0f, pad_t = 0.0f;
+    float crop_x = 0.0f, crop_y = 0.0f;
+
+    std::vector<int> keep;  // 实际可用的类别 id（< C-4）
+
+    struct Cand { uint16_t slot; int idx; float score; };
+    std::vector<Cand> cands;
+    std::vector<Det> dets;
+
+    void init(int c, int n, bool am, int type, float qscale, int qzp,
+              float conf, float r, float pl, float pt, float cx, float cy) {
+        C = c; N = n; anchor_major = am; out_type = type;
+        scale = qscale; zp = qzp;
+        scan_conf = std::max(0.05f, conf * 0.5f);
+        ratio = r; pad_l = pl; pad_t = pt; crop_x = cx; crop_y = cy;
+        thr_f = scan_conf;
+        thr_h = f2h(scan_conf);
+        if (out_type == 2 && scale > 0) {
+            int q = (int)std::ceil((double)zp + (double)scan_conf / (double)scale);
+            thr_q = std::max(-128, std::min(127, q));
+        } else {
+            thr_q = 127;
+        }
+        keep.clear();
+        for (int k = 0; k < 8; k++) {
+            if (4 + KEEP_CLS[k] < C) keep.push_back(KEEP_CLS[k]);
+        }
+        cands.clear();
+        dets.clear();
+        cands.reserve(256);
+        dets.reserve(64);
+    }
+
+    inline bool pass_fp16(uint16_t v) const { return v >= thr_h; }
+    inline float deq_fp16(uint16_t v) const { return h2f(v); }
+
+    inline bool pass_fp32(float v) const { return v >= thr_f; }
+    inline float deq_fp32(float v) const { return v; }
+
+    inline bool pass_int8(int8_t v) const { return (int)v >= thr_q; }
+    inline float deq_int8(int8_t v) const { return ((int)v - zp) * scale; }
+
+    template <typename T, bool AM>
+    int run_typed(const T* raw) {
+        cands.clear();
+        auto at = [&](int c, int i) -> T {
+            return AM ? raw[(size_t)i * C + c] : raw[(size_t)c * N + i];
+        };
+        auto pass = [&](T v) -> bool {
+            if (out_type == 1) return pass_fp16((uint16_t)v);
+            if (out_type == 2) return pass_int8((int8_t)v);
+            return pass_fp32((float)v);
+        };
+        auto deq = [&](T v) -> float {
+            if (out_type == 1) return deq_fp16((uint16_t)v);
+            if (out_type == 2) return deq_int8((int8_t)v);
+            return deq_fp32((float)v);
+        };
+        // 1) 阈值粗筛：只扫保留的类别通道；位比较/整数比较过滤掉 >99% 背景锚点
+        for (size_t k = 0; k < keep.size(); k++) {
+            int c = 4 + keep[k];
+            for (int i = 0; i < N; i++) {
+                T v = at(c, i);
+                if (pass(v)) cands.push_back({(uint16_t)k, i, deq(v)});
+            }
+        }
+        if (cands.empty()) { dets.clear(); return 0; }
+        // 2) 仅对命中锚点做反量化（取 bbox 4 通道）并映射回源帧坐标
+        dets.clear();
+        for (const auto& cand : cands) {
+            float cx = deq(at(0, cand.idx));
+            float cy = deq(at(1, cand.idx));
+            float bw = deq(at(2, cand.idx));
+            float bh = deq(at(3, cand.idx));
+            if (!(bw > 0.0f) || !(bh > 0.0f)) continue;
+            float x1 = (cx - bw * 0.5f - pad_l) / ratio + crop_x;
+            float y1 = (cy - bh * 0.5f - pad_t) / ratio + crop_y;
+            float x2 = (cx + bw * 0.5f - pad_l) / ratio + crop_x;
+            float y2 = (cy + bh * 0.5f - pad_t) / ratio + crop_y;
+            dets.push_back({keep[cand.slot], cand.score, x1, y1, x2, y2});
+        }
+        if (dets.size() > 1) {
+            // 3) 类内 NMS（0.7），与 Python decode_detect 一致
+            std::sort(dets.begin(), dets.end(),
+                      [](const Det& a, const Det& b) { return a.score > b.score; });
+            std::vector<uint8_t> dead(dets.size(), 0);
+            for (size_t i = 0; i < dets.size(); i++) {
+                if (dead[i]) continue;
+                for (size_t j = i + 1; j < dets.size(); j++) {
+                    if (dead[j] || dets[j].cls != dets[i].cls) continue;
+                    if (iou_xyxy(dets[i], dets[j]) > 0.7f) dead[j] = 1;
+                }
+            }
+            size_t wr = 0;
+            for (size_t i = 0; i < dets.size(); i++) {
+                if (!dead[i]) dets[wr++] = dets[i];
+            }
+            dets.resize(wr);
+        }
+        return (int)dets.size();
+    }
+
+    int run(const void* buf) {
+        if (!buf || N <= 0 || C <= 4) { dets.clear(); return 0; }
+        if (out_type == 1) {
+            const uint16_t* p = (const uint16_t*)buf;
+            return anchor_major ? run_typed<uint16_t, true>(p)
+                                : run_typed<uint16_t, false>(p);
+        }
+        if (out_type == 2) {
+            const int8_t* p = (const int8_t*)buf;
+            return anchor_major ? run_typed<int8_t, true>(p)
+                                : run_typed<int8_t, false>(p);
+        }
+        const float* p = (const float*)buf;
+        return anchor_major ? run_typed<float, true>(p)
+                            : run_typed<float, false>(p);
+    }
+};
+
+constexpr int PostCtx::KEEP_CLS[8];
+
+// RKNN 2.3 runtime 在输出尺寸非 16 对齐（如 160 输入 [84,525]）时会每帧往 stdout
+// 打一条 "size = ... but expect size = ..." 告警，不影响数据正确性但会刷爆日志。
+// 该调用只耗时 ~0.2ms，期间把 stdout 临时指向 /dev/null 吞掉告警（应用日志走 stderr）。
+std::mutex g_quiet_mu;
+int g_devnull_fd = -1;
+
+int rknn_outputs_get_quiet(rknn_context ctx, rknn_output* outs) {
+    std::lock_guard<std::mutex> lk(g_quiet_mu);
+    if (g_devnull_fd < 0) g_devnull_fd = open("/dev/null", O_WRONLY | O_CLOEXEC);
+    int saved = dup(STDOUT_FILENO);
+    if (saved >= 0 && g_devnull_fd >= 0) {
+        fflush(stdout);
+        dup2(g_devnull_fd, STDOUT_FILENO);
+    }
+    int ret = rknn_outputs_get(ctx, 1, outs, nullptr);
+    if (saved >= 0) {
+        fflush(stdout);
+        dup2(saved, STDOUT_FILENO);
+        close(saved);
+    }
+    return ret;
+}
+
+// ---------------- RGA ----------------
+bool rga_fill_bg(int dst_fd, int W, int H, int color) {
+    rga_buffer_t dst = wrapbuffer_fd_t(dst_fd, W, H, W, H, RK_FORMAT_RGB_888);
+    im_rect rect{0, 0, W, H};
+    IM_STATUS st = imfill_t(dst, rect, color, 1);
+    return st == IM_STATUS_SUCCESS;
+}
+
+bool rga_blit_rect(int src_fd, int sw, int sh, int hs, int vs,
+                   int sx, int sy, int srect_w, int srect_h,
+                   int dst_fd, int W, int H,
+                   int dx, int dy, int dw, int dh) {
+    rga_buffer_t src = wrapbuffer_fd_t(src_fd, sw, sh, hs, vs, RK_FORMAT_YCbCr_420_SP);
+    rga_buffer_t dst = wrapbuffer_fd_t(dst_fd, W, H, W, H, RK_FORMAT_RGB_888);
+    rga_buffer_t pat;
+    memset(&pat, 0, sizeof(pat));
+    im_rect srect{sx, sy, srect_w, srect_h};
+    im_rect drect{dx, dy, dw, dh};
+    im_rect prect{0, 0, 0, 0};
+    IM_STATUS st = improcess(src, dst, pat, srect, drect, prect, 0);
+    return st == IM_STATUS_SUCCESS;
+}
+
+bool rga_copy_nv12(int src_fd, int sw, int sh, int hs, int vs,
+                   int dst_fd, int dw, int dh) {
+    rga_buffer_t src = wrapbuffer_fd_t(src_fd, sw, sh, hs, vs, RK_FORMAT_YCbCr_420_SP);
+    rga_buffer_t dst = wrapbuffer_fd_t(dst_fd, dw, dh, dw, dh, RK_FORMAT_YCbCr_420_SP);
+    rga_buffer_t pat;
+    memset(&pat, 0, sizeof(pat));
+    im_rect srect{0, 0, sw, sh};
+    im_rect drect{0, 0, dw, dh};
+    im_rect prect{0, 0, 0, 0};
+    return improcess(src, dst, pat, srect, drect, prect, 0) == IM_STATUS_SUCCESS;
+}
+
+// ---------------- MPP 直播解码（包由 Python 侧送入） ----------------
+class MppLive {
+public:
+    MppCtx ctx = nullptr;
+    MppApi* mpi = nullptr;
+    std::mutex feed_mu;
+    std::atomic<int64_t> last_pts{0};
+    std::atomic<uint64_t> feed_errors{0};
+
+    bool init(std::string& err) {
+        if (mpp_create(&ctx, &mpi) != MPP_OK) { err = "mpp_create 失败"; return false; }
+        if (mpp_init(ctx, MPP_CTX_DEC, MPP_VIDEO_CodingAVC) != MPP_OK) {
+            err = "mpp_init 失败"; return false;
+        }
+        MppDecCfg cfg = nullptr;
+        if (mpp_dec_cfg_init(&cfg) == MPP_OK) {
+            mpp_dec_cfg_set_u32(cfg, "base:split_parse", 1);
+            mpi->control(ctx, MPP_DEC_SET_CFG, cfg);
+            mpp_dec_cfg_deinit(cfg);
+        }
+        return true;
+    }
+
+    int feed(const uint8_t* data, int len, int64_t pts_ms) {
+        if (!mpi || !ctx) return -1;
+        std::lock_guard<std::mutex> lk(feed_mu);
+        last_pts.store(pts_ms);
+        // MPP 输入队列满时短暂重试；调用方（解码线程）可接受几毫秒阻塞
+        for (int t = 0; t < 8; t++) {
+            MppPacket pkt = nullptr;
+            mpp_packet_init(&pkt, (void*)data, (size_t)len);
+            mpp_packet_set_pts(pkt, (RK_S64)pts_ms);
+            MPP_RET r = mpi->decode_put_packet(ctx, pkt);
+            mpp_packet_deinit(&pkt);
+            if (r == MPP_OK) return 0;
+            usleep(1000);
+        }
+        feed_errors.fetch_add(1);
+        return -1;
+    }
+
+    void destroy() {
+        if (ctx) {
+            mpp_destroy(ctx);
+            ctx = nullptr;
+            mpi = nullptr;
+        }
+    }
+};
+
+#if 0  // 旧单核实现（保留作对照，实际使用下方多核 RockchipNpuBackend）
+// ---------------- 引擎 ----------------
+struct Engine {
+    FastDetCfg cfg{};
+    std::string model_path;
+
+    rknn_context rk_ctx = 0;
+    rknn_tensor_attr in_attr{}, out_attr{}, in_attr_io{};
+    rknn_tensor_mem* in_mem[2] = {nullptr, nullptr};
+    // 按需帧快照（NV12）：OCR / 远景 ROI 取原图用
+    rknn_tensor_mem* snap_mem = nullptr;
+    std::atomic<bool> snap_req{false};
+    std::mutex snap_mu;
+    bool snap_ready = false;
+    int64_t snap_pts = 0;
+    std::vector<uint8_t> model_buf;
+
+    int inW = 0, inH = 0, outC = 0, outN = 0;
+    // RGA 几何：源帧裁剪矩形 + 目标 letterbox 矩形
+    int rga_sx = 0, rga_sy = 0, rga_sw = 0, rga_sh = 0;
+    int rga_dx = 0, rga_dy = 0, rga_dw = 0, rga_dh = 0;
+
+    PostCtx post;
+    MppLive mpp;
+
+    // Ping-Pong 双缓冲：state 0=空闲 1=就绪 2=生产中/推理中
+    std::mutex mu;
+    std::condition_variable cv;
+    int state[2] = {0, 0};
+    int64_t bank_pts[2] = {0, 0};
+    bool stop = false;
+    std::thread prod_th, cons_th;
+
+    // 结果队列（供 Python 轮询）
+    struct Result {
+        int64_t pts;
+        int count;
+        FastDetBox boxes[FASTDET_MAX_BOXES];
+    };
+    std::mutex rmu;
+    std::condition_variable rcv;
+    std::deque<Result> results;
+    std::atomic<uint64_t> dropped{0};
+
+    // 统计
+    std::mutex smu;
+    uint64_t st_frames = 0, st_inferred = 0;
+    double t_rga = 0, t_run = 0, t_get = 0, t_post = 0, t_setio = 0, t_waitfree = 0;
+    int last_count = 0;
+
+    bool init(const FastDetCfg& c, std::string& err) {
+        cfg = c;
+        model_path = c.model_path ? c.model_path : "";
+        if (model_path.empty() || cfg.src_w <= 0 || cfg.src_h <= 0) {
+            err = "fastdet 配置无效（model/src_w/src_h）";
+            return false;
+        }
+        // 1) 读模型
+        FILE* f = fopen(model_path.c_str(), "rb");
+        if (!f) { err = "打开模型失败: " + model_path; return false; }
+        fseek(f, 0, SEEK_END);
+        long sz = ftell(f);
+        fseek(f, 0, SEEK_SET);
+        if (sz <= 0) { fclose(f); err = "模型文件为空"; return false; }
+        model_buf.resize((size_t)sz);
+        size_t rd = fread(model_buf.data(), 1, (size_t)sz, f);
+        fclose(f);
+        if (rd != (size_t)sz) { err = "读取模型失败"; return false; }
+        // 2) 初始化 RKNN
+        int ret = rknn_init(&rk_ctx, model_buf.data(), (uint32_t)sz, 0, nullptr);
+        if (ret != 0) { err = "rknn_init 失败(" + std::to_string(ret) + ")"; return false; }
+        rknn_input_output_num io{};
+        if (rknn_query(rk_ctx, RKNN_QUERY_IN_OUT_NUM, &io, sizeof(io)) != 0 || io.n_input < 1 ||
+            io.n_output < 1) {
+            err = "rknn 查询输入输出数失败"; return false;
+        }
+        in_attr.index = 0;
+        out_attr.index = 0;
+        if (rknn_query(rk_ctx, RKNN_QUERY_INPUT_ATTR, &in_attr, sizeof(in_attr)) != 0 ||
+            rknn_query(rk_ctx, RKNN_QUERY_OUTPUT_ATTR, &out_attr, sizeof(out_attr)) != 0) {
+            err = "rknn 查询张量属性失败"; return false;
+        }
+        if (in_attr.n_dims < 4) { err = "模型输入不是 NHWC 4 维"; return false; }
+        inH = (int)in_attr.dims[1];
+        inW = (int)in_attr.dims[2];
+        if (inH <= 0 || inW <= 0) { err = "模型输入尺寸无效"; return false; }
+
+        // 输出布局：[1, C, N] 通道优先 或 [1, N, C]（按大小判断，YOLO 头 C=4+K << N）
+        int d1 = out_attr.n_dims >= 3 ? (int)out_attr.dims[1] : 0;
+        int d2 = out_attr.n_dims >= 3 ? (int)out_attr.dims[2] : 0;
+        bool anchor_major = false;
+        if (d1 > 0 && d2 > 0) {
+            if (d1 <= d2) { outC = d1; outN = d2; anchor_major = false; }
+            else { outC = d2; outN = d1; anchor_major = true; }
+        } else {
+            err = "模型输出维度异常"; return false;
+        }
+        int out_type = (int)out_attr.type;
+        if (out_type != RKNN_TENSOR_FLOAT32 && out_type != RKNN_TENSOR_FLOAT16 &&
+            out_type != RKNN_TENSOR_INT8) {
+            err = "不支持的模型输出类型: " + std::to_string(out_type);
+            return false;
+        }
+
+        // 3) 几何：整帧 letterbox 或 1:1 局部裁剪（裁剪仍需按模型输入比例缩放）
+        int sx = 0, sy = 0, sw = cfg.src_w, sh = cfg.src_h;
+        if (cfg.crop_w > 0 && cfg.crop_h > 0) {
+            sx = std::max(0, cfg.crop_x);
+            sy = std::max(0, cfg.crop_y);
+            sw = std::min(cfg.crop_w, cfg.src_w - sx);
+            sh = std::min(cfg.crop_h, cfg.src_h - sy);
+            if (sw <= 0 || sh <= 0) { err = "裁剪矩形超出源帧范围"; return false; }
+        }
+        float r = std::min((float)inW / (float)sw, (float)inH / (float)sh);
+        int nw = (int)lroundf((float)sw * r);
+        int nh = (int)lroundf((float)sh * r);
+        float dw = (inW - nw) / 2.0f, dh = (inH - nh) / 2.0f;
+        int left = (int)lroundf(dw - 0.1f), top = (int)lroundf(dh - 0.1f);
+        rga_sx = sx; rga_sy = sy; rga_sw = sw; rga_sh = sh;
+        rga_dx = left; rga_dy = top; rga_dw = nw; rga_dh = nh;
+        post.init(outC, outN, anchor_major, out_type, out_attr.scale, out_attr.zp,
+                  cfg.conf, r, (float)left, (float)top, (float)sx, (float)sy);
+
+        // 4) RKNN 输入内存（dma-buf）：两块 Bank 用于双缓冲
+        in_attr_io = in_attr;
+        in_attr_io.type = RKNN_TENSOR_UINT8;
+        in_attr_io.fmt = RKNN_TENSOR_NHWC;
+        in_attr_io.pass_through = 0;
+        in_attr_io.size = (uint32_t)(inH * inW * 3);
+        in_attr_io.w_stride = 0;
+        in_attr_io.h_stride = 0;
+        in_attr_io.size_with_stride = in_attr_io.size;
+        for (int i = 0; i < 2; i++) {
+            in_mem[i] = rknn_create_mem(rk_ctx, in_attr.size);
+            if (in_mem[i] == nullptr) { err = "rknn_create_mem 失败"; return false; }
+            // 先把整块输入填成 letterbox 灰（114），后续每帧只写有效内容区
+            if (!rga_fill_bg(in_mem[i]->fd, inW, inH, 0x727272)) {
+                err = "RGA 填充背景失败"; return false;
+            }
+        }
+
+        // 4.5) 帧快照内存（NV12）：仅 OCR / 远景 ROI 需要时才拷一份
+        snap_mem = rknn_create_mem(rk_ctx, (uint32_t)(cfg.src_w * cfg.src_h * 3 / 2));
+        if (snap_mem == nullptr) { err = "rknn_create_mem(快照) 失败"; return false; }
+        snap_req.store(false);
+        snap_ready = false;
+
+        // 5) MPP 解码器
+        if (!mpp.init(err)) return false;
+
+        // 6) 启动生产/消费线程
+        stop = false;
+        prod_th = std::thread(&Engine::producer_loop, this);
+        cons_th = std::thread(&Engine::consumer_loop, this);
+        return true;
+    }
+
+    int run_bank(int bank, int64_t pts) {
+        double t0 = now_ms();
+        int ret = rknn_set_io_mem(rk_ctx, in_mem[bank], &in_attr_io);
+        double t1 = now_ms();
+        if (ret != 0) return -1;
+        ret = rknn_run(rk_ctx, nullptr);
+        double t2 = now_ms();
+        rknn_output outs[1];
+        memset(outs, 0, sizeof(outs));
+        outs[0].index = 0;
+        outs[0].want_float = 0;  // 原生输出（fp16），避免 fp16→fp32 转换的 3~6ms 开销
+        ret = rknn_outputs_get_quiet(rk_ctx, outs);
+        double t3 = now_ms();
+        int nd = 0;
+        if (ret == 0 && outs[0].buf) {
+            nd = post.run(outs[0].buf);
+            // 写入结果队列
+            Result res;
+            res.pts = pts;
+            res.count = std::min<int>((int)post.dets.size(), FASTDET_MAX_BOXES);
+            for (int i = 0; i < res.count; i++) {
+                const Det& d = post.dets[i];
+                res.boxes[i].cls = d.cls;
+                res.boxes[i].score = d.score;
+                res.boxes[i].x1 = d.x1;
+                res.boxes[i].y1 = d.y1;
+                res.boxes[i].x2 = d.x2;
+                res.boxes[i].y2 = d.y2;
+            }
+            {
+                std::lock_guard<std::mutex> lk(rmu);
+                if (results.size() >= 8) {
+                    results.pop_front();
+                    dropped.fetch_add(1);
+                }
+                results.push_back(res);
+            }
+            rcv.notify_one();
+        }
+        double t4 = now_ms();
+        rknn_outputs_release(rk_ctx, 1, outs);
+        {
+            std::lock_guard<std::mutex> lk(smu);
+            st_inferred++;
+            t_setio += t1 - t0;
+            t_run += t2 - t1;
+            t_get += t3 - t2;
+            t_post += t4 - t3;
+            last_count = nd;
+        }
+        return nd;
+    }
+
+    void producer_loop() {
+        while (true) {
+            {
+                std::lock_guard<std::mutex> lk(mu);
+                if (stop) break;
+            }
+            MppFrame frame = nullptr;
+            MPP_RET ret = mpp.mpi ? mpp.mpi->decode_get_frame(mpp.ctx, &frame) : MPP_NOK;
+            if (ret != MPP_OK || frame == nullptr) {
+                usleep(300);
+                continue;
+            }
+            if (mpp_frame_get_info_change(frame)) {
+                mpp.mpi->control(mpp.ctx, MPP_DEC_SET_INFO_CHANGE_READY, nullptr);
+                mpp_frame_deinit(&frame);
+                continue;
+            }
+            if (mpp_frame_get_errinfo(frame) || mpp_frame_get_discard(frame)) {
+                mpp_frame_deinit(&frame);
+                continue;
+            }
+            int fw = (int)mpp_frame_get_width(frame);
+            int fh = (int)mpp_frame_get_height(frame);
+            int hs = (int)mpp_frame_get_hor_stride(frame);
+            int vs = (int)mpp_frame_get_ver_stride(frame);
+            int64_t pts = (int64_t)mpp_frame_get_pts(frame);
+            if (pts <= 0) pts = mpp.last_pts.load();
+            MppBuffer mb = mpp_frame_get_buffer(frame);
+            int fd = mb ? mpp_buffer_get_fd(mb) : -1;
+            if (fd < 0 || fw <= 0 || fh <= 0) {
+                mpp_frame_deinit(&frame);
+                continue;
+            }
+            // 等一块空闲 Bank
+            double w0 = now_ms();
+            int bank = -1;
+            {
+                std::unique_lock<std::mutex> lk(mu);
+                cv.wait_for(lk, std::chrono::milliseconds(50),
+                            [&]() { return stop || state[0] == 0 || state[1] == 0; });
+                if (stop) { mpp_frame_deinit(&frame); break; }
+                if (state[0] == 0) bank = 0;
+                else if (state[1] == 0) bank = 1;
+            }
+            if (bank < 0) {
+                // 两块都在推理：丢弃这一帧（检测取最新，不阻塞解码线程太久）
+                mpp_frame_deinit(&frame);
+                continue;
+            }
+            double r0 = now_ms();
+            {
+                std::lock_guard<std::mutex> lk(mu);
+                state[bank] = 2;
+            }
+            double t_rga0 = now_ms();
+            bool ok = rga_blit_rect(fd, fw, fh, hs, vs,
+                                    rga_sx, rga_sy, rga_sw, rga_sh,
+                                    in_mem[bank]->fd, inW, inH,
+                                    rga_dx, rga_dy, rga_dw, rga_dh);
+            double t_rga1 = now_ms();
+            // Python 侧点名要一帧原图（OCR/远景 ROI）时，顺带 RGA 拷一份 NV12
+            if (ok && snap_req.exchange(false)) {
+                std::lock_guard<std::mutex> lk(snap_mu);
+                if (rga_copy_nv12(fd, fw, fh, hs, vs, snap_mem->fd, cfg.src_w, cfg.src_h)) {
+                    snap_pts = pts;
+                    snap_ready = true;
+                }
+            }
+            mpp_frame_deinit(&frame);
+            {
+                std::lock_guard<std::mutex> lk(smu);
+                st_frames++;
+                t_rga += t_rga1 - t_rga0;
+                t_waitfree += r0 - w0;
+            }
+            {
+                std::lock_guard<std::mutex> lk(mu);
+                if (!ok) {
+                    state[bank] = 0;
+                } else {
+                    bank_pts[bank] = pts;
+                    state[bank] = 1;
+                }
+            }
+            cv.notify_all();
+        }
+    }
+
+    void consumer_loop() {
+        while (true) {
+            int bank = -1;
+            int64_t pts = 0;
+            {
+                std::unique_lock<std::mutex> lk(mu);
+                cv.wait_for(lk, std::chrono::milliseconds(50), [&]() {
+                    return stop || state[0] == 1 || state[1] == 1;
+                });
+                if (stop && state[0] != 1 && state[1] != 1) break;
+                if (state[0] == 1) bank = 0;
+                else if (state[1] == 1) bank = 1;
+                if (bank >= 0) {
+                    state[bank] = 2;
+                    pts = bank_pts[bank];
+                }
+            }
+            if (bank < 0) continue;
+            run_bank(bank, pts);
+            {
+                std::lock_guard<std::mutex> lk(mu);
+                state[bank] = 0;
+            }
+            cv.notify_all();
+        }
+    }
+
+    void destroy() {
+        {
+            std::lock_guard<std::mutex> lk(mu);
+            stop = true;
+        }
+        cv.notify_all();
+        rcv.notify_all();
+        if (prod_th.joinable()) prod_th.join();
+        if (cons_th.joinable()) cons_th.join();
+        mpp.destroy();
+        if (snap_mem) {
+            rknn_destroy_mem(rk_ctx, snap_mem);
+            snap_mem = nullptr;
+        }
+        for (int i = 0; i < 2; i++) {
+            if (in_mem[i]) {
+                rknn_destroy_mem(rk_ctx, in_mem[i]);
+                in_mem[i] = nullptr;
+            }
+        }
+        if (rk_ctx) {
+            rknn_destroy(rk_ctx);
+            rk_ctx = 0;
+        }
+    }
+};
+#endif  // 旧单核实现
+
+// ---------------- 多核零拷贝引擎（IDetectorBackend 实现） ----------------
+struct CoreCtx {
+    rknn_context ctx = 0;
+    rknn_tensor_mem* in_mem[2] = {nullptr, nullptr};
+    int state[2] = {0, 0};  // 0 空闲 1 就绪 2 生产中/推理中
+    int64_t bank_pts[2] = {0, 0};
+    PostCtx post;
+    std::thread th;
+};
+
+class RockchipNpuBackend : public IDetectorBackend {
+public:
+    FastDetCfg cfg{};
+    std::string model_path;
+    std::string profile_name;
+
+    rknn_tensor_attr in_attr{}, out_attr{}, in_attr_io{};
+    std::vector<std::unique_ptr<CoreCtx>> cores;
+    int ncores = 1;
+    int next_core = 0;
+
+    // 按需帧快照（NV12）：OCR / 远景 ROI 取原图用
+    rknn_tensor_mem* snap_mem = nullptr;
+    std::atomic<bool> snap_req{false};
+    std::mutex snap_mu;
+    bool snap_ready = false;
+    int64_t snap_pts = 0;
+    std::vector<uint8_t> model_buf;
+
+    int inW = 0, inH = 0, outC = 0, outN = 0;
+    int rga_sx = 0, rga_sy = 0, rga_sw = 0, rga_sh = 0;
+    int rga_dx = 0, rga_dy = 0, rga_dw = 0, rga_dh = 0;
+
+    MppLive mpp;
+
+    std::mutex mu;
+    std::condition_variable cv;
+    bool stopping = false;
+    std::thread prod_th;
+
+    struct Result {
+        int64_t pts;
+        int count;
+        FastDetBox boxes[FASTDET_MAX_BOXES];
+    };
+    std::mutex rmu;
+    std::condition_variable rcv;
+    std::deque<Result> results;
+    std::atomic<uint64_t> dropped{0};
+
+    mutable std::mutex smu;
+    uint64_t st_frames = 0, st_inferred = 0;
+    double t_rga = 0, t_run = 0, t_get = 0, t_post = 0, t_setio = 0, t_waitfree = 0;
+    int last_count = 0;
+
+    const char* name() const override { return "rockchip_npu"; }
+    const char* profile() const override { return profile_name.c_str(); }
+
+    bool init(const FastDetCfg& c, std::string& err) {
+        cfg = c;
+        model_path = c.model_path ? c.model_path : "";
+        profile_name = c.profile ? c.profile : "";
+        if (model_path.empty() || cfg.src_w <= 0 || cfg.src_h <= 0) {
+            err = "fastdet 配置无效（model/src_w/src_h）";
+            return false;
+        }
+        ncores = cfg.npu_cores > 0 ? cfg.npu_cores : 1;
+        ncores = std::max(1, std::min(3, ncores));
+        // 1) 读模型
+        FILE* f = fopen(model_path.c_str(), "rb");
+        if (!f) { err = "打开模型失败: " + model_path; return false; }
+        fseek(f, 0, SEEK_END);
+        long sz = ftell(f);
+        fseek(f, 0, SEEK_SET);
+        if (sz <= 0) { fclose(f); err = "模型文件为空"; return false; }
+        model_buf.resize((size_t)sz);
+        size_t rd = fread(model_buf.data(), 1, (size_t)sz, f);
+        fclose(f);
+        if (rd != (size_t)sz) { err = "读取模型失败"; return false; }
+
+        bool first = true;
+        bool anchor_major = false;
+        int out_type = 0;
+        float out_scale = 0.0f;
+        int out_zp = 0;
+        float ratio = 1.0f, pad_l = 0.0f, pad_t = 0.0f, crop_x = 0.0f, crop_y = 0.0f;
+
+        for (int ci = 0; ci < ncores; ci++) {
+            auto cp = std::make_unique<CoreCtx>();
+            CoreCtx* ptr = cp.get();
+            int ret = rknn_init(&ptr->ctx, model_buf.data(), (uint32_t)sz, 0, nullptr);
+            if (ret != 0) {
+                err = "rknn_init 失败(" + std::to_string(ret) + ")";
+                return false;
+            }
+            if (ncores > 1) {
+                // 每个 context 绑定一个 NPU 核（RK3576 双核 / RK3588 三核）
+                rknn_set_core_mask(ptr->ctx, (rknn_core_mask)(1u << ci));
+            }
+            if (first) {
+                rknn_input_output_num io{};
+                if (rknn_query(ptr->ctx, RKNN_QUERY_IN_OUT_NUM, &io, sizeof(io)) != 0 ||
+                    io.n_input < 1 || io.n_output < 1) {
+                    err = "rknn 查询输入输出数失败";
+                    return false;
+                }
+                in_attr.index = 0;
+                out_attr.index = 0;
+                if (rknn_query(ptr->ctx, RKNN_QUERY_INPUT_ATTR, &in_attr, sizeof(in_attr)) != 0 ||
+                    rknn_query(ptr->ctx, RKNN_QUERY_OUTPUT_ATTR, &out_attr, sizeof(out_attr)) != 0) {
+                    err = "rknn 查询张量属性失败";
+                    return false;
+                }
+                if (in_attr.n_dims < 4) { err = "模型输入不是 NHWC 4 维"; return false; }
+                inH = (int)in_attr.dims[1];
+                inW = (int)in_attr.dims[2];
+                if (inH <= 0 || inW <= 0) { err = "模型输入尺寸无效"; return false; }
+                int d1 = out_attr.n_dims >= 3 ? (int)out_attr.dims[1] : 0;
+                int d2 = out_attr.n_dims >= 3 ? (int)out_attr.dims[2] : 0;
+                if (d1 <= 0 || d2 <= 0) { err = "模型输出维度异常"; return false; }
+                if (d1 <= d2) { outC = d1; outN = d2; anchor_major = false; }
+                else { outC = d2; outN = d1; anchor_major = true; }
+                out_type = (int)out_attr.type;
+                if (out_type != RKNN_TENSOR_FLOAT32 && out_type != RKNN_TENSOR_FLOAT16 &&
+                    out_type != RKNN_TENSOR_INT8) {
+                    err = "不支持的模型输出类型: " + std::to_string(out_type);
+                    return false;
+                }
+                out_scale = out_attr.scale;
+                out_zp = out_attr.zp;
+                int sx = 0, sy = 0, sw = cfg.src_w, sh = cfg.src_h;
+                if (cfg.crop_w > 0 && cfg.crop_h > 0) {
+                    sx = std::max(0, cfg.crop_x);
+                    sy = std::max(0, cfg.crop_y);
+                    sw = std::min(cfg.crop_w, cfg.src_w - sx);
+                    sh = std::min(cfg.crop_h, cfg.src_h - sy);
+                    if (sw <= 0 || sh <= 0) { err = "裁剪矩形超出源帧范围"; return false; }
+                }
+                ratio = std::min((float)inW / (float)sw, (float)inH / (float)sh);
+                int nw = (int)lroundf((float)sw * ratio);
+                int nh = (int)lroundf((float)sh * ratio);
+                float dw = (inW - nw) / 2.0f, dh = (inH - nh) / 2.0f;
+                int left = (int)lroundf(dw - 0.1f);
+                int top = (int)lroundf(dh - 0.1f);
+                rga_sx = sx; rga_sy = sy; rga_sw = sw; rga_sh = sh;
+                rga_dx = left; rga_dy = top; rga_dw = nw; rga_dh = nh;
+                pad_l = (float)left; pad_t = (float)top;
+                crop_x = (float)sx; crop_y = (float)sy;
+                in_attr_io = in_attr;
+                in_attr_io.type = RKNN_TENSOR_UINT8;
+                in_attr_io.fmt = RKNN_TENSOR_NHWC;
+                in_attr_io.pass_through = 0;
+                in_attr_io.size = (uint32_t)(inH * inW * 3);
+                in_attr_io.w_stride = 0;
+                in_attr_io.h_stride = 0;
+                in_attr_io.size_with_stride = in_attr_io.size;
+                first = false;
+            }
+            ptr->post.init(outC, outN, anchor_major, out_type, out_scale, out_zp,
+                           cfg.conf, ratio, pad_l, pad_t, crop_x, crop_y);
+            for (int b = 0; b < 2; b++) {
+                ptr->in_mem[b] = rknn_create_mem(ptr->ctx, in_attr.size);
+                if (ptr->in_mem[b] == nullptr) { err = "rknn_create_mem 失败"; return false; }
+                if (!rga_fill_bg(ptr->in_mem[b]->fd, inW, inH, 0x727272)) {
+                    err = "RGA 填充背景失败";
+                    return false;
+                }
+            }
+            cores.push_back(std::move(cp));
+        }
+
+        // 帧快照内存（NV12）：仅 OCR / 远景 ROI 需要时才拷一份
+        snap_mem = rknn_create_mem(cores[0]->ctx, (uint32_t)(cfg.src_w * cfg.src_h * 3 / 2));
+        if (snap_mem == nullptr) { err = "rknn_create_mem(快照) 失败"; return false; }
+        snap_req.store(false);
+        snap_ready = false;
+
+        if (!mpp.init(err)) return false;
+
+        stopping = false;
+        prod_th = std::thread(&RockchipNpuBackend::producer_loop, this);
+        for (int ci = 0; ci < ncores; ci++) {
+            cores[ci]->th = std::thread(&RockchipNpuBackend::core_loop, this, ci);
+        }
+        return true;
+    }
+
+    int run_bank(int ci, int bank, int64_t pts) {
+        CoreCtx* c = cores[ci].get();
+        double t0 = now_ms();
+        int ret = rknn_set_io_mem(c->ctx, c->in_mem[bank], &in_attr_io);
+        double t1 = now_ms();
+        if (ret != 0) return -1;
+        ret = rknn_run(c->ctx, nullptr);
+        double t2 = now_ms();
+        rknn_output outs[1];
+        memset(outs, 0, sizeof(outs));
+        outs[0].index = 0;
+        outs[0].want_float = 0;
+        ret = rknn_outputs_get_quiet(c->ctx, outs);
+        double t3 = now_ms();
+        int nd = 0;
+        if (ret == 0 && outs[0].buf) {
+            nd = c->post.run(outs[0].buf);
+            Result res;
+            res.pts = pts;
+            res.count = std::min<int>((int)c->post.dets.size(), FASTDET_MAX_BOXES);
+            for (int i = 0; i < res.count; i++) {
+                const Det& d = c->post.dets[i];
+                res.boxes[i].cls = d.cls;
+                res.boxes[i].score = d.score;
+                res.boxes[i].x1 = d.x1;
+                res.boxes[i].y1 = d.y1;
+                res.boxes[i].x2 = d.x2;
+                res.boxes[i].y2 = d.y2;
+            }
+            {
+                std::lock_guard<std::mutex> lk(rmu);
+                if (results.size() >= 8) {
+                    results.pop_front();
+                    dropped.fetch_add(1);
+                }
+                results.push_back(res);
+            }
+            rcv.notify_one();
+        }
+        double t4 = now_ms();
+        rknn_outputs_release(c->ctx, 1, outs);
+        {
+            std::lock_guard<std::mutex> lk(smu);
+            st_inferred++;
+            t_setio += t1 - t0;
+            t_run += t2 - t1;
+            t_get += t3 - t2;
+            t_post += t4 - t3;
+            last_count = nd;
+        }
+        return nd;
+    }
+
+    void producer_loop() {
+        while (true) {
+            {
+                std::lock_guard<std::mutex> lk(mu);
+                if (stopping) break;
+            }
+            MppFrame frame = nullptr;
+            MPP_RET ret = mpp.mpi ? mpp.mpi->decode_get_frame(mpp.ctx, &frame) : MPP_NOK;
+            if (ret != MPP_OK || frame == nullptr) {
+                usleep(300);
+                continue;
+            }
+            if (mpp_frame_get_info_change(frame)) {
+                mpp.mpi->control(mpp.ctx, MPP_DEC_SET_INFO_CHANGE_READY, nullptr);
+                mpp_frame_deinit(&frame);
+                continue;
+            }
+            if (mpp_frame_get_errinfo(frame) || mpp_frame_get_discard(frame)) {
+                mpp_frame_deinit(&frame);
+                continue;
+            }
+            int fw = (int)mpp_frame_get_width(frame);
+            int fh = (int)mpp_frame_get_height(frame);
+            int hs = (int)mpp_frame_get_hor_stride(frame);
+            int vs = (int)mpp_frame_get_ver_stride(frame);
+            int64_t pts = (int64_t)mpp_frame_get_pts(frame);
+            if (pts <= 0) pts = mpp.last_pts.load();
+            MppBuffer mb = mpp_frame_get_buffer(frame);
+            int fd = mb ? mpp_buffer_get_fd(mb) : -1;
+            if (fd < 0 || fw <= 0 || fh <= 0) {
+                mpp_frame_deinit(&frame);
+                continue;
+            }
+            // 等任意 context 的任意 bank 空闲
+            double w0 = now_ms();
+            int ci = -1, bank = -1;
+            {
+                std::unique_lock<std::mutex> lk(mu);
+                auto any_free = [&]() {
+                    for (auto& cp : cores) {
+                        if (cp->state[0] == 0 || cp->state[1] == 0) return true;
+                    }
+                    return false;
+                };
+                cv.wait_for(lk, std::chrono::milliseconds(50),
+                            [&]() { return stopping || any_free(); });
+                if (stopping) { mpp_frame_deinit(&frame); break; }
+                for (int k = 0; k < ncores; k++) {
+                    int idx = (next_core + k) % ncores;
+                    CoreCtx* cp = cores[idx].get();
+                    if (cp->state[0] == 0) { ci = idx; bank = 0; break; }
+                    if (cp->state[1] == 0) { ci = idx; bank = 1; break; }
+                }
+                if (ci >= 0) {
+                    next_core = (ci + 1) % ncores;
+                    cores[ci]->state[bank] = 2;
+                }
+            }
+            if (ci < 0) {
+                mpp_frame_deinit(&frame);
+                continue;
+            }
+            double r0 = now_ms();
+            double t_rga0 = now_ms();
+            bool ok = rga_blit_rect(fd, fw, fh, hs, vs,
+                                    rga_sx, rga_sy, rga_sw, rga_sh,
+                                    cores[ci]->in_mem[bank]->fd, inW, inH,
+                                    rga_dx, rga_dy, rga_dw, rga_dh);
+            double t_rga1 = now_ms();
+            if (ok && snap_req.exchange(false)) {
+                std::lock_guard<std::mutex> lk(snap_mu);
+                if (rga_copy_nv12(fd, fw, fh, hs, vs, snap_mem->fd, cfg.src_w, cfg.src_h)) {
+                    snap_pts = pts;
+                    snap_ready = true;
+                }
+            }
+            mpp_frame_deinit(&frame);
+            {
+                std::lock_guard<std::mutex> lk(smu);
+                st_frames++;
+                t_rga += t_rga1 - t_rga0;
+                t_waitfree += r0 - w0;
+            }
+            {
+                std::lock_guard<std::mutex> lk(mu);
+                if (!ok) {
+                    cores[ci]->state[bank] = 0;
+                } else {
+                    cores[ci]->bank_pts[bank] = pts;
+                    cores[ci]->state[bank] = 1;
+                }
+            }
+            cv.notify_all();
+        }
+    }
+
+    void core_loop(int ci) {
+        CoreCtx* c = cores[ci].get();
+        while (true) {
+            int bank = -1;
+            int64_t pts = 0;
+            {
+                std::unique_lock<std::mutex> lk(mu);
+                cv.wait_for(lk, std::chrono::milliseconds(50), [&]() {
+                    return stopping || c->state[0] == 1 || c->state[1] == 1;
+                });
+                if (stopping && c->state[0] != 1 && c->state[1] != 1) break;
+                if (c->state[0] == 1) bank = 0;
+                else if (c->state[1] == 1) bank = 1;
+                if (bank >= 0) {
+                    c->state[bank] = 2;
+                    pts = c->bank_pts[bank];
+                }
+            }
+            if (bank < 0) continue;
+            run_bank(ci, bank, pts);
+            {
+                std::lock_guard<std::mutex> lk(mu);
+                c->state[bank] = 0;
+            }
+            cv.notify_all();
+        }
+    }
+
+    int push_frame(const uint8_t* data, size_t len, int64_t pts_ms, bool key) override {
+        (void)key;
+        if (!data || len == 0 || !mpp.mpi) return -1;
+        return mpp.feed(data, (int)len, pts_ms);
+    }
+
+    bool get_latest_boxes(DetectFrame& out, int timeout_ms) override {
+        Result res;
+        {
+            std::unique_lock<std::mutex> lk(rmu);
+            if (results.empty()) {
+                rcv.wait_for(lk, std::chrono::milliseconds(std::max(0, timeout_ms)),
+                             [&]() { return !results.empty(); });
+            }
+            if (results.empty()) return false;
+            res = results.front();
+            results.pop_front();
+        }
+        out.pts_ms = res.pts;
+        out.src_w = cfg.src_w;
+        out.src_h = cfg.src_h;
+        out.boxes.clear();
+        out.boxes.reserve((size_t)res.count);
+        for (int i = 0; i < res.count; i++) {
+            DetectBox b;
+            b.cls = res.boxes[i].cls;
+            b.score = res.boxes[i].score;
+            b.x1 = res.boxes[i].x1;
+            b.y1 = res.boxes[i].y1;
+            b.x2 = res.boxes[i].x2;
+            b.y2 = res.boxes[i].y2;
+            out.boxes.push_back(b);
+        }
+        return true;
+    }
+
+    void get_stats(BackendStats& st) const override {
+        memset(&st, 0, sizeof(st));
+        {
+            std::lock_guard<std::mutex> lk(smu);
+            st.frames = st_frames;
+            st.inferred = st_inferred;
+            st.rga_ms = st_frames ? t_rga / st_frames : 0.0;
+            st.wait_free_ms = st_frames ? t_waitfree / st_frames : 0.0;
+            st.run_ms = st_inferred ? t_run / st_inferred : 0.0;
+            st.get_ms = st_inferred ? t_get / st_inferred : 0.0;
+            st.post_ms = st_inferred ? t_post / st_inferred : 0.0;
+            st.setio_ms = st_inferred ? t_setio / st_inferred : 0.0;
+            st.last_count = last_count;
+        }
+        st.dropped = dropped.load();
+        st.in_w = inW;
+        st.in_h = inH;
+        st.out_type = (int)out_attr.type;
+        st.out_c = outC;
+        st.out_n = outN;
+        st.npu_cores = ncores;
+        st.state = 0;
+    }
+
+    void request_snapshot() override { snap_req.store(true); }
+
+    int get_snapshot(uint8_t* dst, size_t cap, int* out_w, int* out_h,
+                     int64_t* out_pts) override {
+        std::lock_guard<std::mutex> lk(snap_mu);
+        if (!snap_ready || !snap_mem || cores.empty()) return 0;
+        int w = cfg.src_w, hh = cfg.src_h;
+        int need = w * hh * 3 / 2;
+        if (out_w) *out_w = w;
+        if (out_h) *out_h = hh;
+        if (out_pts) *out_pts = snap_pts;
+        if (!dst || cap < (size_t)need) return -1;
+        rknn_mem_sync(cores[0]->ctx, snap_mem, RKNN_MEMORY_SYNC_FROM_DEVICE);
+        memcpy(dst, snap_mem->virt_addr, (size_t)need);
+        snap_ready = false;
+        return 1;
+    }
+
+    void stop() override {
+        {
+            std::lock_guard<std::mutex> lk(mu);
+            stopping = true;
+        }
+        cv.notify_all();
+        rcv.notify_all();
+    }
+
+    void destroy() {
+        stop();
+        if (prod_th.joinable()) prod_th.join();
+        for (auto& cp : cores) {
+            if (cp && cp->th.joinable()) cp->th.join();
+        }
+        mpp.destroy();
+        if (snap_mem) {
+            if (!cores.empty() && cores[0]->ctx) {
+                rknn_destroy_mem(cores[0]->ctx, snap_mem);
+            }
+            snap_mem = nullptr;
+        }
+        for (auto& cp : cores) {
+            if (!cp) continue;
+            for (int b = 0; b < 2; b++) {
+                if (cp->in_mem[b]) {
+                    rknn_destroy_mem(cp->ctx, cp->in_mem[b]);
+                    cp->in_mem[b] = nullptr;
+                }
+            }
+            if (cp->ctx) {
+                rknn_destroy(cp->ctx);
+                cp->ctx = 0;
+            }
+        }
+        cores.clear();
+    }
+};
+
+}  // namespace
+
+extern "C" {
+
+void* fastdet_create(const FastDetCfg* cfg, char* err, int err_len) {
+    if (err && err_len > 0) err[0] = '\0';
+    if (!cfg) {
+        if (err && err_len > 0) snprintf(err, err_len, "cfg 为空");
+        return nullptr;
+    }
+    RockchipNpuBackend* eng = new RockchipNpuBackend();
+    std::string msg;
+    if (!eng->init(*cfg, msg)) {
+        if (err && err_len > 0) snprintf(err, err_len, "%s", msg.c_str());
+        eng->destroy();
+        delete eng;
+        return nullptr;
+    }
+    return eng;
+}
+
+void fastdet_destroy(void* h) {
+    if (!h) return;
+    RockchipNpuBackend* eng = (RockchipNpuBackend*)h;
+    eng->destroy();
+    delete eng;
+}
+
+int fastdet_feed(void* h, const uint8_t* data, int len, int64_t pts_ms, int key) {
+    if (!h || !data || len <= 0) return -1;
+    return ((RockchipNpuBackend*)h)->push_frame(data, (size_t)len, pts_ms, key != 0);
+}
+
+int fastdet_wait(void* h, int timeout_ms, FastDetBox* boxes, int max_boxes,
+                 int* out_count, int64_t* out_pts_ms) {
+    if (!h) return 0;
+    DetectFrame df;
+    if (!((RockchipNpuBackend*)h)->get_latest_boxes(df, timeout_ms)) return 0;
+    int total = (int)df.boxes.size();
+    int n = std::min(total, std::max(0, max_boxes));
+    if (boxes && n > 0) {
+        for (int i = 0; i < n; i++) {
+            boxes[i].cls = df.boxes[i].cls;
+            boxes[i].score = df.boxes[i].score;
+            boxes[i].x1 = df.boxes[i].x1;
+            boxes[i].y1 = df.boxes[i].y1;
+            boxes[i].x2 = df.boxes[i].x2;
+            boxes[i].y2 = df.boxes[i].y2;
+        }
+    }
+    if (out_count) *out_count = total;
+    if (out_pts_ms) *out_pts_ms = df.pts_ms;
+    return 1;
+}
+
+int fastdet_stats(void* h, FastDetStats* st) {
+    if (!h || !st) return -1;
+    BackendStats bs;
+    ((RockchipNpuBackend*)h)->get_stats(bs);
+    memset(st, 0, sizeof(*st));
+    st->frames = bs.frames;
+    st->inferred = bs.inferred;
+    st->dropped = bs.dropped;
+    st->rga_ms = bs.rga_ms;
+    st->run_ms = bs.run_ms;
+    st->get_ms = bs.get_ms;
+    st->post_ms = bs.post_ms;
+    st->setio_ms = bs.setio_ms;
+    st->wait_free_ms = bs.wait_free_ms;
+    st->last_count = bs.last_count;
+    st->in_w = bs.in_w;
+    st->in_h = bs.in_h;
+    st->out_type = bs.out_type;
+    st->out_c = bs.out_c;
+    st->out_n = bs.out_n;
+    st->state = bs.state;
+    st->npu_cores = bs.npu_cores;
+    return 0;
+}
+
+int fastdet_request_snapshot(void* h) {
+    if (!h) return -1;
+    ((RockchipNpuBackend*)h)->request_snapshot();
+    return 0;
+}
+
+int fastdet_get_snapshot(void* h, uint8_t* dst, int capacity,
+                         int* out_w, int* out_h, int64_t* out_pts_ms) {
+    if (!h) return 0;
+    return ((RockchipNpuBackend*)h)->get_snapshot(dst, (size_t)std::max(0, capacity),
+                                                  out_w, out_h, out_pts_ms);
+}
+
+}  // extern "C"

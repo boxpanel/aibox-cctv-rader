@@ -11,12 +11,14 @@ PyAV 软解，4K 约 30fps，足够喂检测；显示端帧率不受影响（透
 from __future__ import annotations
 
 import base64
+import json
 import logging
 import os
 import queue
 import threading
 import time
 from fractions import Fraction
+from pathlib import Path
 
 import cv2
 import numpy as np
@@ -29,7 +31,7 @@ from . import cloud_sync
 from . import radar as radar_mod
 from .ocr import extract_region, warmup
 from .state import state
-from .timing import SegmentTimer
+from .timing import SegmentTimer, WindowFps
 
 log = logging.getLogger(__name__)
 _timer_decode = SegmentTimer("解码")
@@ -47,6 +49,8 @@ OCR_MIN_CAR_W = 90  # 1080p 下的最小车辆宽度，4K 按比例放大；过�
 # 建轨最小宽度（1080p）：比 OCR 门槛松，保留「远处刚出现、之后会开近」的车；
 # 只挡掉十几像素宽的远景噪声（车位、反光、交通灯），它们永远读不出车牌
 TRACK_MIN_CAR_W = 48
+# 车辆类类别（主检测与远景检测的去重按这些类别互认）
+_VEHICLE_LIKE = {"car", "motorcycle", "bus", "truck", "bicycle"}
 # 单核 NPU（RK3568）上 OCR 和整车检测抢同一个核：OCR 重试太密会把检测推理从
 # ~450ms 拖到 700ms+（检测掉到 1.2~1.6 FPS），所以重试间隔放宽、连续失败按
 # 尝试次数线性退避，每轮只优先提交车身最大（最近）的少量车辆
@@ -261,6 +265,23 @@ class RelayPipeline(threading.Thread):
         self._detect_stage = ""    # 最近一次检测所处阶段（排查卡死用）
         self._dec_mode = ""        # rkmpp / soft
         self._dec_logged = False
+        # 远景检测（远景 ROI 裁切 / 大模型定期补检）：配置来自 models/rknn/far.json
+        self._far_cfg: dict | None = None
+        self._far_next = 0.0
+        self._stat_far_pass = 0
+        self._stat_far_det = 0
+        self._stat_far_err = 0
+        self._stat_far_err_msg = ""
+        # 检测循环实际处理帧数（含远景补检），用于计算真实吞吐
+        self._stat_det_loops = 0
+        # 原生零拷贝检测管线（MPP→RGA→RKNN 双缓冲→C++ 后处理）：板端 .so 就绪时启用
+        self._fast = None
+        self._fast_cfg: dict | None = None
+        self._fast_route: dict | None = None
+        self._fast_w = 0
+        self._fast_h = 0
+        self._fast_failed = False
+        self._fast_error = ""
 
     # ---------- 生命周期 ----------
     def stop(self):
@@ -281,6 +302,8 @@ class RelayPipeline(threading.Thread):
             detector = get_detector()
             self._detector = detector
             self._apply_resource_policy(detector)
+            self._apply_far_config(detector)
+            self._apply_fastdet(detector)
             state.set_status(device=getattr(detector, "device_label", ""), message="正在分析")
             self._plate = PlateWorker()
             self._plate.start()
@@ -308,6 +331,7 @@ class RelayPipeline(threading.Thread):
             for th in (self._decode_thread, self._detect_thread):
                 if th is not None and th.is_alive():
                     th.join(timeout=2)
+            self._release_fastdet()
             state.set_status(running=False, message=self._final_message,
                              elapsed=round(time.time() - self._start_ts, 1))
 
@@ -328,9 +352,10 @@ class RelayPipeline(threading.Thread):
                 except Exception:
                     pass
             log.info(
-                "设备资源策略: tier=%s device=%s dual_stream=%s detect_quality=%s light_ocr=%s "
-                "ocr_gap=%.1fs ocr_batch=%d cv2_threads=%s",
-                self._policy.get("tier"), self._policy.get("device"),
+                "设备资源策略: tier=%s profile=%s backend=%s device=%s dual_stream=%s "
+                "detect_quality=%s light_ocr=%s ocr_gap=%.1fs ocr_batch=%d cv2_threads=%s",
+                self._policy.get("tier"), self._policy.get("profile") or "-",
+                self._policy.get("backend") or "-", self._policy.get("device"),
                 bool(self._policy.get("dual_stream")),
                 self._policy.get("detect_quality") or "-",
                 self._light_ocr, self._ocr_gap, self._ocr_batch,
@@ -338,6 +363,303 @@ class RelayPipeline(threading.Thread):
             )
         except Exception as exc:
             log.debug("设备资源策略初始化失败，使用默认值: %s", exc)
+
+    def _apply_far_config(self, detector) -> None:
+        """装配远景检测（远景 ROI 裁切 / 大模型定期补检）：读 models/rknn/far.json。
+
+        配置示例（文件不存在或 mode=off 则关闭，保持原行为）：
+          {"mode":"roi","model":"far/y11n_640_int8.rknn","imgsz":640,
+           "roi":[0.5,0.55,0.5,0.5],"interval":0.12}
+        mode=roi 时只在原始检测帧的远景 ROI 上每 interval 秒跑一次远景模型，
+        mode=full 时在整帧上跑；模型的检测框换算回源帧坐标后并入同一帧的检测结果。
+        """
+        self._far_cfg = None
+        self._far_next = 0.0
+        try:
+            from .detector import FAR_CONFIG_PATH
+            if not hasattr(detector, "set_far_config"):
+                return
+            if not FAR_CONFIG_PATH.is_file():
+                detector.set_far_config(None)
+                return
+            raw = json.loads(FAR_CONFIG_PATH.read_text(encoding="utf-8") or "{}")
+            mode = str(raw.get("mode") or "").strip().lower()
+            if mode not in ("roi", "full"):
+                detector.set_far_config(None)
+                log.info("远景检测未启用（far.json mode=%s）", mode or "-")
+                return
+            model = str(raw.get("model") or "").strip()
+            path = Path(model)
+            if not path.is_absolute():
+                path = (FAR_CONFIG_PATH.parent / path).resolve()
+            cfg = {
+                "mode": mode,
+                "path": str(path),
+                "imgsz": int(raw.get("imgsz") or 640),
+                "roi": raw.get("roi") or [0.5, 0.55, 0.5, 0.5],
+                "interval": max(0.01, float(raw.get("interval") or 1.0)),
+            }
+            if not detector.set_far_config(cfg):
+                log.warning("远景检测未启用: %s", getattr(detector, "far_error", "") or "模型不可用")
+                return
+            self._far_cfg = cfg
+            log.info("远景检测已启用: mode=%s model=%s imgsz=%d roi=%s interval=%.2fs",
+                     mode, Path(path).name, cfg["imgsz"], cfg["roi"], cfg["interval"])
+        except Exception as exc:
+            log.warning("远景检测配置读取失败: %s", exc)
+
+    def _apply_fastdet(self, detector) -> None:
+        """按 hardware.route() 装配统一检测后端（Rockchip NPU 走原生零拷贝引擎）。
+
+        真正创建引擎要等解码线程拿到检测流尺寸（_fast_init）。条件不满足
+        （非 rockchip_npu 档位/RKNN 模型不可用/库未编译）时保持原 PyAV + Python 路径。
+        """
+        try:
+            from . import fastdet, hardware
+            if not fastdet.available():
+                log.info("原生零拷贝检测管线未启用（库不存在或已禁用: %s）", fastdet.so_path())
+                return
+            if getattr(detector, "_edge_kind", "") != "rknn":
+                log.info("原生零拷贝检测管线未启用：当前检测模型不是 RKNN")
+                return
+            route = hardware.route(str(getattr(detector, "device", "") or ""))
+            if str(route.get("backend") or "") != "rockchip_npu":
+                log.info("检测后端路由: profile=%s backend=%s（非 Rockchip NPU）",
+                         route.get("profile"), route.get("backend"))
+                return
+            model = str(getattr(detector, "model_path", "") or "")
+            if not model or not Path(model).is_file():
+                log.info("原生零拷贝检测管线未启用：缺少 .rknn 模型文件")
+                return
+            self._fast_route = route
+            self._fast_cfg = {
+                "model": model,
+                "conf": float(self.conf),
+                "crop": self._fast_crop_cfg(),
+                "npu_cores": max(1, int(route.get("npu_cores") or 1)),
+                "profile": str(route.get("profile") or ""),
+            }
+            log.info("原生零拷贝检测管线待命: profile=%s cores=%d model=%s crop=%s",
+                     self._fast_cfg["profile"] or "-", self._fast_cfg["npu_cores"],
+                     Path(model).name, self._fast_cfg["crop"] or "全帧")
+        except Exception as exc:
+            self._fast_error = f"{type(exc).__name__}: {exc}"
+            log.warning("原生零拷贝检测管线准备失败: %s", exc)
+
+    @staticmethod
+    def _fast_crop_cfg():
+        """可选的 1:1 局部裁剪 ROI：models/rknn/fastdet.json {"roi":[x,y,w,h]}（归一化）。"""
+        try:
+            from .detector import FAR_CONFIG_PATH
+            p = FAR_CONFIG_PATH.parent / "fastdet.json"
+            if not p.is_file():
+                return None
+            raw = json.loads(p.read_text(encoding="utf-8") or "{}")
+            roi = raw.get("roi") or raw.get("crop")
+            if not roi or len(roi) != 4:
+                return None
+            vals = [float(v) for v in roi]
+            if max(vals) > 1.001 or vals[2] <= 0 or vals[3] <= 0:
+                return None
+            return vals
+        except Exception:
+            return None
+
+    def _fast_init(self, detector, codec_name: str, det_w: int, det_h: int) -> None:
+        """拿到检测流尺寸后创建原生引擎（只尝试一次，失败回退原路径）。"""
+        if self._fast is not None or self._fast_failed or self._fast_cfg is None:
+            return
+        if not det_w or not det_h:
+            return
+        if codec_name != "h264":
+            self._fast_failed = True
+            self._fast_error = f"检测流编码 {codec_name or '-'} 非 H.264，跳过原生管线"
+            log.info("原生零拷贝检测管线未启用：%s", self._fast_error)
+            return
+        try:
+            from .det_backend import RockchipFastDetBackend
+            crop = None
+            roi = self._fast_cfg.get("crop")
+            if roi:
+                cx = max(0, int(round(roi[0] * det_w)) & ~1)
+                cy = max(0, int(round(roi[1] * det_h)) & ~1)
+                cw = max(2, int(round(roi[2] * det_w)) & ~1)
+                ch = max(2, int(round(roi[3] * det_h)) & ~1)
+                cw = min(cw, det_w - cx)
+                ch = min(ch, det_h - cy)
+                if cw >= 16 and ch >= 16:
+                    crop = (cx, cy, cw, ch)
+            names = getattr(detector, "_edge_names", None)
+            backend = RockchipFastDetBackend(
+                self._fast_cfg["model"], int(det_w), int(det_h),
+                float(self._fast_cfg["conf"]), crop=crop,
+                npu_cores=int(self._fast_cfg.get("npu_cores") or 1),
+                profile=str(self._fast_cfg.get("profile") or ""), names=names)
+            self._fast = backend
+            self._fast_w = int(det_w)
+            self._fast_h = int(det_h)
+            self._fast_error = ""
+            log.info("原生零拷贝检测管线已启用: profile=%s cores=%d 检测流 %dx%d crop=%s",
+                     backend.profile or "-", int(self._fast_cfg.get("npu_cores") or 1),
+                     det_w, det_h, crop or "全帧")
+        except Exception as exc:
+            self._fast_failed = True
+            self._fast_error = f"{type(exc).__name__}: {exc}"
+            self._fast = None
+            log.warning("原生零拷贝检测管线初始化失败，回退 Python 路径: %s", exc)
+
+    def _release_fastdet(self) -> None:
+        eng, self._fast = self._fast, None
+        if eng is not None:
+            try:
+                eng.close()
+            except Exception:
+                pass
+
+    def fast_info(self) -> dict:
+        info = {"enabled": self._fast is not None, "error": self._fast_error,
+                "det_w": self._fast_w, "det_h": self._fast_h,
+                "route": self._fast_route or {}}
+        eng = self._fast
+        if eng is not None:
+            try:
+                info.update(eng.stats())
+                info["backend"] = getattr(eng, "name", "")
+                info["profile"] = getattr(eng, "profile", "")
+            except Exception:
+                pass
+        return info
+
+    def _fast_frame(self, wait_ms: int = 40):
+        """从原生引擎同步抓一帧原始解码图（NV12→AV 帧），供 OCR / 远景 ROI 使用。
+
+        只在需要原图时调用（OCR 约每 2 秒、远景补检按 interval），不在每帧热路径上；
+        原生引擎解码的是唯一一路低清流，Python 侧不再另开硬解（避免 MPP 会话争用）。
+        """
+        eng = self._fast
+        if eng is None or av is None:
+            return None
+        try:
+            snap = eng.get_snapshot()
+            deadline = time.time() + max(0, int(wait_ms)) / 1000.0
+            while snap is None and time.time() < deadline and not self.stop_event.is_set():
+                eng.request_snapshot()
+                time.sleep(0.002)
+                snap = eng.get_snapshot()
+            if snap is None:
+                return None
+            data, _pts = snap
+            w, h = self._fast_w, self._fast_h
+            nv12 = np.frombuffer(data, dtype=np.uint8).reshape(h * 3 // 2, w)
+            return av.VideoFrame.from_ndarray(nv12, format="nv12")
+        except Exception as exc:
+            log.debug("原生帧快照失败: %s", exc)
+            return None
+
+    def _far_crop(self, cfg: dict, ts: float):
+        """从被检测帧的 YUV 平面裁出远景 ROI（或整帧）并转 BGR，返回 (bgr, (x0, y0))。"""
+        if self._fast is not None:
+            vf = self._fast_frame(40)
+        else:
+            with self._frame_lock:
+                vf = None
+                if self._detect_av is not None and self._detect_av[0] == ts:
+                    vf = self._detect_av[1]
+                if vf is None:
+                    vf = self._last_frame
+        if vf is None:
+            return None
+        try:
+            if getattr(getattr(vf, "format", None), "name", "") != "yuv420p":
+                vf = vf.reformat(format="yuv420p")
+        except Exception as exc:
+            self._stat_far_err += 1
+            self._stat_far_err_msg = f"转 yuv420p 失败: {exc}"[:200]
+            return None
+        fw, fh = int(vf.width) & ~1, int(vf.height) & ~1
+        if cfg.get("mode") == "roi":
+            cx, cy, rw, rh = (float(v) for v in (cfg.get("roi") or [0.5, 0.55, 0.5, 0.5]))
+            w = max(16, int(round(rw * fw)) // 2 * 2)
+            h = max(16, int(round(rh * fh)) // 2 * 2)
+            w = min(w, fw)
+            h = min(h, fh)
+            x0 = int(round(cx * fw - w / 2.0)) & ~1
+            y0 = int(round(cy * fh - h / 2.0)) & ~1
+            x0 = max(0, min(fw - w, x0))
+            y0 = max(0, min(fh - h, y0))
+        else:
+            x0, y0, w, h = 0, 0, fw, fh
+        if w < 16 or h < 16:
+            return None
+        try:
+            planes = vf.planes
+            yp = planes[0]
+            Y = np.frombuffer(yp, dtype=np.uint8).reshape(yp.height, yp.line_size)[:, :fw]
+            cw, ch = w // 2, h // 2
+            cx0, cy0 = x0 // 2, y0 // 2
+            yuv = np.empty((h * 3 // 2, w), dtype=np.uint8)
+            yuv[:h] = Y[y0:y0 + h, x0:x0 + w]
+            flat = yuv.reshape(-1)
+            for idx, base in ((1, h * w), (2, h * w + ch * cw)):
+                p = planes[idx]
+                uv = np.frombuffer(p, dtype=np.uint8).reshape(p.height, p.line_size)[:, :fw // 2]
+                flat[base:base + ch * cw].reshape(ch, cw)[:] = uv[cy0:cy0 + ch, cx0:cx0 + cw]
+            bgr = cv2.cvtColor(yuv, cv2.COLOR_YUV2BGR_I420)
+        except Exception as exc:
+            self._stat_far_err += 1
+            self._stat_far_err_msg = f"远景裁图失败: {type(exc).__name__}: {exc}"[:200]
+            return None
+        return np.ascontiguousarray(bgr), (x0, y0)
+
+    @staticmethod
+    def _far_overlap(a: list, b: list) -> float:
+        ax, ay, aw, ah = a
+        bx, by, bw, bh = b
+        ix1, iy1 = max(ax, bx), max(ay, by)
+        ix2, iy2 = min(ax + aw, bx + bw), min(ay + ah, by + bh)
+        inter = max(0.0, ix2 - ix1) * max(0.0, iy2 - iy1)
+        if inter <= 0:
+            return 0.0
+        union = aw * ah + bw * bh - inter
+        return inter / union if union > 0 else 0.0
+
+    def _far_detect_once(self, detector, base: list[dict], ts: float) -> list[dict]:
+        """到点就跑一次远景模型；返回去重后并入本帧检测结果的远景框（源帧坐标）。"""
+        cfg = self._far_cfg
+        if cfg is None:
+            return []
+        now = time.time()
+        self._far_next = now + float(cfg.get("interval") or 1.0)
+        res = self._far_crop(cfg, ts)
+        if res is None:
+            return []
+        crop, offset = res
+        try:
+            dets = detector.detect_far(
+                crop, offset, self.conf, edge_guard=(cfg.get("mode") == "roi"))
+        except Exception as exc:
+            self._stat_far_err += 1
+            self._stat_far_err_msg = f"{type(exc).__name__}: {exc}"[:200]
+            if self._stat_far_err <= 3:
+                log.warning("远景检测失败: %s", exc)
+            return []
+        self._stat_far_pass += 1
+        if dets and base:
+            kept = []
+            for d in dets:
+                dup = False
+                for b in base:
+                    if b.get("cls") != d.get("cls") and not (
+                            b.get("cls") in _VEHICLE_LIKE and d.get("cls") in _VEHICLE_LIKE):
+                        continue
+                    if self._far_overlap(b["bbox"], d["bbox"]) >= 0.35:
+                        dup = True
+                        break
+                if not dup:
+                    kept.append(d)
+            dets = kept
+        self._stat_far_det += len(dets)
+        return dets
 
     def _adapt_ocr_gap(self) -> None:
         """按实测负载微调 OCR 间隔：算力吃紧时少让 OCR 抢 NPU，空闲时再放开。
@@ -651,6 +973,9 @@ class RelayPipeline(threading.Thread):
                     log.warning("低分辨率检测流异常，回退主码流解码: %s", exc)
             if self.stop_event.is_set():
                 return
+            # 检测流换了（低清流不可用）：原生引擎按流尺寸做的映射已不适用，释放后按主码流重建
+            self._release_fastdet()
+            self._fast_failed = False
             self._dual_active = False
             self._need_key = True
             self._dec_mode = ""
@@ -682,8 +1007,20 @@ class RelayPipeline(threading.Thread):
             else:
                 mode = "avcc" if extra[:1] == b"\x01" else "annexb"
                 head = _annexb_from_avcc(extra) if mode == "avcc" else b""
-            ctx, hw_active = self._create_decoder(name, head)
-            self._dec_mode = "rkmpp-lowres" if hw_active else "soft-lowres"
+            # 先试建原生零拷贝引擎：成功则由它独占这路 H.264 硬解（同一路再开第二个
+            # PyAV/MPP 解码会话会争用 VPU，实测原生推理会拿不到有效帧）
+            if self._fast_cfg is not None:
+                try:
+                    self._fast_init(self._detector, name, int(cc.width or 0), int(cc.height or 0))
+                except Exception as exc:
+                    log.debug("原生检测管线初始化跳过: %s", exc)
+            ctx = None
+            hw_active = False
+            if self._fast is None:
+                ctx, hw_active = self._create_decoder(name, head)
+                self._dec_mode = "rkmpp-lowres" if hw_active else "soft-lowres"
+            else:
+                self._dec_mode = "native-lowres"
             log.info("检测解码器就绪: 低分辨率流 %s %dx%d（%s）", name, cc.width, cc.height,
                      self._dec_mode)
             # 等显示时间轴基准就绪（主码流首个带 PTS 的包到达后写入）
@@ -725,6 +1062,14 @@ class RelayPipeline(threading.Thread):
                     payload = self._avcc_to_annexb(data)
                     if key and head:
                         payload = head + payload
+                eng = self._fast
+                if eng is not None:
+                    try:
+                        if eng.push_frame(payload, int(round(ts * 1000.0)), key) == 0:
+                            self._stat_frames += 1
+                    except Exception:
+                        pass
+                    continue
                 p = av.Packet(payload)
                 if pts_sec is not None:
                     try:
@@ -760,6 +1105,11 @@ class RelayPipeline(threading.Thread):
         for frame in frames:
             with self._frame_lock:
                 self._last_frame = frame
+            if self._fast is not None:
+                # 原生管线自己解码/缩放/推理，这里只保留原始帧供车牌 OCR 与远景 ROI 使用
+                with self._frame_lock:
+                    self._detect_av = (packet_ts, frame)
+                continue
             # 低清检测流（≤1080p）缩放只要 ~5ms，检测忙时也照常缩放：这样检测一完成
             # 就能立刻拿到最新帧，不必等下一个码流帧（16ms 后）才被唤醒，帧率不再被
             # 码流帧间隔砍半（60fps 流原先只能跑 30fps）。高分辨率主码流缩放开销太大，
@@ -802,9 +1152,19 @@ class RelayPipeline(threading.Thread):
             packet = None
             frames = []
             try:
-                if ctx is None:
-                    ctx, hw_active = self._create_decoder()
-                    self._dec_mode = "rkmpp" if hw_active else "soft"
+                if ctx is None and self._fast is None:
+                    # 先试原生零拷贝引擎（独占 MPP 硬解）；失败再创建 PyAV 解码器
+                    if self._fast_cfg is not None and not self._fast_failed:
+                        try:
+                            self._fast_init(self._detector, self._codec_name or "",
+                                            int(self._src_w or 0), int(self._src_h or 0))
+                        except Exception as exc:
+                            log.debug("原生检测管线初始化跳过: %s", exc)
+                    if self._fast is None:
+                        ctx, hw_active = self._create_decoder()
+                        self._dec_mode = "rkmpp" if hw_active else "soft"
+                    else:
+                        self._dec_mode = "native"
                     if not self._dec_logged:
                         self._dec_logged = True
                         log.info("检测解码器就绪: %s（%s）", self._codec_name or self._cfg.get("codec"),
@@ -815,6 +1175,14 @@ class RelayPipeline(threading.Thread):
                     payload = self._avcc_to_annexb(data)
                     if key and self._annexb_head:
                         payload = self._annexb_head + payload
+                eng = self._fast
+                if eng is not None:
+                    try:
+                        if eng.push_frame(payload, int(round(ts * 1000.0)), key) == 0:
+                            self._stat_frames += 1
+                    except Exception:
+                        pass
+                    continue
                 t0 = time.perf_counter()
                 packet = av.Packet(payload)
                 if pts_sec is not None:
@@ -896,17 +1264,48 @@ class RelayPipeline(threading.Thread):
             radar_mod.make_track_provider(tracker, lambda: detector.last_weak))
         last_ts = 0.0
         fps = 0.0
-        prev = time.time()
+        fps_window = WindowFps(1.0)
         _calls = 0
         while not self.stop_event.is_set():
             t_wait = time.perf_counter()
-            with self._cond:
-                if self._latest is None:
-                    self._cond.wait(0.2)
+            fast = self._fast
+            frame = None
+            det_w = det_h = 0
+            cost_ms = 0.0
+            if fast is not None:
+                # 原生零拷贝管线（MPP 解码→RGA→RKNN 双缓冲→C++ 后处理）直接取结果
+                get_res = None
+                try:
+                    get_res = fast.get_latest_boxes(50)
+                except Exception as exc:
+                    if self._stat_det_err <= 3:
+                        log.warning("原生检测等待结果异常: %s", exc)
+                if self.stop_event.is_set():
+                    break
+                _timer_detect.add("等帧", time.perf_counter() - t_wait)
+                if get_res is None:
+                    new_fps = fps_window.poll()
+                    if new_fps != fps:
+                        fps = new_fps
+                        state.set_status(detect_fps=round(fps, 1), fps=round(fps, 1))
                     continue
-                ts, frame = self._latest
-                self._latest = None
-            _timer_detect.add("等帧", time.perf_counter() - t_wait)
+                ts = get_res.pts_ms / 1000.0
+                boxes = get_res.boxes
+                det_w = int(get_res.src_w or self._fast_w)
+                det_h = int(get_res.src_h or self._fast_h)
+            else:
+                with self._cond:
+                    if self._latest is None:
+                        self._cond.wait(0.2)
+                        new_fps = fps_window.poll()
+                        if new_fps != fps:
+                            fps = new_fps
+                            state.set_status(detect_fps=round(fps, 1), fps=round(fps, 1))
+                        continue
+                    ts, frame = self._latest
+                    self._latest = None
+                _timer_detect.add("等帧", time.perf_counter() - t_wait)
+                det_h, det_w = frame.shape[:2]
             if ts == last_ts:
                 continue
             last_ts = ts
@@ -917,20 +1316,41 @@ class RelayPipeline(threading.Thread):
             try:
                 t0 = time.perf_counter()
                 self._detect_stage = "detect"
-                detections = detector.detect(frame, conf=self.conf)
+                if fast is not None:
+                    # C++ 后处理已经完成阈值粗筛/反量化/NMS，这里只做项目级过滤与弱检出归类
+                    st = fast.stats()
+                    cost_ms = float(st.get("run_ms") or 0.0) + float(st.get("post_ms") or 0.0)
+                    preds = [(int(b.cls_id), float(b.score), (b.x1, b.y1, b.x2, b.y2))
+                             for b in boxes]
+                    detections = detector.format_edge_preds(preds, det_w, det_h, self.conf,
+                                                            cost_ms=cost_ms)
+                else:
+                    detections = detector.detect(frame, conf=self.conf)
+                    cost_ms = (time.perf_counter() - t0) * 1000.0
                 _timer_detect.add("YOLO检测", time.perf_counter() - t0)
+                self._detect_stage = "far"
+                # 远景补检（ROI 裁切 / 大模型定期）：每 interval 秒在原始检测帧上跑一次，
+                # 补上小输入模型看不清的远处小目标，结果并入同一帧的检测列表统一跟踪
+                if self._far_cfg is not None and time.time() >= self._far_next:
+                    t_far = time.perf_counter()
+                    fdets = self._far_detect_once(detector, detections, ts)
+                    if fdets:
+                        detections = detections + fdets
+                    _timer_detect.add("远景检测", time.perf_counter() - t_far)
                 self._detect_stage = "track"
                 weak = detector.last_weak
                 try:
-                    cloud_sync.report_detections(frame, detections, weak)
+                    if frame is not None:
+                        cloud_sync.report_detections(frame, detections, weak)
                 except Exception:
                     pass
                 _calls += 1
                 if _calls == 1:
-                    log.info("检测首帧 %s 设备 %s 耗时 %.0fms", frame.shape,
-                             detector.device, (time.perf_counter() - t0) * 1000)
-                scale_x = self._src_w / frame.shape[1]
-                scale_y = self._src_h / frame.shape[0]
+                    log.info("检测首帧 %dx%d 设备 %s 耗时 %.0fms%s", det_w, det_h,
+                             detector.device, cost_ms,
+                             "（原生零拷贝管线）" if fast is not None else "")
+                scale_x = self._src_w / max(1, det_w)
+                scale_y = self._src_h / max(1, det_h)
                 for det in detections:
                     x, y, w, h = det["bbox"]
                     det["bbox"] = [x * scale_x, y * scale_y, w * scale_x, h * scale_y]
@@ -954,11 +1374,9 @@ class RelayPipeline(threading.Thread):
                     self._queue_ocr(tracker, ts)
                 _timer_detect.add("跟踪+排队", time.perf_counter() - t0)
 
-                dt = now - prev
-                prev = now
-                if dt > 0:
-                    inst = 1.0 / dt
-                    fps = inst if fps == 0 else fps * 0.85 + inst * 0.15
+                # 真实窗口帧率：窗口内完成检测的帧数 / 窗口真实时长，
+                # 不再用 1/dt EWMA（结果脉冲式到达会把瞬时帧率放大到上百）
+                fps = fps_window.tick()
 
                 t0 = time.perf_counter()
                 # active_only：只留正在跟踪的目标。失活的老轨迹（age 到几秒、框凝固）
@@ -970,6 +1388,7 @@ class RelayPipeline(threading.Thread):
                 _timer_detect.add("快照推送", time.perf_counter() - t0)
                 state.set_status(fps=round(fps, 1), detect_fps=round(fps, 1),
                                  elapsed=round(now - self._start_ts, 1))
+                self._stat_det_loops += 1
                 self._detect_stage = "done"
             except Exception as exc:
                 # 检测线程不能因单帧异常退出（否则后面全是 0 FPS），记录后继续下一帧
@@ -1041,12 +1460,15 @@ class RelayPipeline(threading.Thread):
             return
         # 优先近车（车身大、车牌更可能读得出），减少无效 OCR 占用 NPU
         pending.sort(key=lambda t: t.bbox[2], reverse=True)
-        with self._frame_lock:
-            vf = None
-            if self._detect_av is not None and self._detect_av[0] == ts:
-                vf = self._detect_av[1]
-            if vf is None:
-                vf = self._last_frame
+        if self._fast is not None:
+            vf = self._fast_frame(40)
+        else:
+            with self._frame_lock:
+                vf = None
+                if self._detect_av is not None and self._detect_av[0] == ts:
+                    vf = self._detect_av[1]
+                if vf is None:
+                    vf = self._last_frame
         if vf is None:
             return
         # 硬解帧（is_hw_owned）留在设备内存、没有可读的 planes：先下载转成 yuv420p，

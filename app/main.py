@@ -34,6 +34,10 @@ from .ocr import PLATE_RE
 from .pipeline import Pipeline, get_detector, is_image_path
 from .state import state
 
+# RKRNN 运行时的输出尺寸对齐告警（如 160 输入 [84,525]）每帧刷一条，日志会被刷爆；
+# 默认只保留错误级日志，需要排查 NPU 细节时用 RKNN_LOG_LEVEL=3 覆盖
+os.environ.setdefault("RKNN_LOG_LEVEL", "1")
+
 logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(name)s: %(message)s")
 log = logging.getLogger("cctv-radar")
 
@@ -66,6 +70,9 @@ _pipeline: Pipeline | None = None
 _pipeline_lock = threading.Lock()
 _direct: direct_mod.DirectServer | None = None
 HTTPS_PORT = 0
+# 最近一次启动参数：切换检测模型输入后按原参数自动重启管线
+_last_start_args: dict | None = None
+_det_input_lock = threading.Lock()
 
 
 class StartRequest(BaseModel):
@@ -75,6 +82,10 @@ class StartRequest(BaseModel):
     quality: str = "auto"  # auto（最高画质）| 4k | 1440p | 1080p | 720p | 480p
     passthrough: bool = False  # RTSP 直通：浏览器播原画，前端叠框
     codec: str = "h264"  # h264（GPU 中继 + 前端叠框）| jpeg（服务端画框）
+
+
+class DetInputRequest(BaseModel):
+    value: str = "auto"
 
 
 class CorrectRequest(BaseModel):
@@ -166,6 +177,7 @@ def index():
 
 @app.post("/api/start")
 def start(req: StartRequest):
+    global _last_start_args
     source = req.path.strip()
     if req.source_type == "camera":
         # 浏览器/手机摄像头：前端抓帧上传，后端只跑检测链路（本地预览 + 前端叠框）
@@ -174,6 +186,8 @@ def start(req: StartRequest):
             state.set_status(direct="", direct_mode="")
         conf = min(0.9, max(0.1, float(req.conf)))
         _start_pipeline("camera", "camera", conf, "1080p", direct=True)
+        _last_start_args = {"source": "camera", "source_type": "camera", "conf": conf,
+                            "quality": "1080p", "direct": True}
         state.set_status(source="camera", source_type="camera", title="")
         return {"ok": True, "source": "camera", "source_type": "camera", "codec": "jpeg"}
 
@@ -203,6 +217,8 @@ def start(req: StartRequest):
     if source_type == "rtsp" and req.passthrough:
         info = _start_direct(source)
         _start_pipeline(info.rtsp_url, "rtsp", conf, quality, direct=True)
+        _last_start_args = {"source": info.rtsp_url, "source_type": "rtsp", "conf": conf,
+                            "quality": quality, "direct": True}
         state.set_status(direct=info.whep_url, direct_mode=info.mode, source=source)
         return {
             "ok": True, "source": source, "source_type": "rtsp",
@@ -214,10 +230,12 @@ def start(req: StartRequest):
         state.set_status(direct="", direct_mode="")
 
     if source_type in ("rtsp", "web"):
-        _start_pipeline(source, source_type, conf, quality, codec=req.codec)
+        final_source = source
     else:
-        _start_pipeline(str(Path(source).resolve()), source_type, conf, quality,
-                        codec=req.codec)
+        final_source = str(Path(source).resolve())
+    _start_pipeline(final_source, source_type, conf, quality, codec=req.codec)
+    _last_start_args = {"source": final_source, "source_type": source_type, "conf": conf,
+                        "quality": quality, "codec": req.codec}
     return {"ok": True, "source": source, "source_type": source_type,
             "quality": quality, "codec": req.codec}
 
@@ -236,8 +254,12 @@ async def upload(file: UploadFile = File(...), quality: str = Form("auto"),
         while chunk := await file.read(1024 * 1024):
             f.write(chunk)
 
+    global _last_start_args
     source_type = "image" if is_image_path(str(dest)) else "file"
-    _start_pipeline(str(dest), source_type, 0.42, _normalize_quality(quality), codec=codec)
+    q = _normalize_quality(quality)
+    _start_pipeline(str(dest), source_type, 0.42, q, codec=codec)
+    _last_start_args = {"source": str(dest), "source_type": source_type, "conf": 0.42,
+                        "quality": q, "codec": codec}
     return {"ok": True, "source": str(dest), "source_type": source_type}
 
 
@@ -287,6 +309,7 @@ def _model_status() -> dict:
             "det_model_sha": getattr(det, "weight_sha", ""),
             "det_model_date": det_date,
             "det_device": getattr(det, "device_label", ""),
+            "det_imgsz": int(getattr(det, "imgsz", 0) or 0),
         }
     else:
         from . import detector as det_mod
@@ -392,6 +415,10 @@ def status():
             st["det_pred_count"] = getattr(det_obj, "last_pred_count", 0)
             st["det_keep_count"] = getattr(det_obj, "last_keep_count", 0)
             st["det_last_error"] = getattr(det_obj, "last_error", "") or ""
+            try:
+                st["far"] = det_obj.far_info()
+            except Exception:
+                st["far"] = {}
     except Exception:
         pass
     try:
@@ -412,6 +439,12 @@ def status():
                 "detect_stage": p._detect_stage,
                 "detect_busy": bool(getattr(p, "_detect_busy", False)),
                 "decoder": p._dec_mode,
+                "far_pass": getattr(p, "_stat_far_pass", 0),
+                "far_det": getattr(p, "_stat_far_det", 0),
+                "det_loops": getattr(p, "_stat_det_loops", 0),
+                "far_err": getattr(p, "_stat_far_err", 0),
+                "far_err_msg": getattr(p, "_stat_far_err_msg", ""),
+                "fast": p.fast_info() if hasattr(p, "fast_info") else {},
                 "decode_thread": bool(p._decode_thread and p._decode_thread.is_alive()),
                 "detect_thread": bool(p._detect_thread and p._detect_thread.is_alive()),
             }
@@ -594,6 +627,99 @@ def cloud_update(kind: str | None = None):
     if kind not in (None, "", *_UPDATE_KINDS):
         raise HTTPException(400, f"未知模型类型: {kind}")
     return cloud_sync.update_model_now(kind or None)
+
+
+@app.get("/api/detect/inputs")
+def detect_inputs():
+    """当前设备可选的检测模型输入（桌面动态 imgsz / 云端各输入尺寸模型版本）。"""
+    try:
+        detector = get_detector()
+    except Exception as exc:
+        raise HTTPException(503, f"检测模型尚未就绪: {exc}") from exc
+    from . import det_input, det_stream
+    info = det_input.info(detector)
+    try:
+        info["stream"] = det_stream.info()
+    except Exception:
+        pass
+    return info
+
+
+@app.get("/api/detect/stream")
+def detect_stream_get():
+    """当前检测流参数（检测流画质档位 / 是否双流）与可选项。"""
+    from . import det_stream
+    return det_stream.info()
+
+
+@app.post("/api/detect/stream")
+def detect_stream_set(req: DetInputRequest):
+    """切换检测流参数；运行中的管线按原启动参数重启后生效。"""
+    from . import det_stream
+    value = str(req.value or "auto").strip().lower()
+    with _det_input_lock:
+        cur = det_stream.info()
+        if str(cur.get("value") or "") == value:
+            return {"ok": True, "noop": True, "stream": cur}
+        try:
+            info = det_stream.apply(value)
+        except Exception as exc:
+            raise HTTPException(400, f"切换失败：{exc}") from exc
+        with _pipeline_lock:
+            was_running = bool(_pipeline is not None and _pipeline.is_alive())
+        if was_running:
+            with _pipeline_lock:
+                if _pipeline is not None and _pipeline.is_alive():
+                    _pipeline.stop()
+                    _pipeline.join(timeout=10)
+            if _last_start_args:
+                try:
+                    _start_pipeline(**_last_start_args)
+                except Exception as exc:
+                    log.warning("切换检测流参数后重启管线失败: %s", exc)
+    return {"ok": True, "stream": info}
+
+
+@app.post("/api/detect/input")
+def detect_input_switch(req: DetInputRequest):
+    """切换检测模型输入；边缘设备会下载对应模型并热重载，运行中的管线会自动重启。"""
+    try:
+        detector = get_detector()
+    except Exception as exc:
+        raise HTTPException(503, f"检测模型尚未就绪: {exc}") from exc
+    from . import det_input
+    value = str(req.value or "auto").strip()
+    with _det_input_lock:
+        if det_input.current_value(detector) == value:
+            return {"ok": True, "result": {"noop": True}, "input": det_input.info(detector)}
+        edge_kind = str(getattr(detector, "_edge_kind", "") or "")
+        with _pipeline_lock:
+            was_running = bool(_pipeline is not None and _pipeline.is_alive())
+        # 只有瑞芯微原生管线把模型加载在 C++ 引擎里，换模型后需要重建管线；
+        # 桌面 PyTorch / ONNX 直接改 detector 即可热生效
+        needs_restart = was_running and edge_kind == "rknn"
+        if needs_restart:
+            with _pipeline_lock:
+                if _pipeline is not None and _pipeline.is_alive():
+                    _pipeline.stop()
+                    _pipeline.join(timeout=10)
+        result: dict | None = None
+        err_text = ""
+        try:
+            result = det_input.apply(detector, value)
+        except Exception as exc:
+            err_text = str(exc)
+            log.warning("切换检测模型输入失败: %s", exc)
+        finally:
+            if needs_restart and _last_start_args:
+                try:
+                    _start_pipeline(**_last_start_args)
+                except Exception as exc:
+                    log.warning("切换检测输入后重启管线失败: %s", exc)
+        if err_text:
+            raise HTTPException(400, f"切换失败：{err_text}")
+    info = det_input.info(detector)
+    return {"ok": True, "result": result or {}, "input": info}
 
 
 def _make_waiter() -> tuple[asyncio.Event, object]:

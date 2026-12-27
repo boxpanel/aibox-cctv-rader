@@ -150,6 +150,22 @@ def status() -> dict:
         out["accelerator"] = info["accelerator"]
     except Exception:
         pass
+    try:
+        # 用户在页面固定了检测模型输入版本时，状态显示固定版本而不是云端最新
+        from . import det_input
+        pin = det_input.cloud_pin()
+        if pin:
+            out["det_model_version"] = pin.get("version") or out.get("det_model_version") or ""
+            out["det_model_sha"] = pin.get("sha256") or out.get("det_model_sha") or ""
+            if pin.get("saved_at"):
+                try:
+                    out["det_model_date"] = time.strftime(
+                        "%Y-%m-%d", time.localtime(float(pin["saved_at"])))
+                except Exception:
+                    pass
+            out["det_update_available"] = False
+    except Exception:
+        pass
     return out
 
 
@@ -841,6 +857,14 @@ def fetch_det_onnx(dest: Path | str | None = None) -> bool:
 def _peek_model(kind: str, local: Path, update_key: str, date_key: str,
                 target: dict | None = None) -> bool:
     """只查询云端最新模型是否比本地新，不下载。"""
+    if kind == "det":
+        try:
+            from . import det_input
+            if det_input.cloud_pin():
+                _set_status(**{update_key: False})
+                return False
+        except Exception:
+            pass
     try:
         model = _fetch_latest(kind, target)
         if not model:
@@ -902,6 +926,22 @@ def _sync_model(kind: str, local: Path, reload_fn, keys: tuple[str, str, str, st
     target = target or {}
     backend = str(target.get("backend") or "torch")
     is_edge = backend in ("rknn", "onnx")
+    if kind == "det":
+        try:
+            from . import det_input
+            pin = det_input.cloud_pin()
+        except Exception:
+            pin = None
+        if pin:
+            # 页面固定了检测模型输入版本：不被云端 active 最新版覆盖，文件缺失时才补拉
+            if not Path(local).exists():
+                try:
+                    det_input.ensure_pinned(Path(local))
+                except Exception as exc:
+                    _set_status(**{err_key: f"固定模型输入重新下载失败: {exc}"[:200]})
+            _set_status(**{ver_key: pin.get("version") or "", sha_key: pin.get("sha256") or "",
+                           upd_key: False, err_key: ""})
+            return
     try:
         model = _fetch_latest(kind, target or None)
         if not model:

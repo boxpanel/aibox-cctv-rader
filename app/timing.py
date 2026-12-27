@@ -9,6 +9,46 @@ import time
 log = logging.getLogger(__name__)
 
 
+class WindowFps:
+    """真实时间窗口帧率：统计窗口内完成的帧数，按窗口真实经过时间折算。
+
+    与 1/dt 的 EWMA 不同，检测结果脉冲式到达（多个结果被同一时刻连续消费）时
+    不会被放大成瞬时高帧率；长时间没有新帧时 poll() 会把显示值归零。
+    """
+
+    def __init__(self, window: float = 1.0):
+        self.window = max(0.2, float(window))
+        self._start = time.perf_counter()
+        self._count = 0
+        self.value = 0.0
+
+    def reset(self) -> None:
+        self._start = time.perf_counter()
+        self._count = 0
+        self.value = 0.0
+
+    def tick(self) -> float:
+        """记录完成一帧，返回当前窗口帧率（跨过窗口边界时刷新）。"""
+        now = time.perf_counter()
+        self._count += 1
+        elapsed = now - self._start
+        if elapsed >= self.window:
+            self.value = self._count / elapsed
+            self._start = now
+            self._count = 0
+        return self.value
+
+    def poll(self) -> float:
+        """不记录帧，仅检查窗口：窗口内没有完成帧则归零。"""
+        now = time.perf_counter()
+        elapsed = now - self._start
+        if elapsed >= self.window:
+            self.value = (self._count / elapsed) if self._count else 0.0
+            self._start = now
+            self._count = 0
+        return self.value
+
+
 class SegmentTimer:
     """线程安全的分段计时器：add() 累计耗时，每 interval 秒输出一次均值。"""
 

@@ -100,6 +100,27 @@ if ! command -v python3 &>/dev/null; then
 fi
 echo "[1/6] Python: $(python3 --version)（架构 $(uname -m)）"
 
+# ---------- 1.5 硬件探测与设备档位选择 ----------
+# 复用 app/hardware.py 的能力探测：识别瑞芯微 NPU / Jetson / NVIDIA / AMD / Intel / 纯 CPU，
+# 选择对应 profile 与依赖安装方案；安装完依赖后还会再探测一次写入 .cctv_profile。
+echo "[硬件探测] 自动识别设备硬件并选择对应档位…"
+HW_EVAL="$(python3 "$SCRIPT_DIR/tools/probe_hardware.py" --shell 2>/dev/null || true)"
+if [ -n "$HW_EVAL" ]; then eval "$HW_EVAL"; fi
+: "${HW_DEVICE_KIND:=cpu}" "${HW_PROFILE:=cpu}" "${HW_BACKEND:=cpu}" "${HW_DECODE:=soft}"
+: "${HW_SOC:=}" "${HW_ARCH:=$(uname -m)}" "${HW_MEM_MB:=0}" "${HW_NPU_CORES:=0}"
+: "${HW_GPU_VENDOR:=}" "${HW_GPU_NAME:=}" "${HW_GPU_VRAM_MB:=0}"
+: "${HW_IS_ROCKCHIP:=0}" "${HW_IS_JETSON:=0}"
+echo "  设备类型: ${HW_DEVICE_KIND} | SoC: ${HW_SOC:-无} | 架构: ${HW_ARCH} | 内存: ${HW_MEM_MB}MB"
+if [ -n "${HW_GPU_NAME:-}" ]; then
+  echo "  GPU: ${HW_GPU_NAME}（${HW_GPU_VENDOR:-未知}，显存 ${HW_GPU_VRAM_MB}MB）"
+fi
+if [ "$HW_IS_ROCKCHIP" = "1" ]; then
+  echo "  NPU: 瑞芯微 ${HW_SOC:-unknown}（${HW_NPU_CORES:-1} 核）"
+elif [ "$HW_IS_JETSON" = "1" ]; then
+  echo "  NPU/GPU: NVIDIA Jetson（CUDA/TensorRT）"
+fi
+echo "  → 选定档位: profile=${HW_PROFILE} backend=${HW_BACKEND} decode=${HW_DECODE}"
+
 # ---------- 2. 安装系统级依赖 ----------
 # apt 包名在不同 Ubuntu 版本有差异（如 24.04 为 libglib2.0-0t64），
 # 安装前逐个检查是否有安装候选，不可用的包自动跳过，避免整体安装失败。
@@ -116,6 +137,11 @@ install_apt_pkgs() {
     $SUDO apt-get install -y "${pkgs[@]}"
   fi
 }
+EXTRA_DEV_PKGS=()
+if [ "${HW_IS_ROCKCHIP:-0}" = "1" ]; then
+  # 编译原生零拷贝检测扩展（MPP+RGA+RKNN）需要 C++ 工具链
+  EXTRA_DEV_PKGS=(g++ make)
+fi
 if [ "$NO_SUDO" = "0" ] && { [ "$(id -u)" -eq 0 ] || [ -n "$SUDO" ]; }; then
   if command -v apt-get &>/dev/null; then
     echo "[2/6] 安装系统依赖（apt）…"
@@ -123,13 +149,16 @@ if [ "$NO_SUDO" = "0" ] && { [ "$(id -u)" -eq 0 ] || [ -n "$SUDO" ]; }; then
     install_apt_pkgs \
       python3-dev python3-pip python3-venv \
       libglib2.0-0 libglib2.0-0t64 libsm6 libgl1 libxext6 libxrender1 \
-      zlib1g curl wget git
+      zlib1g curl wget git \
+      "${EXTRA_DEV_PKGS[@]}"
   elif command -v dnf &>/dev/null; then
     echo "[2/6] 安装系统依赖（dnf）…"
+    DNF_EXTRA=""
+    if [ "${HW_IS_ROCKCHIP:-0}" = "1" ]; then DNF_EXTRA="gcc-c++ make"; fi
     $SUDO dnf install -y \
       python3-devel python3-pip \
       glib2-devel libSM libXext libXrender mesa-libGL \
-      zlib-devel curl wget git
+      zlib-devel curl wget git $DNF_EXTRA
   else
     echo "[2/6][警告] 未识别的包管理器，请手动安装系统依赖"
   fi
@@ -159,15 +188,17 @@ if ! "$VENV_PY" -m pip --version >/dev/null 2>&1; then
 fi
 "$VENV_PY" -m pip install --upgrade pip
 
-# 识别瑞芯微平台（RK3568/RK3588 等）：板端用 RKNN NPU 推理，不安装 torch/easyocr 等大依赖
-IS_ROCKCHIP=0
-COMPAT_STR=""
-if [ -r /proc/device-tree/compatible ]; then
-  COMPAT_STR="$(tr '\0' ' ' < /proc/device-tree/compatible 2>/dev/null || true)"
+# 识别瑞芯微平台（RK3566/RK3568/RK3576/RK3588 等）：板端用 RKNN NPU 推理，不安装 torch/easyocr 等大依赖
+IS_ROCKCHIP="${HW_IS_ROCKCHIP:-0}"
+if [ "$IS_ROCKCHIP" != "1" ]; then
+  COMPAT_STR=""
+  if [ -r /proc/device-tree/compatible ]; then
+    COMPAT_STR="$(tr '\0' ' ' < /proc/device-tree/compatible 2>/dev/null || true)"
+  fi
+  case "${COMPAT_STR} $(uname -m)" in
+    *rk356*|*rk357*|*rk358*|*rockchip*) IS_ROCKCHIP=1 ;;
+  esac
 fi
-case "${COMPAT_STR} $(uname -m)" in
-  *rk356*|*rk358*|*rockchip*) IS_ROCKCHIP=1 ;;
-esac
 if [ "$IS_ROCKCHIP" = "1" ]; then
   echo "  检测到瑞芯微平台（$(uname -m)），安装板端精简依赖（RKNN 推理）…"
   "$VENV_PY" -m pip install \
@@ -183,10 +214,49 @@ if [ "$IS_ROCKCHIP" = "1" ]; then
   if [ "$SKIP_RKNN" = "0" ]; then
     "$VENV_PY" -m pip install "rknn-toolkit-lite2>=2.3.0" \
       || echo "  [警告] rknn-toolkit-lite2 安装失败，请按板端文档手动安装（否则无法使用 NPU 推理）"
+    "$VENV_PY" -m pip install "pybind11>=2.11" \
+      || echo "  [提示] pybind11 安装失败，稍后将跳过 rk_fast_det.so 编译（回退 ctypes/libfastdet.so）"
+    if [ -f "$SCRIPT_DIR/tools/build_fastdet.sh" ]; then
+      echo "  编译原生零拷贝检测扩展（MPP+RGA+RKNN，pybind11）…"
+      if bash "$SCRIPT_DIR/tools/build_fastdet.sh"; then
+        echo "  → 原生扩展编译完成：app/native/rk_fast_det.so / libfastdet.so"
+      else
+        echo "  [提示] 原生扩展编译失败（缺少 librknnrt/librga/MPP 头文件或工具链），将回退 Python 路径"
+      fi
+    fi
   fi
 else
   "$VENV_PY" -m pip install -r requirements.txt \
     || { echo "[错误] 安装 Python 依赖失败，请检查网络后重试"; exit 1; }
+  # Jetson / NVIDIA / AMD / Intel / CPU：补充对应加速运行时提示（不强制安装，避免污染已有 JetPack/CUDA 环境）
+  case "${HW_DEVICE_KIND:-cpu}" in
+    jetson)
+      echo "  [提示] Jetson 建议使用 JetPack 自带 CUDA/TensorRT 版 PyTorch（如已安装可忽略）；"
+      echo "         当前档位 ${HW_PROFILE}，推理路径 ${HW_DECODE}" ;;
+    desktop_nvidia)
+      echo "  [提示] 如需 GPU 加速，可安装 CUDA 版 PyTorch："
+      echo "         $VENV_PY -m pip install torch torchvision --index-url https://download.pytorch.org/whl/cu130" ;;
+    desktop_intel)
+      "$VENV_PY" -m pip install "openvino>=2024.0" >/dev/null 2>&1 \
+        && echo "  → 已安装 OpenVINO（Intel GPU/CPU 加速）" \
+        || echo "  [提示] OpenVINO 安装失败，将使用 ONNX Runtime 可用执行提供者" ;;
+    desktop_amd)
+      echo "  [提示] AMD GPU 将优先使用 ROCm（如已装 torch+ROCm）或 ONNXRuntime 可用提供者" ;;
+    *)
+      "$VENV_PY" -m pip install "openvino>=2024.0" >/dev/null 2>&1 \
+        && echo "  → 已安装 OpenVINO（CPU 加速）" \
+        || true ;;
+  esac
+fi
+
+# 安装完依赖后重新探测（此时能看到 torch/CUDA、ONNXRuntime EP、OpenVINO），
+# 写入设备档位配置供 start.sh / 运行时路由读取
+echo "[硬件探测] 写入设备档位配置（.cctv_profile / .cctv_hardware.json）…"
+if [ -x "$VENV_PY" ] && [ -f "$SCRIPT_DIR/tools/probe_hardware.py" ]; then
+  "$VENV_PY" "$SCRIPT_DIR/tools/probe_hardware.py" --write "$SCRIPT_DIR" >/dev/null 2>&1 || true
+  HW_EVAL2="$("$VENV_PY" "$SCRIPT_DIR/tools/probe_hardware.py" --shell 2>/dev/null || true)"
+  if [ -n "$HW_EVAL2" ]; then eval "$HW_EVAL2"; fi
+  echo "  → 最终档位: profile=${HW_PROFILE} backend=${HW_BACKEND} decode=${HW_DECODE}"
 fi
 
 # ---------- 4. 创建默认工作目录 ----------
@@ -276,20 +346,29 @@ else
 fi
 echo "---------------------------------------------------------------"
 
-# ---------- 6. GPU 检测（可选） ----------
-echo "[6/6] GPU 检测…"
-if [ "$IS_ROCKCHIP" = "1" ]; then
-  echo "  瑞芯微平台：使用 NPU（RKNN）推理，无需独立显卡"
-elif command -v nvidia-smi &>/dev/null && nvidia-smi &>/dev/null; then
-  echo "  检测到 NVIDIA GPU："
-  nvidia-smi --query-gpu=name,memory.total --format=csv,noheader 2>/dev/null | head -n 4 | sed 's/^/    /'
-  echo "  [提示] 如需 GPU 加速，可安装 CUDA 版 PyTorch："
-  echo "         $VENV_PY -m pip install torch torchvision --index-url https://download.pytorch.org/whl/cu130"
-elif command -v lspci &>/dev/null && lspci 2>/dev/null | grep -qi "nvidia"; then
-  echo "  检测到 NVIDIA 显卡但未安装驱动（将使用 CPU 推理）"
-else
-  echo "  未检测到可用的 NVIDIA GPU（将使用 CPU 推理）"
-fi
+# ---------- 6. 推理设备与加速确认 ----------
+echo "[6/6] 推理设备与加速确认…"
+case "${HW_DEVICE_KIND:-cpu}" in
+  rockchip_npu)
+    echo "  瑞芯微 NPU：${HW_SOC:-unknown}（${HW_NPU_CORES:-1} 核）→ profile=${HW_PROFILE}，解码/前处理 ${HW_DECODE}"
+    ;;
+  jetson)
+    echo "  NVIDIA Jetson：${HW_GPU_NAME:-Jetson} → profile=${HW_PROFILE}（CUDA/TensorRT 加速：${HW_DECODE}）"
+    ;;
+  desktop_nvidia)
+    echo "  NVIDIA GPU：${HW_GPU_NAME:-GPU}（${HW_GPU_VRAM_MB:-0}MB）→ profile=${HW_PROFILE}（${HW_DECODE}）"
+    echo "  [提示] 如需 PyTorch GPU 加速，可安装 CUDA 版："
+    echo "         $VENV_PY -m pip install torch torchvision --index-url https://download.pytorch.org/whl/cu130"
+    ;;
+  desktop_amd|desktop_intel|desktop_gpu)
+    echo "  GPU：${HW_GPU_NAME:-unknown}（${HW_GPU_VENDOR:-unknown}）→ profile=${HW_PROFILE}，路径 ${HW_DECODE}"
+    echo "  已启用的 ONNX Runtime 提供者: ${HW_PROVIDERS:-CPUExecutionProvider}"
+    ;;
+  *)
+    echo "  未检测到 GPU/NPU，使用 CPU 推理 → profile=${HW_PROFILE}（${HW_DECODE}）"
+    echo "  [提示] 可安装 OpenVINO 加速：$VENV_PY -m pip install openvino"
+    ;;
+esac
 
 # ---------- 配置开机自启（systemd） ----------
 # 服务器重启后自动启动服务；不使用 systemd 的环境可跳过（失败不影响当前启动）
@@ -397,6 +476,8 @@ echo "  手机摄像头: 手机打开 https://${SERVER_IP}:${WEB_PORT}/ ，自�
 echo "  登录账号:   无（未设置账号密码，打开页面即可使用）"
 echo ""
 echo "  仓库目录:   $SCRIPT_DIR"
+echo "  硬件档位:   profile=${HW_PROFILE} / backend=${HW_BACKEND} / ${HW_DECODE}"
+echo "  设备清单:   $SCRIPT_DIR/.cctv_hardware.json（重新探测可运行 python3 tools/probe_hardware.py --write）"
 echo "  启动服务:   cctv-radar"
 echo "  停止服务:   cctv-radar-stop"
 echo "  删除程序:   cctv-radar-uninstall"

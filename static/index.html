@@ -82,7 +82,10 @@
       <div class="section-title">运行状态</div>
       <div class="stats">
         <div class="stat"><span class="stat-value" id="statFps">0.0</span><span class="stat-label">渲染 FPS</span></div>
-        <div class="stat"><span class="stat-value" id="statRes">--</span><span class="stat-label">分辨率</span></div>
+        <div class="stat clickable" id="statResBox" role="button" tabindex="0" title="点击切换显示分辨率">
+          <span class="stat-value" id="statRes">--</span><span class="stat-label">分辨率</span>
+          <div class="quality-menu" id="qualityMenu" hidden></div>
+        </div>
         <div class="stat"><span class="stat-value" id="statTargets">0</span><span class="stat-label">目标</span></div>
         <div class="stat"><span class="stat-value" id="statPlates">0</span><span class="stat-label">车牌</span></div>
       </div>
@@ -108,14 +111,17 @@
         <div>硬盘：<span id="useDisk">--</span></div>
       </div>
 
-      <div class="section-title">画质</div>
-      <select class="text-input" id="qualitySelect">
-        <option value="auto" selected>自动 · 最高画质（推荐）</option>
-        <option value="1080p">1080p</option>
-        <option value="720p">720p 流畅（低负载）</option>
-        <option value="480p">480p 省流（最低负载）</option>
+      <div class="section-title">检测参数</div>
+      <label class="field-label" for="detStreamSelect">检测流参数：</label>
+      <select class="text-input" id="detStreamSelect" disabled>
+        <option value="auto">加载中…</option>
       </select>
-      <p class="hint">默认自动选择最高画质：在线视频高于 1080p 时自动走 VP9（4K/2K，RK3568 硬解），否则走 H.264；浏览器需支持 VP9 WebCodecs（新版 Chrome/Edge/Firefox）。板端负载高时可手动降到 1080p/720p。</p>
+      <p class="hint" id="detStreamHint">--</p>
+      <label class="field-label" for="detInputSelect">输入分辨率：</label>
+      <select class="text-input" id="detInputSelect" disabled>
+        <option value="auto">加载中…</option>
+      </select>
+      <p class="hint" id="detInputHint">模型输入分辨率：越大看越远、单帧耗时越高；NPU 设备切换时从云端下载对应模型并重载，PyTorch 设备直接切换推理尺寸。</p>
 
       <div class="section-title">图例</div>
       <div class="legend">
@@ -243,7 +249,7 @@
   </div>
 
   <div class="toast" id="toast"></div>
-  <script src="/static/app.js?v=69"></script>
+  <script src="/static/app.js?v=71"></script>
   <script src="/static/radar_adc.js?v=4"></script>
 </body>
 </html>
