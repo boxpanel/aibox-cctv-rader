@@ -746,6 +746,7 @@ function syncServerDet() {
     .finally(() => { srvDet.loading = false; });
 }
 
+let overlayDrawn = false;
 function overlayLoop() {
   requestAnimationFrame(overlayLoop);
   if ((!directActive && !relayActive && !cameraActive) || !videoEl.videoWidth) {
@@ -754,6 +755,7 @@ function overlayLoop() {
       overlayEl.classList.remove("on");
       overlayCtx.clearRect(0, 0, overlayEl.width, overlayEl.height);
     }
+    overlayDrawn = false;
     return;
   }
 
@@ -786,7 +788,6 @@ function overlayLoop() {
 
   const ctx = overlayCtx;
   ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
-  ctx.clearRect(0, 0, vr.width, vr.height);
 
   // 直通模式按墙上时钟回退；GPU 中继模式按当前解码帧的时间戳对齐；
   // 服务端画框（H.264 中继）模式下画面已经是服务端渲染帧，直接按这帧
@@ -808,7 +809,17 @@ function overlayLoop() {
   }
   let snap = relayActive ? pickRelay(wantTs) : pickAt(wantTs);
   if (!snap) snap = detHistory[detHistory.length - 1];
-  if (!snap) return;
+  const items = snap && Array.isArray(snap.targets) ? snap.targets : [];
+  // 没有可画的目标且上一帧也没画过框：跳过清屏/重绘。4K 画面下每帧清一次整块
+  // 叠框画布会白占观看端主线程，软件合成/远程桌面时会把上屏帧率拖低。
+  if (!items.length) {
+    if (overlayDrawn) {
+      ctx.clearRect(0, 0, vr.width, vr.height);
+      overlayDrawn = false;
+    }
+    return;
+  }
+  ctx.clearRect(0, 0, vr.width, vr.height);
 
   const sx = vr.width / videoEl.videoWidth;
   const sy = vr.height / videoEl.videoHeight;
@@ -824,7 +835,8 @@ function overlayLoop() {
   // 快照坐标——否则算出负 dt 把框往回拉，表现为一直落后车半拍。
   const clockDt = clockSnap && dtAll > 0 ? Math.min(dtAll, RELAY_INTERP_MAX) : 0;
 
-  for (const t of snap.targets) {
+  let drewAny = false;
+  for (const t of items) {
     // 旧的检测帧基准版本：seen 一直等于检测时刻的条目是已失活的历史轨迹
     if (relayActive && !clockSnap && typeof t.seen === "number" && typeof snap.ts === "number"
         && Math.abs(t.seen - snap.ts) > 0.05) continue;
@@ -856,6 +868,7 @@ function overlayLoop() {
     const radarOnly = !!t.radar_only;
     const color = radarOnly ? "#58e0ff"
       : t.cls === "person" ? CLR.person : isSign(t.cls) ? CLR.sign : CLR.vehicle;
+    drewAny = true;
 
     ctx.globalAlpha = alpha;
     ctx.strokeStyle = color;
@@ -912,6 +925,7 @@ function overlayLoop() {
     }
     ctx.globalAlpha = 1;
   }
+  overlayDrawn = drewAny;
 }
 requestAnimationFrame(overlayLoop);
 

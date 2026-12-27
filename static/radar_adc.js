@@ -24,7 +24,7 @@
 
   const ST = {
     canvas: null, ctx: null, view: null, hud: null, count: null,
-    fetching: false, lastFetch: 0, lastDraw: 0, lastAt: 0,
+    fetching: false, lastFetch: 0, lastDraw: 0, lastAt: 0, dirty: true,
     data: null, meta: null, targets: [],
     wave: null, range: null, rd: null,
     rdCanvas: null, rdCtx: null, rdImg: null, rdW: 0, rdH: 0, palette: null,
@@ -110,10 +110,14 @@
     if (ST.count) ST.count.textContent = String(ST.targets.length);
     buildRdImage();
     ST.lastAt = performance.now() / 1000;
+    ST.dirty = true;
   }
 
   function fetchAdc(now) {
-    if (ST.fetching || now - ST.lastFetch < 0.09) return;
+    // 雷达未启用时面板只是静态提示 + 1Hz 合成噪声：拉低到 1 秒一次，
+    // 否则会一直以 ~11 次/秒请求 + 30fps 重绘，白占观看端主线程（影响视频上屏帧率）
+    const off = !ST.data || ST.data.mode === "off";
+    if (ST.fetching || now - ST.lastFetch < (off ? 1.0 : 0.09)) return;
     ST.lastFetch = now;
     ST.fetching = true;
     fetch("/api/radar/adc", { cache: "no-store" })
@@ -436,12 +440,16 @@
 
   function loop() {
     requestAnimationFrame(loop);
-    if (!ST.canvas || !ST.view) return;
+    if (!ST.canvas || !ST.view || document.hidden) return;
     const rect = ST.view.getBoundingClientRect();
     if (rect.width < 30 || rect.height < 30) return;
     const now = performance.now() / 1000;
     fetchAdc(now);
+    // 雷达未启用且没有新数据时不必 30fps 重绘静态面板
+    const off = !ST.data || ST.data.mode === "off";
+    if (off && !ST.dirty) return;
     if (now - (ST.lastDraw || 0) < 0.033) return;
+    ST.dirty = false;
     ST.lastDraw = now;
     const dpr = Math.min(window.devicePixelRatio || 1, 2);
     ST._dpr = dpr;
