@@ -799,7 +799,17 @@ def _fetch_latest(kind: str, target: dict | None = None) -> dict | None:
     resp = _session().get(f"{CLOUD_URL}/api/label/models/latest", params=params,
                           headers=_headers(), timeout=10)
     resp.raise_for_status()
-    return (resp.json() or {}).get("model") or None
+    model = (resp.json() or {}).get("model") or None
+    # 服务端按量化精确筛选时，其它平台的同量化产物（如 rk3568 int8）会盖住当前平台的
+    # fp16 产物导致返回 null；此时降级按 fp16 再查一次，拿到当前平台可用的构建。
+    if model is None and params.get("quant") and params["quant"] != "fp16":
+        p2 = dict(params)
+        p2["quant"] = "fp16"
+        resp2 = _session().get(f"{CLOUD_URL}/api/label/models/latest", params=p2,
+                               headers=_headers(), timeout=10)
+        if resp2.ok:
+            model = (resp2.json() or {}).get("model") or None
+    return model
 
 
 def _download_det_onnx(dest: Path | str | None = None) -> dict | None:
