@@ -1436,10 +1436,24 @@ function renderStatus(st) {
   // 设备资源占用：CPU / 内存 / NPU / 硬盘（取不到的项显示 --）
   const su = st.sys_usage || {};
   const fmtPct = (v) => (typeof v === "number" && isFinite(v) ? v.toFixed(0) + "%" : "--");
+  const fmtSize = (gb) => {
+    if (typeof gb !== "number" || !isFinite(gb)) return "";
+    if (gb >= 1024) return (gb / 1024).toFixed(2) + "T";
+    if (gb >= 1) return gb.toFixed(1) + "G";
+    return Math.round(gb * 1024) + "M";
+  };
   setSysText("#useCpu", fmtPct(su.cpu));
   setSysText("#useMem", fmtPct(su.mem));
   setSysText("#useNpu", fmtPct(su.npu));
-  setSysText("#useDisk", fmtPct(su.disk));
+  const diskPct = fmtPct(su.disk);
+  const diskUsed = fmtSize(su.disk_used_gb);
+  const diskFree = fmtSize(su.disk_free_gb);
+  setSysText(
+    "#useDisk",
+    diskUsed || diskFree
+      ? `${diskPct}（已用 ${diskUsed || "--"}，剩余 ${diskFree || "--"}）`
+      : diskPct
+  );
 
   if (st.source_type === "camera" && st.source) {
     $("#sourceName").textContent = "本机/手机摄像头 · camera";

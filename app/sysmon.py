@@ -119,14 +119,21 @@ def _mem_windows() -> float | None:
         return None
 
 
-def _disk() -> float | None:
+def _disk_info() -> dict:
+    """系统盘使用情况：占用百分比 + 已用 / 剩余 / 总容量（GB，保留 1 位小数）。"""
     try:
         usage = shutil.disk_usage(str(ROOT))
     except OSError:
-        return None
+        return {"disk": None}
     if usage.total <= 0:
-        return None
-    return round(usage.used / usage.total * 100.0, 1)
+        return {"disk": None}
+    gb = 1024 ** 3
+    return {
+        "disk": round(usage.used / usage.total * 100.0, 1),
+        "disk_used_gb": round(usage.used / gb, 1),
+        "disk_free_gb": round(usage.free / gb, 1),
+        "disk_total_gb": round(usage.total / gb, 1),
+    }
 
 
 def _npu() -> float | None:
@@ -166,8 +173,8 @@ def snapshot() -> dict:
         _cache = {
             "cpu": _cpu_windows() if win else _cpu_linux(),
             "mem": _mem_windows() if win else _mem_linux(),
-            "disk": _disk(),
             "npu": _npu(),
         }
+        _cache.update(_disk_info())
         _cache_at = now
         return _cache
