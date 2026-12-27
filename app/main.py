@@ -27,6 +27,7 @@ from . import plate as plate_mod
 from . import radar as radar_mod
 from . import radar_adc
 from . import relay as relay_mod
+from . import sysmon
 from .camera_src import camera_source
 from .detector import DET_WEIGHTS
 from .ocr import PLATE_RE
@@ -351,6 +352,10 @@ def status():
         st["video_codec"] = hcodec.split(".")[0]
     st["jpeg_viewers"], st["h264_viewers"] = state.viewers()
     st["https_port"] = HTTPS_PORT
+    try:
+        st["sys_usage"] = sysmon.snapshot()
+    except Exception:
+        st["sys_usage"] = {}
     try:
         from . import hwdecode
         st["hwdecode"] = hwdecode.available()

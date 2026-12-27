@@ -1433,6 +1433,14 @@ function renderStatus(st) {
   setSysText("#sysBackend", sysBackend);
   setSysText("#sysAccel", String(st.accelerator || "").toUpperCase());
 
+  // 设备资源占用：CPU / 内存 / NPU / 硬盘（取不到的项显示 --）
+  const su = st.sys_usage || {};
+  const fmtPct = (v) => (typeof v === "number" && isFinite(v) ? v.toFixed(0) + "%" : "--");
+  setSysText("#useCpu", fmtPct(su.cpu));
+  setSysText("#useMem", fmtPct(su.mem));
+  setSysText("#useNpu", fmtPct(su.npu));
+  setSysText("#useDisk", fmtPct(su.disk));
+
   if (st.source_type === "camera" && st.source) {
     $("#sourceName").textContent = "本机/手机摄像头 · camera";
   } else if (st.direct) {
