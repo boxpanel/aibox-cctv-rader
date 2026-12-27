@@ -379,15 +379,20 @@ def report_result(track, result, prev_plate: str | None = None,
 
 
 def report_detections(frame, detections: list[dict] | None,
-                      weak: list[dict] | None, extra: dict | None = None) -> bool:
+                      weak: list[dict] | None, extra: dict | None = None,
+                      frame_fn=None, det_size: tuple[int, int] | None = None) -> bool:
     """从检测线程调用：有低可信度检出时上报单帧小图 + 归一化预测框，供云端人工审核标注。
 
     低可信度包括：介于弱检出下限与正式阈值之间的边界框，以及正式检出里置信度低于
     DET_UPLOAD_CONF（默认 0.9）的框；本帧已正常检出足量目标时说明场景没漏，
     不再上报；再叠加节流、场景签名去重和每日额度。
+
+    frame 可为 None，通过 frame_fn 延迟获取原分辨率大图（仅在上报条件满足时取图，
+    避免把模型输入尺寸的缩略图当样本上传）；det_size 为 detections 像素坐标对应的
+    检测帧尺寸，缺省用 frame 尺寸。
     """
     global _det_last_ts
-    if not CLOUD_URL or not AUTO_UPLOAD or frame is None:
+    if not CLOUD_URL or not AUTO_UPLOAD or (frame is None and frame_fn is None):
         return False
     # 太弱的框基本是噪声，人工审核标注价值低，直接丢弃
     useful = [b for b in (weak or []) if float(b.get("conf") or 0.0) >= DET_WEAK_MIN_CONF]
@@ -421,9 +426,23 @@ def report_detections(frame, detections: list[dict] | None,
             for k in [k for k, v in _det_recent.items() if now - v > 600]:
                 _det_recent.pop(k, None)
 
+    if frame is None:
+        try:
+            frame = frame_fn() if frame_fn is not None else None
+        except Exception as exc:
+            log.debug("获取检测样本原图失败: %s", exc)
+            frame = None
+        if frame is None:
+            return False
     h, w = frame.shape[:2]
     if w <= 0 or h <= 0:
         return False
+    if det_size:
+        dw, dh = int(det_size[0]), int(det_size[1])
+    else:
+        dw, dh = w, h
+    if dw <= 0 or dh <= 0:
+        dw, dh = w, h
     boxes: list[dict] = []
     for det in unsure:
         bbox = det.get("bbox") or [0, 0, 0, 0]
@@ -432,10 +451,10 @@ def report_detections(frame, detections: list[dict] | None,
         x, y, bw, bh = (float(v) for v in bbox)
         boxes.append({
             "cls": det.get("cls") or "",
-            "bbox": [round(max(0.0, min(x / w, 1.0)), 5),
-                     round(max(0.0, min(y / h, 1.0)), 5),
-                     round(max(0.0, min(bw / w, 1.0)), 5),
-                     round(max(0.0, min(bh / h, 1.0)), 5)],
+            "bbox": [round(max(0.0, min(x / dw, 1.0)), 5),
+                     round(max(0.0, min(y / dh, 1.0)), 5),
+                     round(max(0.0, min(bw / dw, 1.0)), 5),
+                     round(max(0.0, min(bh / dh, 1.0)), 5)],
             "conf": round(float(det.get("conf") or 0.0), 4),
         })
     for b in useful:
@@ -451,10 +470,11 @@ def report_detections(frame, detections: list[dict] | None,
     import cv2
 
     img = frame
-    if w > 1280:
-        scale = 1280 / w
-        img = cv2.resize(frame, (1280, max(1, int(h * scale))), interpolation=cv2.INTER_AREA)
-    ok, buf = cv2.imencode(".jpg", img, [cv2.IMWRITE_JPEG_QUALITY, 80])
+    # 1080p 原图直接上传（保留标注细节）；超过 1920 宽的再等比缩到 1920
+    if w > 1920:
+        scale = 1920 / w
+        img = cv2.resize(frame, (1920, max(1, int(h * scale))), interpolation=cv2.INTER_AREA)
+    ok, buf = cv2.imencode(".jpg", img, [cv2.IMWRITE_JPEG_QUALITY, 82])
     if not ok:
         return False
     image_bytes = buf.tobytes()

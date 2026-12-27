@@ -556,6 +556,36 @@ class RelayPipeline(threading.Thread):
             log.debug("原生帧快照失败: %s", exc)
             return None
 
+    def _report_frame_bgr(self, ts: float):
+        """取一帧原分辨率 BGR 图用于难例样本上传（避免把模型输入小图当标注样本）。
+
+        原生管线从引擎快照取 1080p NV12 转 BGR；非原生管线取原始解码帧
+        （_detect_av / _last_frame）。由 report_detections 在通过节流/去重后才调用，
+        不在每帧热路径上。
+        """
+        if self._fast is not None:
+            vf = self._fast_frame(40)
+            if vf is None:
+                return None
+            try:
+                return _frame_to_bgr(vf, int(self._fast_w), int(self._fast_h))
+            except Exception as exc:
+                log.debug("检测样本原图转换失败: %s", exc)
+                return None
+        with self._frame_lock:
+            avf = None
+            if self._detect_av is not None and abs(self._detect_av[0] - ts) < 1e-3:
+                avf = self._detect_av[1]
+            if avf is None:
+                avf = self._last_frame
+        if avf is None:
+            return None
+        try:
+            return _frame_to_bgr(avf, int(avf.width), int(avf.height))
+        except Exception as exc:
+            log.debug("检测样本原图转换失败: %s", exc)
+            return None
+
     def _far_crop(self, cfg: dict, ts: float):
         """从被检测帧的 YUV 平面裁出远景 ROI（或整帧）并转 BGR，返回 (bgr, (x0, y0))。"""
         if self._fast is not None:
@@ -1340,8 +1370,11 @@ class RelayPipeline(threading.Thread):
                 self._detect_stage = "track"
                 weak = detector.last_weak
                 try:
-                    if frame is not None:
-                        cloud_sync.report_detections(frame, detections, weak)
+                    cloud_sync.report_detections(
+                        None, detections, weak,
+                        frame_fn=lambda: self._report_frame_bgr(ts),
+                        det_size=(det_w, det_h),
+                    )
                 except Exception:
                     pass
                 _calls += 1
