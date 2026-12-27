@@ -4,7 +4,7 @@
   <meta charset="UTF-8">
   <meta name="viewport" content="width=device-width, initial-scale=1.0">
   <title>CCTV Radar · 视频目标识别</title>
-  <link rel="stylesheet" href="/static/style.css?v=24">
+  <link rel="stylesheet" href="/static/style.css?v=25">
 </head>
 <body>
   <div class="app">
@@ -82,7 +82,8 @@
       <div class="section-title">运行状态</div>
       <div class="stats">
         <div class="stat"><span class="stat-value" id="statFps">0.0</span><span class="stat-label">渲染 FPS</span></div>
-        <div class="stat clickable" id="statResBox" role="button" tabindex="0" title="点击切换显示分辨率">
+        <div class="stat clickable" id="statResBox" role="button" tabindex="0" aria-haspopup="listbox" title="点击切换显示分辨率">
+          <span class="stat-caret" aria-hidden="true">▾</span>
           <span class="stat-value" id="statRes">--</span><span class="stat-label">分辨率</span>
           <div class="quality-menu" id="qualityMenu" hidden></div>
         </div>
@@ -249,7 +250,7 @@
   </div>
 
   <div class="toast" id="toast"></div>
-  <script src="/static/app.js?v=71"></script>
+  <script src="/static/app.js?v=72"></script>
   <script src="/static/radar_adc.js?v=4"></script>
 </body>
 </html>

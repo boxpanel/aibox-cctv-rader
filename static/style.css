@@ -195,39 +195,67 @@ button.ghost:disabled { opacity: 0.35; cursor: not-allowed; }
 }
 .stat-value { font-size: 17px; font-weight: 600; font-family: var(--mono); }
 .stat-label { font-size: 10.5px; color: var(--muted); letter-spacing: 0.5px; }
-.stat.clickable { cursor: pointer; position: relative; user-select: none; }
+.stat.clickable {
+  cursor: pointer;
+  position: relative;
+  user-select: none;
+  transition: border-color 0.15s, background-color 0.15s;
+}
 .stat.clickable:hover { border-color: #2f4a61; background: #172331; }
 .stat.clickable:focus-visible { outline: 1px solid var(--blue); outline-offset: 1px; }
+.stat-caret {
+  position: absolute;
+  top: 8px;
+  right: 9px;
+  font-size: 10px;
+  line-height: 1;
+  color: var(--muted);
+  transition: color 0.15s, transform 0.15s;
+}
+.stat.clickable:hover .stat-caret { color: var(--blue); }
+.stat.clickable.menu-open .stat-caret { color: var(--blue); transform: rotate(180deg); }
 .quality-menu {
   position: absolute;
-  z-index: 30;
-  right: 0;
-  top: calc(100% + 6px);
-  min-width: 190px;
+  z-index: 60;
+  right: -4px;
+  top: calc(100% + 8px);
+  min-width: 172px;
   display: flex;
   flex-direction: column;
   gap: 2px;
   padding: 6px;
-  background: #101a24;
-  border: 1px solid var(--border);
-  border-radius: 9px;
-  box-shadow: 0 10px 28px rgba(0, 0, 0, 0.45);
+  background: #0f1923;
+  border: 1px solid #2b3d50;
+  border-radius: 10px;
+  box-shadow: 0 12px 32px rgba(0, 0, 0, 0.55);
 }
-.quality-menu[hidden] { display: none; }
+.quality-menu[hidden] { display: none !important; }
+.quality-menu-title {
+  padding: 4px 8px 6px;
+  font-size: 10.5px;
+  letter-spacing: 0.5px;
+  color: var(--muted);
+  white-space: nowrap;
+}
 .quality-menu button {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
   background: transparent;
   border: 0;
   color: var(--text);
   text-align: left;
   font: inherit;
   font-size: 12px;
-  padding: 7px 9px;
+  padding: 8px 10px;
   border-radius: 6px;
   cursor: pointer;
   white-space: nowrap;
 }
 .quality-menu button:hover { background: rgba(56, 189, 248, 0.14); }
 .quality-menu button.active { color: var(--blue); background: rgba(56, 189, 248, 0.1); }
+.quality-menu button.active::after { content: "✓"; color: var(--blue); }
 
 .legend { display: flex; flex-direction: column; gap: 8px; font-size: 12px; color: #aab6c2; }
 .legend span { display: flex; align-items: center; gap: 8px; }

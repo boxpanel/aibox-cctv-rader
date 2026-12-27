@@ -949,10 +949,10 @@ pumpFallback();
 
 /* ---------- 显示分辨率选择（点击「分辨率」卡片切换） ---------- */
 const DISPLAY_QUALITIES = [
-  { value: "auto", label: "自动 · 最高画质（推荐）" },
+  { value: "auto", label: "自动 · 最高画质" },
   { value: "1080p", label: "1080p" },
-  { value: "720p", label: "720p 流畅（低负载）" },
-  { value: "480p", label: "480p 省流（最低负载）" },
+  { value: "720p", label: "720p 流畅" },
+  { value: "480p", label: "480p 省流" },
 ];
 let displayQuality = "auto";
 const statResBox = $("#statResBox");
@@ -960,7 +960,7 @@ const qualityMenu = $("#qualityMenu");
 
 function renderQualityMenu() {
   if (!qualityMenu) return;
-  qualityMenu.innerHTML = DISPLAY_QUALITIES.map((q) =>
+  qualityMenu.innerHTML = `<div class="quality-menu-title">显示分辨率</div>` + DISPLAY_QUALITIES.map((q) =>
     `<button type="button" data-quality="${q.value}" class="${q.value === displayQuality ? "active" : ""}">${q.label}</button>`
   ).join("");
   if (statResBox) {
@@ -968,18 +968,27 @@ function renderQualityMenu() {
     statResBox.title = `显示分辨率：${cur}（点击切换）`;
   }
 }
+function closeQualityMenu() {
+  if (!qualityMenu) return;
+  qualityMenu.hidden = true;
+  if (statResBox) statResBox.classList.remove("menu-open");
+}
 renderQualityMenu();
 if (statResBox && qualityMenu) {
   statResBox.addEventListener("click", (event) => {
     event.stopPropagation();
-    qualityMenu.hidden = !qualityMenu.hidden;
+    const open = qualityMenu.hidden;
+    qualityMenu.hidden = !open;
+    statResBox.classList.toggle("menu-open", open);
   });
   statResBox.addEventListener("keydown", (event) => {
     if (event.key === "Enter" || event.key === " ") {
       event.preventDefault();
-      qualityMenu.hidden = !qualityMenu.hidden;
+      const open = qualityMenu.hidden;
+      qualityMenu.hidden = !open;
+      statResBox.classList.toggle("menu-open", open);
     } else if (event.key === "Escape") {
-      qualityMenu.hidden = true;
+      closeQualityMenu();
     }
   });
   qualityMenu.addEventListener("click", (event) => {
@@ -988,11 +997,11 @@ if (statResBox && qualityMenu) {
     if (!btn) return;
     displayQuality = btn.dataset.quality;
     renderQualityMenu();
-    qualityMenu.hidden = true;
+    closeQualityMenu();
     const cur = (DISPLAY_QUALITIES.find((q) => q.value === displayQuality) || {}).label || displayQuality;
     showToast(`显示分辨率：${cur}${lastRunning ? "（重新开始播放后生效）" : ""}`);
   });
-  document.addEventListener("click", () => { qualityMenu.hidden = true; });
+  document.addEventListener("click", closeQualityMenu);
 }
 
 uploadBtn.addEventListener("click", async () => {
