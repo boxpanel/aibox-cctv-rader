@@ -856,6 +856,54 @@ def fetch_det_onnx(dest: Path | str | None = None) -> bool:
     return _download_det_onnx(dest) is not None
 
 
+def _download_pdet_onnx() -> dict | None:
+    """下载车牌检测 ONNX 产物（云端尚未提供当前平台 RKNN 时兜底）。"""
+    if not CLOUD_URL:
+        return None
+    try:
+        from . import edge_infer, plate as pm
+
+        target = {
+            "backend": "onnx",
+            "format": "onnx",
+            "platform": edge_infer.platform_name(),
+            "accelerator": edge_infer.accelerator_name("onnx"),
+            "meta": pm.POSE_META,
+        }
+        model = _fetch_latest("pdet", target)
+        if not model:
+            return None
+        version = model.get("version") or ""
+        sha = model.get("sha256") or ""
+        dest = Path(pm.POSE_ONNX)
+        if dest.exists() and sha and _sha256(dest) == sha:
+            return model
+        resp = _session().get(_model_url(model, version), headers=_headers(), timeout=180)
+        resp.raise_for_status()
+        data = resp.content
+        if not data:
+            return None
+        if sha and hashlib.sha256(data).hexdigest() != sha:
+            log.warning("下载的车牌检测 ONNX 模型 sha256 校验失败（%s）", version)
+            return None
+        dest.parent.mkdir(parents=True, exist_ok=True)
+        tmp = dest.with_name(dest.name + ".tmp")
+        tmp.write_bytes(data)
+        os.replace(tmp, dest)
+        meta_bytes = _fetch_meta(model, target)
+        if meta_bytes:
+            try:
+                pm.POSE_META.parent.mkdir(parents=True, exist_ok=True)
+                pm.POSE_META.write_bytes(meta_bytes)
+            except OSError:
+                pass
+        log.info("已下载车牌检测 ONNX 回退模型：%s（sha %s）", version, sha[:12])
+        return model
+    except Exception as exc:
+        log.warning("下载车牌检测 ONNX 回退模型失败: %s", exc)
+        return None
+
+
 def _pick_rknn_det_fallback(target: dict):
     """云端 latest 没路由到当前平台 RKNN 检测产物时，从平台可用版本里挑一个。
 
@@ -1049,6 +1097,32 @@ def _sync_model(kind: str, local: Path, reload_fn, keys: tuple[str, str, str, st
                         if first:
                             log.warning("云端尚无 %s 平台的 RKNN 检测产物，已用 ONNX 模型兜底"
                                         "（%s，CPU 推理）；待服务端生成 RKNN 产物后会自动切回 NPU",
+                                        target.get("platform") or "当前", ver)
+                        return
+            if kind == "pdet" and backend == "rknn":
+                # 车牌检测同样可能先没有当前平台 RKNN 产物：用通用 ONNX 兜底
+                fb = _download_pdet_onnx()
+                if fb is not None:
+                    try:
+                        from . import plate as pm
+                        reloaded = bool(reload_fn(Path(pm.POSE_ONNX)))
+                    except Exception as exc:
+                        reloaded = False
+                        log.warning("车牌检测 ONNX 兜底模型加载失败: %s", exc)
+                    if reloaded:
+                        ver = str(fb.get("version") or "")
+                        sha = str(fb.get("sha256") or "")
+                        _set_status(**{ver_key: ver, sha_key: sha,
+                                       date_key: _model_date(fb), upd_key: False,
+                                       err_key: ""})
+                        fb_key = (kind, "onnx-fallback", ver)
+                        with _lock:
+                            first = fb_key not in _skip_logged
+                            if first:
+                                _skip_logged.add(fb_key)
+                        if first:
+                            log.warning("云端尚无 %s 平台的车牌检测 RKNN 产物，已用 ONNX 模型兜底"
+                                        "（%s，CPU 推理）；待 RKNN 产物生成后会自动切回 NPU",
                                         target.get("platform") or "当前", ver)
                         return
             _set_status(**{err_key: "", upd_key: False})
