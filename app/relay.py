@@ -682,7 +682,13 @@ class RelayPipeline(threading.Thread):
                     ts = origin[1] + (pts_sec - origin[0])
                     wait = ts - time.time()
                     if wait > 0:
-                        time.sleep(min(wait, 1.0))
+                        # 检测空闲时允许解码最多超前 0.12s（约 2~7 帧）：不然后续帧要等
+                        # 满整帧间隔才送来（60fps 流 ~16ms），白白拉低检测帧率；
+                        # 检测忙时按显示时间轴严格节流，避免积压出很旧的待检帧。
+                        with self._cond:
+                            busy = self._detect_busy
+                        if busy or wait > 0.12:
+                            time.sleep(min(wait, 1.0))
                 payload = data
                 if mode == "avcc":
                     payload = self._avcc_to_annexb(data)
