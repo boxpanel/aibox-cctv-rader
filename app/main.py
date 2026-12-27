@@ -357,6 +357,20 @@ def status():
     except Exception:
         st["sys_usage"] = {}
     try:
+        # 硬件画像 + 按设备档位算出的资源策略（排查/页面展示用）
+        from . import hardware
+        st["sys_profile"] = hardware.describe()
+    except Exception:
+        st["sys_profile"] = {}
+    try:
+        p = _pipeline
+        if p is not None and hasattr(p, "_policy"):
+            pol = dict(getattr(p, "_policy") or {})
+            pol["ocr_gap_now"] = round(float(getattr(p, "_ocr_gap", 0.0) or 0.0), 2)
+            st["resource_policy"] = pol
+    except Exception:
+        pass
+    try:
         from . import hwdecode
         st["hwdecode"] = hwdecode.available()
     except Exception:

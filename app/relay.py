@@ -53,16 +53,10 @@ TRACK_MIN_CAR_W = 48
 OCR_RETRY_SEC = 1.5  # 同一辆车两次 OCR 的最小间隔
 OCR_RETRY_BACKOFF = 0.5  # 每失败一次间隔增加的比例，最多加倍 5 次
 OCR_RETRY_BACKOFF_MAX = 5
-OCR_BATCH = 2  # 每轮最多提交 OCR 的车辆数
-# 单核 NPU（RK3568）上牌照检测/识别和整车检测共用同一个 NPU 核：有车时 OCR 会把
-# det_infer 从 ~460ms 拖到 ~660ms（检测 1.9→1.4 FPS）。边缘推理时进一步收紧：
-# 每 2 秒最多提交 1 辆车做 OCR，把 NPU 让给整车检测（可用 CCTV_OCR_EDGE_GAP 调整）
-OCR_EDGE_GAP = float(os.environ.get("CCTV_OCR_EDGE_GAP", "2.0") or 2.0)
-OCR_EDGE_BATCH = 1
-# 边缘 NPU 设备：显示端透传高分辨率源（不解码），检测单独解一路低分辨率流
-# （如 1080p H.264），省掉板端 4K 解码与 4K→模型输入的缩放开销。
-# CCTV_DETECT_QUALITY 指定检测流画质档位；CCTV_DETECT_STREAM=0 可关闭双流。
-DETECT_QUALITY = os.environ.get("CCTV_DETECT_QUALITY", "1080p") or "1080p"
+OCR_BATCH = 2  # 每轮最多提交 OCR 的车辆数（非轻量化设备默认值）
+# OCR 间隔/批量、是否双流检测、cv2 缩放线程数改由 hardware.policy() 按设备硬件档位
+# 自动给出（见 app/hardware.py；CCTV_OCR_EDGE_GAP / CCTV_DETECT_QUALITY /
+# CCTV_DETECT_STREAM 等环境变量仍可覆盖）
 OCR_MAX_ATTEMPTS = 16  # 覆盖车辆由远及近的全过程，低置信度结果会被后续结果覆盖
 # 中继推送最多把检测结果外推多久：要盖住「检测帧 → 当前码流帧」的整段滞后
 # （5~7fps 检测时实测 300~650ms），又不能在检测断档时把框推到画面外。
@@ -220,8 +214,15 @@ class RelayPipeline(threading.Thread):
         self._detector = None
         self._plate = None
         self._ocr_next = 0.0
-        self._ocr_edge = False  # 边缘 NPU 推理：OCR 与整车检测共用单核，需要让路
         self._detect_busy = False
+        # 资源策略（run() 里按 detector 的实际推理设备从 hardware.policy() 取）：
+        # 轻量化 OCR（关闭 TTA/分带）、OCR 间隔/批量、双流检测、cv2 线程数都随设备档位变
+        self._policy: dict = {}
+        self._light_ocr = False
+        self._ocr_gap = 2.0
+        self._ocr_gap_base = 2.0
+        self._ocr_batch = OCR_BATCH
+        self._adapt_at = 0.0
         # 最近一次推送检测结果时，码流里已经排到哪一帧（秒）。前端显示的那一帧
         # 一定不晚于它，检测结果按这个时刻外推才不会跑到车前面。
         self._last_detect_ts = 0.0
@@ -266,6 +267,7 @@ class RelayPipeline(threading.Thread):
         try:
             detector = get_detector()
             self._detector = detector
+            self._apply_resource_policy(detector)
             state.set_status(device=getattr(detector, "device_label", ""), message="正在分析")
             self._plate = PlateWorker()
             self._plate.start()
@@ -296,16 +298,75 @@ class RelayPipeline(threading.Thread):
             state.set_status(running=False, message=self._final_message,
                              elapsed=round(time.time() - self._start_ts, 1))
 
-    def _want_lowres_detect(self) -> bool:
-        """是否用单独的低分辨率流做检测（仅边缘 NPU 设备；CCTV_DETECT_STREAM=0 可关闭）。"""
-        flag = str(os.environ.get("CCTV_DETECT_STREAM", "1")).strip().lower()
-        if flag in ("0", "off", "false", "no"):
-            return False
+    def _apply_resource_policy(self, detector) -> None:
+        """按当前设备硬件档位装配资源策略（单源：app/hardware.py::policy）。"""
         try:
-            dev = str(getattr(self._detector, "device", "") or "").lower()
+            from . import hardware
+            dev = str(getattr(detector, "device", "") or "")
+            self._policy = hardware.policy(dev)
+            self._light_ocr = bool(self._policy.get("light_ocr"))
+            self._ocr_gap = float(self._policy.get("ocr_gap") or 2.0)
+            self._ocr_gap_base = self._ocr_gap
+            self._ocr_batch = int(self._policy.get("ocr_batch") or OCR_BATCH)
+            th = int(self._policy.get("cv2_threads") or 0)
+            if th > 0:
+                try:
+                    cv2.setNumThreads(th)
+                except Exception:
+                    pass
+            log.info(
+                "设备资源策略: tier=%s device=%s dual_stream=%s detect_quality=%s light_ocr=%s "
+                "ocr_gap=%.1fs ocr_batch=%d cv2_threads=%s",
+                self._policy.get("tier"), self._policy.get("device"),
+                bool(self._policy.get("dual_stream")),
+                self._policy.get("detect_quality") or "-",
+                self._light_ocr, self._ocr_gap, self._ocr_batch,
+                int(self._policy.get("cv2_threads") or 0) or "默认",
+            )
+        except Exception as exc:
+            log.debug("设备资源策略初始化失败，使用默认值: %s", exc)
+
+    def _adapt_ocr_gap(self) -> None:
+        """按实测负载微调 OCR 间隔：算力吃紧时少让 OCR 抢 NPU，空闲时再放开。
+
+        只对轻量化档位（单核 NPU / 小内存设备）生效；高档位设备 OCR 本来就不占多少资源。
+        """
+        if not self._light_ocr:
+            return
+        try:
+            from . import sysmon
+            u = sysmon.snapshot() or {}
         except Exception:
-            dev = ""
-        return dev == "npu"
+            return
+        cpu, npu = u.get("cpu"), u.get("npu")
+        cur, base = float(self._ocr_gap), float(self._ocr_gap_base)
+        busy = (isinstance(cpu, (int, float)) and cpu >= 85) or (
+            isinstance(npu, (int, float)) and npu >= 85)
+        idle = (cpu is None or (isinstance(cpu, (int, float)) and cpu <= 55)) and (
+            npu is None or (isinstance(npu, (int, float)) and npu <= 55))
+        if busy:
+            nxt = min(8.0, max(cur * 1.5, cur + 0.5))
+        elif idle:
+            nxt = max(base, cur * 0.8)
+        else:
+            return
+        nxt = round(nxt, 2)
+        if abs(nxt - cur) > 0.05:
+            self._ocr_gap = nxt
+            log.info("自适应 OCR 间隔: %.2fs -> %.2fs（cpu=%s npu=%s）", cur, nxt, cpu, npu)
+
+    def _want_lowres_detect(self) -> bool:
+        """是否给检测单独开低分辨率流（由设备档位策略决定）。"""
+        try:
+            if str(getattr(self._detector, "device", "") or "").lower() != "npu":
+                return False
+        except Exception:
+            return False
+        return bool(self._policy.get("dual_stream"))
+
+    def _detect_quality(self) -> str:
+        """检测流画质档位（设备档位策略，CCTV_DETECT_QUALITY 可在 policy 里覆盖）。"""
+        return str(self._policy.get("detect_quality") or "1080p")
 
     # ---------- 打开源 ----------
     def _open(self):
@@ -314,13 +375,14 @@ class RelayPipeline(threading.Thread):
         container = None
         vcodec = ""
         det_url = ""
+        det_quality = self._detect_quality()
         # 网络视频直链的签名/节点偶尔会被 googlevideo 403 拒绝，重新解析会换到新链接
         attempts = 4 if self.source_type == "web" else 1
         for attempt in range(attempts):
             if self.source_type == "web":
                 from .stream import resolve_stream_ex
                 state.set_status(message="正在解析视频地址...")
-                url, title, vcodec, det_url = resolve_stream_ex(source, self.quality, DETECT_QUALITY)
+                url, title, vcodec, det_url = resolve_stream_ex(source, self.quality, det_quality)
                 state.set_status(title=title or "网络视频流", message="正在连接视频流...")
 
             options: dict = {}
@@ -380,17 +442,17 @@ class RelayPipeline(threading.Thread):
         self._src_h = cc.height
         self._codec_name = name
         self._src_vcodec = codec_str
-        # 主码流明显高于检测流档位、且是边缘 NPU 设备时，检测改解低分辨率流（显示仍透传主码流）
+        # 主码流明显高于检测流档位、且设备策略要求双流时，检测改解低分辨率流（显示仍透传主码流）
         try:
             from .stream import quality_height
-            det_h = quality_height(DETECT_QUALITY)
+            det_h = quality_height(det_quality)
         except Exception:
             det_h = 1080
         if det_url and self._want_lowres_detect() and self._src_h > det_h * 1.2:
             self._det_url = det_url
             self._dual_active = True
             log.info("检测使用独立低分辨率流（%s），显示仍为 %dx%d 原始码流",
-                     DETECT_QUALITY, self._src_w, self._src_h)
+                     det_quality, self._src_w, self._src_h)
         else:
             self._det_url = ""
             self._dual_active = False
@@ -787,7 +849,6 @@ class RelayPipeline(threading.Thread):
     # ---------- 检测 ----------
     def _detect_loop(self, detector):
         from .tracker import Tracker
-        self._ocr_edge = str(getattr(detector, "device", "")).lower() == "npu"
         # 小目标过滤：远景十几像素宽的噪声目标不建轨（详见 tracker.update）
         tracker = Tracker(min_vehicle_w=TRACK_MIN_CAR_W * self._src_w / 1920,
                           frame_size=(self._src_w, self._src_h))
@@ -843,10 +904,14 @@ class RelayPipeline(threading.Thread):
                     radar_mod.manager.match_tracker(tracker, ts)
                 except Exception:
                     log.debug("雷达匹配失败", exc_info=True)
-                # 车牌裁图要把 4K 原帧整帧转成 numpy，开销不小；限频提交，
+                # 按设备负载自适应调整 OCR 间隔（仅轻量化档位生效），避免 OCR 抢 NPU/CPU
+                if now - self._adapt_at >= 5.0:
+                    self._adapt_at = now
+                    self._adapt_ocr_gap()
+                # 车牌裁图开销不小；按设备档位策略限频提交，
                 # 避免检测线程被 OCR 预处理拖慢而让框更滞后
                 if now >= self._ocr_next:
-                    self._ocr_next = now + (OCR_EDGE_GAP if self._ocr_edge else 0.25)
+                    self._ocr_next = now + self._ocr_gap
                     self._queue_ocr(tracker, ts)
                 _timer_detect.add("跟踪+排队", time.perf_counter() - t0)
 
@@ -1004,7 +1069,7 @@ class RelayPipeline(threading.Thread):
             hint = None if stale else plate_hint(track)
             self._plate.submit(track, crop, offset, hint, coord_scale=coord_scale)
             count += 1
-            if count >= (OCR_EDGE_BATCH if self._ocr_edge else OCR_BATCH):
+            if count >= self._ocr_batch:
                 break
         if count:
             _timer_ocr.add("排队总耗时", time.perf_counter() - t_all)
