@@ -227,13 +227,20 @@ class PlateWorker(threading.Thread):
         self._lock = threading.Lock()
         self._stop = threading.Event()
 
-    def submit(self, track, crop, offset, hint=None) -> None:
+    def submit(self, track, crop, offset, hint=None, coord_scale: float = 1.0) -> None:
+        """提交一帧车辆裁图给 OCR。
+
+        coord_scale = 显示坐标 / 裁图帧坐标（检测帧来自低分辨率流时 > 1）：
+        hint 与 ref_bbox 都是显示坐标，而 crop/offset 在裁图帧坐标里，
+        因此 hint 传进 OCR 前要按比例缩到裁图帧坐标，OCR 结果返回后再放大回显示坐标。
+        """
         with self._lock:
             if track.id in self._pending:
                 return
             self._pending.add(track.id)
         # 记录取图时刻的车辆框：OCR 期间车辆还会移动，车牌相对位置必须以这一帧为准
         ref_bbox = list(track.bbox)
+        scale = float(coord_scale or 1.0)
         # hint 是“取图这一帧”的车牌框，换算成相对车辆框的偏移；
         # 结果返回时车辆早已开走，不能再按旧偏移直接落到整帧坐标上
         hint_rel = None
@@ -243,8 +250,21 @@ class PlateWorker(threading.Thread):
             hint_bbox, hint_quad = hint, None
         if hint_bbox:
             hint_rel = _plate_rel_from(hint_bbox, hint_quad, ref_bbox)
+        # read_plate_crop 在裁图帧坐标里工作：把 hint 换算到裁图帧坐标
+        hint_crop = hint
+        if scale != 1.0 and hint is not None:
+            if isinstance(hint, dict):
+                hb = hint.get("bbox")
+                hq = hint.get("quad")
+                hint_crop = dict(hint)
+                if hb:
+                    hint_crop["bbox"] = [float(v) / scale for v in hb]
+                if hq:
+                    hint_crop["quad"] = [[float(p[0]) / scale, float(p[1]) / scale] for p in hq]
+            else:
+                hint_crop = [float(v) / scale for v in hint]
         try:
-            self._queue.put_nowait((track, crop, offset, hint, ref_bbox, hint_rel))
+            self._queue.put_nowait((track, crop, offset, hint_crop, ref_bbox, hint_rel, scale))
         except queue.Full:
             with self._lock:
                 self._pending.discard(track.id)
@@ -257,7 +277,7 @@ class PlateWorker(threading.Thread):
     def run(self):
         while not self._stop.is_set():
             try:
-                track, crop, offset, hint, ref_bbox, hint_rel = self._queue.get(timeout=0.5)
+                track, crop, offset, hint, ref_bbox, hint_rel, scale = self._queue.get(timeout=0.5)
             except queue.Empty:
                 continue
             try:
@@ -270,6 +290,15 @@ class PlateWorker(threading.Thread):
                     result = read_plate_crop(crop, offset, hint=hint)
                     _timer_plate.add("识别", time.perf_counter() - t0)
                     track.ocr_attempts += 1
+                    # 裁图帧可能是低分辨率检测流：把 OCR 结果坐标换算回显示坐标
+                    if result and scale != 1.0:
+                        rb = result.get("bbox")
+                        rq = result.get("quad")
+                        if rb:
+                            result["bbox"] = [float(v) * scale for v in rb]
+                        if rq:
+                            result["quad"] = [[float(p[0]) * scale, float(p[1]) * scale]
+                                              for p in rq]
                     # 结果坐标属于取图那一帧：统一换算成相对车辆框的偏移，
                     # 由 _set_plate_bbox 按车辆当前位置投影，否则车牌框会留在原地不跟车
                     if result:

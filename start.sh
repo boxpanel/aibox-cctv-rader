@@ -62,6 +62,9 @@ fi
 export CLOUD_URL="${CLOUD_URL-http://127.0.0.1:8100}"
 export PLATE_COUNTRY="${PLATE_COUNTRY:-CN}"
 export CLOUD_DEVICE_ID="${CLOUD_DEVICE_ID:-$(hostname 2>/dev/null || echo cctv-client)}"
+# RKNN 量化精度：默认 int8（RK3568 NPU 吞吐约为 fp16 的 2 倍）；
+# 云端没有 int8 产物时服务端会自动回退下发 fp16。
+export CCTV_RKNN_QUANT="${CCTV_RKNN_QUANT:-int8}"
 export PYTHONUNBUFFERED=1
 
 # ---------- Python 环境 ----------

@@ -760,11 +760,11 @@ def _model_specs():
 
 
 def rknn_quant() -> str:
-    """RKNN 模型请求的量化精度（CCTV_RKNN_QUANT，默认 fp16）。
+    """RKNN 模型请求的量化精度（CCTV_RKNN_QUANT，未设置时 fp16）。
 
-    默认 fp16：INT8 产物对 YOLO 输出张量做单 scale 量化时会把置信度（0~1）压成 0
-    （bbox 坐标占满量化范围）。服务端修好 INT8 输出后可设 CCTV_RKNN_QUANT=int8 切回，
-    RK3568 NPU 上 INT8 吞吐约为 FP16 的 2 倍；服务端没有该量化产物时会自动回落。
+    服务端的 INT8 混合量化已修复（把输出拼接层 "-rs" 固定为 float16，避免 bbox 数值
+    范围把置信度量化成 0），RK3568 NPU 上 INT8 吞吐约为 FP16 的 2 倍；start.sh 默认
+    导出 CCTV_RKNN_QUANT=int8，服务端没有该量化产物时会自动回退下发 fp16。
     """
     return (os.environ.get("CCTV_RKNN_QUANT") or "fp16").strip().lower() or "fp16"
 

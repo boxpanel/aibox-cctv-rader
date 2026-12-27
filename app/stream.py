@@ -59,22 +59,23 @@ def _vp9_codec_string(height: int) -> str:
     return f"vp09.00.{level}.08"
 
 
-def resolve_stream(url: str, quality: str = "auto") -> tuple[str, str, str]:
-    """返回 (可播放流地址, 标题, 浏览器 WebCodecs codec 串)。仅解析地址，不下载视频。
+_QUALITY_HEIGHTS = {"auto": 2160, "best": 2160, "4k": 2160, "2160p": 2160, "1440p": 1440,
+                    "2k": 1440, "1080p": 1080, "720p": 720, "480p": 480}
 
-    quality 控制解析出的分辨率上限：auto/4k(2160) / 1440p / 1080p / 720p / 480p。
-    auto 取最高画质：YouTube 的 H.264(avc1) 最高只有 1080p，2K/4K 只有 VP9/AV1；
-    RK3568 VPU 支持 VP9 硬件解码（不支持 AV1），浏览器 WebCodecs 也能解 VP9，
-    所以高于 1080p 时优先选直链 webm 的 VP9，没有更高分辨率再回落 H.264 1080p。
-    """
+
+def quality_height(quality: str) -> int:
+    """把画质档位名换算成最大高度（未知值按 auto=2160）。"""
+    return _QUALITY_HEIGHTS.get(str(quality).lower(), 2160)
+
+
+def _extract_info(url: str, quality: str) -> tuple[dict, str, str, str]:
+    """解析视频地址，返回 (yt-dlp info, 可播放直链, 标题, WebCodecs codec 串)。"""
     if is_direct_stream(url):
-        return url, "", ""
+        return {}, url, "", ""
 
     import yt_dlp
 
-    heights = {"auto": 2160, "best": 2160, "4k": 2160, "2160p": 2160, "1440p": 1440,
-               "2k": 1440, "1080p": 1080, "720p": 720, "480p": 480}
-    max_h = heights.get(str(quality).lower(), 2160)
+    max_h = quality_height(quality)
     min_h = int(max_h * 0.9)
     # 高于 1080p 的档位优先 VP9：只取直链 webm（mp4 的 vp09 是 HLS 清单地址，稳定性差且
     # 需要 FFmpeg 走 HLS 解析），没有 2K/4K 时自动回落到下面的 H.264 链（≤1080p）
@@ -129,8 +130,77 @@ def resolve_stream(url: str, quality: str = "auto") -> tuple[str, str, str]:
                 vcodec = _vp9_codec_string(int(info.get("height") or 0))
             log.info("视频流解析完成: %s (%s %s %sx%s vcodec=%s)", title, info.get("format_id"),
                      info.get("ext"), info.get("width"), info.get("height"), vcodec)
-            return direct, title, vcodec
+            return info, direct, title, vcodec
         last_err = "视频直链被服务器拒绝（403）"
         log.warning("第 %d/%d 次解析出的直链不可用，重新解析...", attempt + 1, RESOLVE_ATTEMPTS)
         time.sleep(0.3)
     raise RuntimeError(f"无法解析出可播放的视频流地址：{last_err}")
+
+
+def resolve_stream(url: str, quality: str = "auto") -> tuple[str, str, str]:
+    """返回 (可播放流地址, 标题, 浏览器 WebCodecs codec 串)。仅解析地址，不下载视频。
+
+    quality 控制解析出的分辨率上限：auto/4k(2160) / 1440p / 1080p / 720p / 480p。
+    auto 取最高画质：YouTube 的 H.264(avc1) 最高只有 1080p，2K/4K 只有 VP9/AV1；
+    RK3568 VPU 支持 VP9 硬件解码（不支持 AV1），浏览器 WebCodecs 也能解 VP9，
+    所以高于 1080p 时优先选直链 webm 的 VP9，没有更高分辨率再回落 H.264 1080p。
+    """
+    _info, direct, title, vcodec = _extract_info(url, quality)
+    return direct, title, vcodec
+
+
+def pick_detect_url(info: dict, max_h: int = 1080) -> str:
+    """从同一份 yt-dlp formats 里挑一路低分辨率检测流直链（不额外发解析请求）。
+
+    板端显示端是原始码流透传（不占解码），检测单独解一路 1080p H.264 比在板端
+    解码 4K60 VP9 省得多：解码、帧下载、缩放开销都大幅下降。优先 H.264（硬解最省）、
+    分辨率尽量高（不超过 max_h）、同分辨率下优先 ≤30fps。
+    """
+    best: tuple | None = None
+    for f in info.get("formats") or []:
+        u = str(f.get("url") or "")
+        if not u:
+            continue
+        if str(f.get("protocol") or "") not in ("https", "http"):
+            continue  # 跳过 m3u8 清单，只要直链
+        if f.get("acodec") not in (None, "none"):
+            continue  # 只要纯视频流（DASH video-only）
+        h = int(f.get("height") or 0)
+        if h <= 0 or h > max_h:
+            continue
+        vc = str(f.get("vcodec") or "")
+        if not vc.startswith(("avc1", "vp9")):
+            continue
+        try:
+            fps = float(f.get("fps") or 30.0)
+        except Exception:
+            fps = 30.0
+        key = (
+            0 if vc.startswith("avc1") else 1,
+            -h,
+            0 if 0 < fps <= 31 else 1,
+            abs(fps - 30.0),
+        )
+        if best is None or key < best[0]:
+            best = (key, u, f.get("format_id"), h, vc, fps)
+    if not best:
+        return ""
+    log.info("检测流已选定: format=%s %sp %s %.0ffps", best[2], best[3], best[4], best[5])
+    return best[1]
+
+
+def resolve_stream_ex(url: str, quality: str = "auto",
+                      detect_quality: str = "1080p") -> tuple[str, str, str, str]:
+    """返回 (主直链, 标题, WebCodecs codec 串, 低分辨率检测直链)。
+
+    同一份 yt-dlp 解析结果同时给出两路：主直链给浏览器显示（原始码流透传），
+    检测直链给板端解码做目标检测。解析不到检测流时第四项为空串（回退单流）。
+    """
+    info, direct, title, vcodec = _extract_info(url, quality)
+    det_url = ""
+    try:
+        if info:
+            det_url = pick_detect_url(info, quality_height(detect_quality))
+    except Exception as exc:
+        log.warning("挑选检测流失败（回退主码流解码）: %s", exc)
+    return direct, title, vcodec, det_url

@@ -18,6 +18,7 @@ import threading
 import time
 from fractions import Fraction
 
+import cv2
 import numpy as np
 
 from .pipeline import (
@@ -58,6 +59,10 @@ OCR_BATCH = 2  # 每轮最多提交 OCR 的车辆数
 # 每 2 秒最多提交 1 辆车做 OCR，把 NPU 让给整车检测（可用 CCTV_OCR_EDGE_GAP 调整）
 OCR_EDGE_GAP = float(os.environ.get("CCTV_OCR_EDGE_GAP", "2.0") or 2.0)
 OCR_EDGE_BATCH = 1
+# 边缘 NPU 设备：显示端透传高分辨率源（不解码），检测单独解一路低分辨率流
+# （如 1080p H.264），省掉板端 4K 解码与 4K→模型输入的缩放开销。
+# CCTV_DETECT_QUALITY 指定检测流画质档位；CCTV_DETECT_STREAM=0 可关闭双流。
+DETECT_QUALITY = os.environ.get("CCTV_DETECT_QUALITY", "1080p") or "1080p"
 OCR_MAX_ATTEMPTS = 16  # 覆盖车辆由远及近的全过程，低置信度结果会被后续结果覆盖
 # 中继推送最多把检测结果外推多久：要盖住「检测帧 → 当前码流帧」的整段滞后
 # （5~7fps 检测时实测 300~650ms），又不能在检测断档时把框推到画面外。
@@ -136,6 +141,36 @@ def _crop_roi_yuv420p(vf, bbox):
     return crop.copy(), (x0, y0)
 
 
+def _frame_to_bgr(frame, width: int, height: int) -> np.ndarray:
+    """把解码帧缩放到 width×height 的 bgr24。
+
+    4K 硬解帧（is_hw_owned，drm_prime）直接 reformat(width, height, bgr24) 会由
+    swscale 做整帧色彩转换，板端实测 30~38ms；改为先按原像素格式（nv12）下载
+    （~7ms），再用 OpenCV 对 Y/UV 平面分别 INTER_LINEAR 缩放并转 BGR（~4ms）。
+    软解帧或其它格式回退原来的 reformat。
+    """
+    try:
+        if frame.format.name == "drm_prime" and frame.sw_format.name == "nv12":
+            sf = frame.reformat(format="nv12")
+            w, h = sf.width, sf.height
+            planes = sf.planes
+            yp = planes[0]
+            Y = np.frombuffer(yp, dtype=np.uint8).reshape(yp.height, yp.line_size)[:, :w]
+            up = planes[1]
+            UV = np.frombuffer(up, dtype=np.uint8).reshape(up.height, up.line_size)[:, :w]
+            UV = UV.reshape(h // 2, w // 2, 2)
+            ysmall = cv2.resize(Y, (width, height), interpolation=cv2.INTER_LINEAR)
+            uvsmall = cv2.resize(UV, (width // 2, height // 2), interpolation=cv2.INTER_LINEAR)
+            yuv = np.empty((height * 3 // 2, width), dtype=np.uint8)
+            yuv[:height] = ysmall
+            yuv[height:].reshape(height // 2, width // 2, 2)[:] = uvsmall
+            return cv2.cvtColor(yuv, cv2.COLOR_YUV2BGR_NV12)
+    except Exception as exc:
+        log.debug("nv12 快速缩放失败，回退 reformat: %s", exc)
+    small = frame.reformat(width=width, height=height, format="bgr24")
+    return small.to_ndarray()
+
+
 def _ocr_retry_interval(track) -> float:
     """同一辆车两次 OCR 的最小间隔：连续失败越多间隔越长（线性退避）。"""
     attempts = max(0, int(getattr(track, "ocr_attempts", 0) or 0))
@@ -171,6 +206,10 @@ class RelayPipeline(threading.Thread):
         self._need_key = True
         # 检测解码优先走 RKMPP 硬解；硬解解码异常后置 True 回退 PyAV 软解
         self._hw_decode_failed = False
+        # 低分辨率检测流地址与开关：_dual_active 为 True 时检测解这路流，
+        # _relay_loop 不再把主码流包喂给检测解码队列（失败自动回退主码流）
+        self._det_url = ""
+        self._dual_active = False
         # 车牌识别需要原始分辨率像素，单独保留最近一帧以及与被检测帧对齐的那一帧
         self._frame_lock = threading.Lock()
         self._last_frame = None
@@ -257,19 +296,31 @@ class RelayPipeline(threading.Thread):
             state.set_status(running=False, message=self._final_message,
                              elapsed=round(time.time() - self._start_ts, 1))
 
+    def _want_lowres_detect(self) -> bool:
+        """是否用单独的低分辨率流做检测（仅边缘 NPU 设备；CCTV_DETECT_STREAM=0 可关闭）。"""
+        flag = str(os.environ.get("CCTV_DETECT_STREAM", "1")).strip().lower()
+        if flag in ("0", "off", "false", "no"):
+            return False
+        try:
+            dev = str(getattr(self._detector, "device", "") or "").lower()
+        except Exception:
+            dev = ""
+        return dev == "npu"
+
     # ---------- 打开源 ----------
     def _open(self):
         source = self.source
         url = source
         container = None
         vcodec = ""
+        det_url = ""
         # 网络视频直链的签名/节点偶尔会被 googlevideo 403 拒绝，重新解析会换到新链接
         attempts = 4 if self.source_type == "web" else 1
         for attempt in range(attempts):
             if self.source_type == "web":
-                from .stream import resolve_stream
+                from .stream import resolve_stream_ex
                 state.set_status(message="正在解析视频地址...")
-                url, title, vcodec = resolve_stream(source, self.quality)
+                url, title, vcodec, det_url = resolve_stream_ex(source, self.quality, DETECT_QUALITY)
                 state.set_status(title=title or "网络视频流", message="正在连接视频流...")
 
             options: dict = {}
@@ -329,6 +380,20 @@ class RelayPipeline(threading.Thread):
         self._src_h = cc.height
         self._codec_name = name
         self._src_vcodec = codec_str
+        # 主码流明显高于检测流档位、且是边缘 NPU 设备时，检测改解低分辨率流（显示仍透传主码流）
+        try:
+            from .stream import quality_height
+            det_h = quality_height(DETECT_QUALITY)
+        except Exception:
+            det_h = 1080
+        if det_url and self._want_lowres_detect() and self._src_h > det_h * 1.2:
+            self._det_url = det_url
+            self._dual_active = True
+            log.info("检测使用独立低分辨率流（%s），显示仍为 %dx%d 原始码流",
+                     DETECT_QUALITY, self._src_w, self._src_h)
+        else:
+            self._det_url = ""
+            self._dual_active = False
         fps = float(stream.average_rate) if stream.average_rate else 30.0
         self._fps = fps if 5 <= fps <= 61 else 30.0
         self._cfg = {
@@ -401,7 +466,8 @@ class RelayPipeline(threading.Thread):
                 if ts > self._stream_ts:
                     self._stream_ts = ts
                 state.push_h264(ts, data, key, self._cfg)
-                self._feed_decoder(key, data, ts, mode, pts_sec)
+                if not self._dual_active:
+                    self._feed_decoder(key, data, ts, mode, pts_sec)
                 self._stat_demux += 1
                 # 外推推送不需要每包都算（60 次/秒的 Python 快照在板端白占 CPU），
                 # 约 12 次/秒；检测完成时还会再推一次
@@ -454,9 +520,10 @@ class RelayPipeline(threading.Thread):
                 return
 
     # ---------- 解码 ----------
-    def _create_decoder(self):
+    def _create_decoder(self, name: str = "", annexb_head: bytes = b""):
         """创建检测用解码器：优先 RKMPP 硬解（VPU），不可用/失败回退 PyAV 软解。"""
-        name = self._codec_name or ("h264" if self._cfg["codec"].startswith("avc1") else "hevc")
+        name = name or self._codec_name or ("h264" if self._cfg["codec"].startswith("avc1") else "hevc")
+        head = annexb_head or self._annexb_head
         if not self._hw_decode_failed:
             try:
                 from . import hwdecode
@@ -472,15 +539,158 @@ class RelayPipeline(threading.Thread):
         # 不会立刻回收，越积越多会把 GIL 抢爆，检测帧率随之崩掉。
         ctx.thread_count = 2
         ctx.thread_type = "SLICE"
-        if self._annexb_head:
+        if head:
             try:
-                ctx.extradata = self._annexb_head
+                ctx.extradata = head
             except Exception:
                 pass
         return ctx, False
 
     def _decode_loop(self):
-        """只服务检测：硬解/软解到缩略尺寸，不进主链路。"""
+        """只服务检测：解码并缩到缩略尺寸，不进主链路。
+
+        边缘 NPU 设备 + 高分辨率网络源时，检测单独解一路低分辨率流
+        （_decode_lowres_loop）；该路失败会自动回退主码流解码（_decode_main_loop）。
+        """
+        if self._dual_active and self._det_url:
+            try:
+                self._decode_lowres_loop()
+            except Exception as exc:
+                if not self.stop_event.is_set():
+                    log.warning("低分辨率检测流异常，回退主码流解码: %s", exc)
+            if self.stop_event.is_set():
+                return
+            self._dual_active = False
+            self._need_key = True
+            self._dec_mode = ""
+            self._dec_logged = False
+            log.info("检测解码回退主码流")
+        self._decode_main_loop()
+
+    def _decode_lowres_loop(self):
+        """检测单独解一路低分辨率流（如 1080p H.264），显示端仍透传 4K 原始码流。
+
+        时间轴与主码流共用 _pts_origin（显示时间戳）：检测流晚于主码流启动、
+        落后显示进度时不等待直接追上，超前时按显示时间轴节流，保证送检帧与
+        浏览器正在显示的画面对齐。
+        """
+        from . import hwdecode
+
+        opts = hwdecode.av_options(self._det_url, "web")
+        container = av.open(self._det_url, options=opts)
+        ctx = None
+        try:
+            stream = container.streams.video[0]
+            stream.thread_type = "AUTO"
+            cc = stream.codec_context
+            name = (cc.name or "").lower()
+            extra = bytes(cc.extradata or b"")
+            if name == "vp9":
+                mode = "raw"
+                head = b""
+            else:
+                mode = "avcc" if extra[:1] == b"\x01" else "annexb"
+                head = _annexb_from_avcc(extra) if mode == "avcc" else b""
+            ctx, hw_active = self._create_decoder(name, head)
+            self._dec_mode = "rkmpp-lowres" if hw_active else "soft-lowres"
+            log.info("检测解码器就绪: 低分辨率流 %s %dx%d（%s）", name, cc.width, cc.height,
+                     self._dec_mode)
+            # 等显示时间轴基准就绪（主码流首个带 PTS 的包到达后写入）
+            deadline = time.time() + 8.0
+            while (not self.stop_event.is_set() and self._pts_origin is None
+                   and time.time() < deadline):
+                time.sleep(0.02)
+            for packet in container.demux(stream):
+                if self.stop_event.is_set():
+                    break
+                data = bytes(packet) if packet.size else b""
+                if not data:
+                    continue
+                pts_sec = None
+                try:
+                    tb = packet.time_base or stream.time_base
+                    if packet.pts is not None and tb:
+                        pts_sec = float(packet.pts * tb)
+                except Exception:
+                    pts_sec = None
+                key = bool(packet.is_keyframe)
+                origin = self._pts_origin
+                ts = time.time()
+                if pts_sec is not None and origin is not None:
+                    ts = origin[1] + (pts_sec - origin[0])
+                    wait = ts - time.time()
+                    if wait > 0:
+                        time.sleep(min(wait, 1.0))
+                payload = data
+                if mode == "avcc":
+                    payload = self._avcc_to_annexb(data)
+                    if key and head:
+                        payload = head + payload
+                p = av.Packet(payload)
+                if pts_sec is not None:
+                    try:
+                        p.pts = int(round(pts_sec * 1_000_000))
+                        p.time_base = Fraction(1, 1_000_000)
+                    except Exception:
+                        pass
+                t0 = time.perf_counter()
+                frames = ctx.decode(p)
+                _timer_decode.add("解码", time.perf_counter() - t0)
+                if not frames:
+                    continue
+                self._stat_frames += len(frames)
+                packet_ts = ts
+                try:
+                    last = frames[-1]
+                    if last.pts is not None and last.time_base and origin is not None:
+                        fb = float(last.pts * last.time_base)
+                        packet_ts = origin[1] + (fb - origin[0])
+                except Exception:
+                    pass
+                self._consume_frames(frames, packet_ts)
+        finally:
+            if ctx is not None:
+                try:
+                    ctx.close()
+                except Exception:
+                    pass
+            container.close()
+
+    def _consume_frames(self, frames, packet_ts: float):
+        """把解码出来的帧缩成模型输入并交给检测线程（检测线程忙时跳过缩放）。"""
+        for frame in frames:
+            with self._frame_lock:
+                self._last_frame = frame
+            # 高分辨率下缩放开销不小；检测线程还在推理时跳过缩放，让解码线程尽快
+            # 追上码流，否则队列积压会让被检测帧越来越旧，框整体滞后。只在算完的
+            # 那一刻才检查忙闲，中间被打断时结果直接覆盖旧帧，检测拿到的永远是最新帧。
+            with self._cond:
+                if self._detect_busy:
+                    continue
+            t0 = time.perf_counter()
+            try:
+                # 直接缩到模型输入尺寸（如 416/320），避免先缩到 640 再由 letterbox 二次缩放；
+                # 模型热更新改变 imgsz 后这里也会自动跟随。
+                width = int(getattr(self._detector, "imgsz", 0) or DETECT_WIDTH)
+                width = max(2, width // 2 * 2)
+                height = max(2, int(self._src_h * width / max(1, self._src_w)) // 2 * 2)
+                arr = _frame_to_bgr(frame, width, height)
+            except Exception as exc:
+                self._stat_fmt_err += 1
+                self._stat_fmt_err_msg = f"{type(exc).__name__}: {exc}"[:200]
+                if self._stat_fmt_err <= 3:
+                    log.warning("检测缩放/转 BGR 失败: %s", exc)
+                continue
+            _timer_decode.add("缩放转BGR", time.perf_counter() - t0)
+            with self._cond:
+                # 顺序上新帧覆盖旧帧，保证送给检测的总是最新的那一帧
+                self._latest = (packet_ts, np.ascontiguousarray(arr))
+                self._cond.notify()
+            with self._frame_lock:
+                self._detect_av = (packet_ts, frame)
+
+    def _decode_main_loop(self):
+        """主码流解码（单流模式，或低分辨率检测流失败后的回退路径）。"""
         ctx = None
         hw_active = False
         while not self.stop_event.is_set():
@@ -558,38 +768,7 @@ class RelayPipeline(threading.Thread):
             # 解不出帧时（B 帧乱序，旧帧还在解码器里）不能报「最新帧」时间戳
             if not frames:
                 continue
-
-            for frame in frames:
-                with self._frame_lock:
-                    self._last_frame = frame
-                # 高分辨率下 swscale 缩放到 DETECT_WIDTH 开销不小；检测线程还在
-                # 推理时跳过缩放，让解码线程尽快追上码流，否则队列积压会让被检测帧
-                # 越来越旧，框整体滞后。只在算完的那一刻才检查忙闲，中间被打断时
-                # 结果直接覆盖旧帧，检测拿到的永远是最新的那一帧。
-                with self._cond:
-                    if self._detect_busy:
-                        continue
-                t0 = time.perf_counter()
-                try:
-                    # 直接缩到模型输入尺寸（如 416/320），避免先缩到 640 再由 letterbox 二次缩放；
-                    # 模型热更新改变 imgsz 后这里也会自动跟随。
-                    width = int(getattr(self._detector, "imgsz", 0) or DETECT_WIDTH)
-                    height = max(2, int(self._src_h * width / max(1, self._src_w)) // 2 * 2)
-                    small = frame.reformat(width=width, height=height, format="bgr24")
-                    arr = small.to_ndarray()
-                except Exception as exc:
-                    self._stat_fmt_err += 1
-                    self._stat_fmt_err_msg = f"{type(exc).__name__}: {exc}"[:200]
-                    if self._stat_fmt_err <= 3:
-                        log.warning("检测缩放/转 BGR 失败: %s", exc)
-                    continue
-                _timer_decode.add("缩放转BGR", time.perf_counter() - t0)
-                with self._cond:
-                    # 顺序上新帧覆盖旧帧，保证送给检测的总是最新的那一帧
-                    self._latest = (packet_ts, np.ascontiguousarray(arr))
-                    self._cond.notify()
-                with self._frame_lock:
-                    self._detect_av = (packet_ts, frame)
+            self._consume_frames(frames, packet_ts)
 
     @staticmethod
     def _avcc_to_annexb(data: bytes) -> bytes:
@@ -778,13 +957,25 @@ class RelayPipeline(threading.Thread):
         t_all = time.perf_counter()
         full = None
         use_roi = getattr(getattr(vf, "format", None), "name", "") == "yuv420p"
+        # 帧可能来自低分辨率检测流（如 1080p）：整车框在显示坐标（如 4K）里，
+        # 裁图前要按帧/显示比例换算，OCR 结果坐标再按该比例换算回显示坐标
+        coord_scale = 1.0
+        try:
+            if vf.width and self._src_w and int(vf.width) != int(self._src_w):
+                coord_scale = float(self._src_w) / float(vf.width)
+        except Exception:
+            coord_scale = 1.0
         count = 0
         for track in pending:
             t0 = time.perf_counter()
             crop, offset = None, (0, 0)
+            bbox = track.bbox
+            if coord_scale != 1.0:
+                x, y, w, h = bbox
+                bbox = [x / coord_scale, y / coord_scale, w / coord_scale, h / coord_scale]
             if use_roi:
                 try:
-                    crop, offset = _crop_roi_yuv420p(vf, track.bbox)
+                    crop, offset = _crop_roi_yuv420p(vf, bbox)
                 except Exception as exc:
                     log.debug("ROI 裁剪失败，回退整帧转换: %s", exc)
                     use_roi = False
@@ -799,7 +990,7 @@ class RelayPipeline(threading.Thread):
                         log.debug("取原图失败: %s", exc)
                         return
                     _timer_ocr.add("整帧转BGR", time.perf_counter() - t1)
-                crop, offset = extract_region(full, track.bbox)
+                crop, offset = extract_region(full, bbox)
                 if crop is None:
                     continue
             _timer_ocr.add("裁ROI", time.perf_counter() - t0)
@@ -811,7 +1002,7 @@ class RelayPipeline(threading.Thread):
                 log.debug("车牌位置重定位 #%d w=%.0f ref=%.0f", track.id,
                           track.bbox[2], getattr(track, "plate_ref_w", 0.0))
             hint = None if stale else plate_hint(track)
-            self._plate.submit(track, crop, offset, hint)
+            self._plate.submit(track, crop, offset, hint, coord_scale=coord_scale)
             count += 1
             if count >= (OCR_EDGE_BATCH if self._ocr_edge else OCR_BATCH):
                 break
