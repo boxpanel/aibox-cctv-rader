@@ -106,7 +106,7 @@ start.bat
 
 - **桌面端（PyTorch 后端）**：将权重放入仓库目录
   - `yolo26s.pt`（车辆主检测）
-  - `models/yolo26s-plate-detect.pt`（车牌检测，带 4 角点）
+  - `models/yolo26n-plate-detect.pt`（车牌检测，带 4 角点）
   - `models/plate_detect.pt`（旧版车牌检测兜底）
   - `models/plate_rec_color.pth`（CRNN 车牌字符识别）
   - `models/twinlitenet.onnx`（车道线）、`models/realesr_general_x4v3.onnx`（超分，可选）

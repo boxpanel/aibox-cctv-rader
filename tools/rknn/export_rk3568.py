@@ -3,7 +3,7 @@
 
 在装有 PyTorch + Ultralytics 的机器上运行，产物写到 models/rknn/：
     yolo26s_640.onnx + yolo26s_640.meta.json          主检测（YOLO26s，1x3x640x640）
-    plate_pose_640.onnx + plate_pose_640.meta.json    车牌检测（YOLO26s-pose，1x3x640x640）
+    plate_pose_640.onnx + plate_pose_640.meta.json    车牌检测（YOLO26n-pose，1x3x640x640）
     plate_rec.onnx + plate_rec.meta.json              车牌识别 CRNN（1x3x48x168）
 
 用法（项目根目录）：
@@ -120,7 +120,7 @@ def main() -> None:
     ap.add_argument("--det-weights", default="yolo26s.pt")
     ap.add_argument("--det-imgsz", type=int, default=640)
     ap.add_argument("--det-name", default="yolo26s_640")
-    ap.add_argument("--plate-pose-weights", default="models/yolo26s-plate-detect.pt")
+    ap.add_argument("--plate-pose-weights", default="models/yolo26n-plate-detect.pt")
     ap.add_argument("--plate-pose-imgsz", type=int, default=640)
     ap.add_argument("--plate-pose-name", default="plate_pose_640")
     ap.add_argument("--plate-rec-name", default="plate_rec")

@@ -6,7 +6,8 @@
 车牌颜色，同时生成车牌小图供前端卡片展示。
 
 模型权重放在 models/ 目录：
-- yolo26s-plate-detect.pt  YOLO26-pose 车牌检测（2 类：单层/双层 + 4 角点）
+- yolo26n-plate-detect.pt  YOLO26n-pose 车牌检测（2 类：单层/双层 + 4 角点）
+- yolo26s-plate-detect.pt  旧版 YOLO26s-pose 权重（缺失 n 版时兜底）
 - plate_detect.pt          旧版 YOLOv8s 车牌检测（只有矩形框，缺角点时兜底）
 - plate_rec_color.pth      CRNN 字符 + 颜色识别
 来源 https://github.com/we0091234/yolo26-plate（上游未附独立 License，
@@ -28,7 +29,8 @@ log = logging.getLogger(__name__)
 _timer = SegmentTimer("车牌")
 
 MODEL_DIR = Path(__file__).resolve().parent.parent / "models"
-POSE_WEIGHTS = MODEL_DIR / "yolo26s-plate-detect.pt"
+POSE_WEIGHTS = MODEL_DIR / "yolo26n-plate-detect.pt"
+LEGACY_POSE_WEIGHTS = MODEL_DIR / "yolo26s-plate-detect.pt"
 DETECT_WEIGHTS = MODEL_DIR / "plate_detect.pt"
 REC_WEIGHTS = MODEL_DIR / "plate_rec_color.pth"
 # RK3568/RK3588 边缘模型（tools/rknn/export_rk3568.py / convert_rk3568.py 生成）
@@ -174,10 +176,17 @@ def get_stats() -> dict[str, int]:
         return dict(_stats)
 
 
+def _pose_weights_path() -> Path:
+    """yolo26n 车牌检测权重优先，缺失时回退旧版 yolo26s 权重。"""
+    if POSE_WEIGHTS.exists() or not LEGACY_POSE_WEIGHTS.exists():
+        return POSE_WEIGHTS
+    return LEGACY_POSE_WEIGHTS
+
+
 def _detect_weights() -> Path | None:
     """优先用带 4 角点的新版检测权重（可直接透视校正），缺失时退回旧版。"""
-    if POSE_WEIGHTS.exists():
-        return POSE_WEIGHTS
+    if POSE_WEIGHTS.exists() or LEGACY_POSE_WEIGHTS.exists():
+        return _pose_weights_path()
     if DETECT_WEIGHTS.exists():
         return DETECT_WEIGHTS
     return None
@@ -538,7 +547,7 @@ def reload_detector(weights_path: Path | None = None) -> bool:
     if _edge_active():
         path = Path(weights_path) if weights_path else POSE_RKNN
         return _reload_edge_detector(path)
-    path = Path(weights_path) if weights_path else POSE_WEIGHTS
+    path = Path(weights_path) if weights_path else _pose_weights_path()
     with _lock:
         try:
             import torch

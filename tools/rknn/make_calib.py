@@ -135,7 +135,7 @@ def main() -> None:
     ap.add_argument("--det-imgsz", type=int, default=640)
     ap.add_argument("--plate-imgsz", type=int, default=640)
     ap.add_argument("--det-weights", default="yolo26s.pt")
-    ap.add_argument("--plate-pose-weights", default="models/yolo26s-plate-detect.pt")
+    ap.add_argument("--plate-pose-weights", default="models/yolo26n-plate-detect.pt")
     ap.add_argument("--no-vehicle-crop", action="store_true", help="车牌校准集直接用整帧，不做车辆裁剪")
     args = ap.parse_args()
 
