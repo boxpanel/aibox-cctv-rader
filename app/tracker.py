@@ -14,11 +14,12 @@ LOST_HIDE_SEC = 0.6  # 超过多久没被检测到就判定「出画/消失」�
 SPEED_MAX = 1800.0  # 速度估计上限（px/s，1080p 基准）：超过视为误检抖动
 # 速度用 ~0.2s 窗口内的位移均值估计：60fps 下逐帧差分会把模型几像素的框抖动
 # 放大成上千 px/s（实测 vel 在 ±1800 之间来回翻），外推后画面里的框不停乱跳。
-VEL_WINDOW = 0.25
+VEL_WINDOW = 0.18
 VEL_MIN_SPAN = 0.06   # 窗口内至少积累该时长才估速度，避免只隔 1~2 帧就估速
 VEL_MAX_GAP = 0.25    # 距上次检测超过该时长（漏检/重配）重新累积，不沿用旧速度
-VEL_EMA_K = 0.22      # 速度 EMA 增益：压低单次检测跳变对速度的冲击
-EXTRAP_POS_RATIO = 0.25  # 外推位移不超过框宽/高的该比例，避免异常速度把框甩飞
+VEL_EMA_K = 0.32      # 速度 EMA 增益：压低单次检测跳变对速度的冲击
+EXTRAP_POS_RATIO = 0.25  # 失活/漏检轨迹的外推位移不超过框宽/高的该比例，避免旧速度把框甩飞
+FRESH_AGE_SEC = 0.15  # 距上次检测在该时长内视为正常检测延迟（不按小目标档位截断外推）
 # 中心距离兜底匹配只用于刚漏检一两帧的情况：隔了很久（>0.15s，约 9 帧）还按距离
 # 硬接会把旧轨迹接到另一辆车上，框从一处「瞬移」到另一处，看起来就是乱跳。
 BY_DIST_MAX_GAP = 0.15
@@ -36,9 +37,10 @@ CENTER_EMA_FIRST = 0.60  # 刚建轨前两帧快速锁定
 SIZE_EMA = 0.16          # 已确认轨迹宽/高 EMA（原 0.35）
 SIZE_EMA_FIRST = 0.60
 # 极端跳变限幅（围绕预测位置，阈值远高于正常抖动，不产生零均值抖动的静区偏移）：
-# 单帧中心偏差超过框尺寸 × max(25%, 6.0×帧间隔秒)、宽高变化超过 × max(30%, 3.0×间隔)
-# 才截断，防止检测框偶发整块跳到另一处时画面上的框瞬移。
-JUMP_CENTER_MIN = 0.25
+# 单帧中心偏差超过框尺寸 × max(50%, 6.0×帧间隔秒)、宽高变化超过 × max(30%, 3.0×间隔)
+# 才截断，防止检测框偶发整块跳到另一处时画面上的框瞬移；阈值留足余量，避免
+# 加速/快速目标因残差偏大被限幅后越跟越滞后。
+JUMP_CENTER_MIN = 0.50
 JUMP_CENTER_PER_SEC = 6.0
 JUMP_CENTER_MAX = 0.60
 JUMP_SIZE_MIN = 0.30
@@ -245,9 +247,11 @@ class Track:
         cx = ocx * (1 - ac) + nx * ac
         cy = ocy * (1 - ac) + ny * ac
         self.bbox = [cx - w * 0.5, cy - h * 0.5, max(w, 1.0), max(h, 1.0)]
-        # EMA 的相位滞后时间：匹配间隔 × (1-ac)/ac，外推/匹配时按速度补回
+        # 平滑滞后时间：3 帧中值滤波约滞后 1 帧，加上 EMA 相位滞后 dt×(1-ac)/ac，
+        # 外推/匹配时按速度补回，否则车越快框越落后
         if 0 < dt < VEL_MAX_GAP:
-            self._lag_sec = min(0.10, dt * (1.0 - ac) / ac)
+            median_lag = dt * (MEDIAN_LEN - 1) / 2.0
+            self._lag_sec = min(0.15, median_lag + dt * (1.0 - ac) / ac)
         else:
             self._lag_sec = 0.0
         # 速度用平滑后中心的窗口位移估计（原始检测抖动已先滤掉一层），再做 EMA 与
@@ -310,15 +314,20 @@ class Track:
         # 每次最多推 max_extrap：漏检期间速度沿用旧值，推久了框会跑到画面外。
         # 非车辆类（红绿灯/路牌/行人）大多是固定物或慢目标，误检时速度估计会冲到
         # 上千 px/s，一律不外推，只停在最后一次检测的位置。
+        age = max(0.0, ts - self.detect_ts)
         if self.active and self.cls in VEHICLE_CLASSES \
-                and (ts > self.detect_ts or self._lag_sec > 0):
-            cap = self._extrap_cap(max_extrap)
-            b = self.predict_bbox(self.detect_ts + min(max(0.0, ts - self.detect_ts), cap))
+                and (age > 0 or self._lag_sec > 0):
+            # 连续检测中的延迟（推理管线 1~5 帧 + 漏 1~2 帧）通常有 40~150ms：
+            # 小目标档位（0.04~0.10s）只用于久未检测到的旧轨迹，正常跟踪时按完整
+            # 延迟外推，否则快速运动的小车框会明显跟不上目标
+            cap = max_extrap if age <= FRESH_AGE_SEC else self._extrap_cap(max_extrap)
+            b = self.predict_bbox(self.detect_ts + min(age, cap))
             dx, dy = b[0] - x, b[1] - y
-            # 位移按框自身尺寸兜底：速度估计偶发异常时也不会把框甩出目标位置
-            max_dx, max_dy = w * EXTRAP_POS_RATIO, h * EXTRAP_POS_RATIO
-            dx = max(-max_dx, min(max_dx, dx))
-            dy = max(-max_dy, min(max_dy, dy))
+            if age > FRESH_AGE_SEC:
+                # 旧轨迹的速度可能已过时：位移再按框自身尺寸兜底，避免甩飞
+                max_dx, max_dy = w * EXTRAP_POS_RATIO, h * EXTRAP_POS_RATIO
+                dx = max(-max_dx, min(max_dx, dx))
+                dy = max(-max_dy, min(max_dy, dy))
         quad_rel = getattr(self, "plate_quad_rel", None)
         if quad_rel:
             quad = [[x + dx + u * w, y + dy + v * h] for u, v in quad_rel]
