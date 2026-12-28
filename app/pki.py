@@ -32,6 +32,7 @@ log = logging.getLogger(__name__)
 
 RENEW_BEFORE_DAYS = 30
 SIGN_TIMEOUT = (3.0, 8.0)
+CLOUD_INFO_TIMEOUT = (2.0, 4.0)
 MAX_SANS = 30
 
 
@@ -225,6 +226,17 @@ def _request_cloud_cert(cloud_url: str, key: rsa.RSAPrivateKey,
     return cert_pem, ca_pem
 
 
+def _cloud_root_fingerprint(cloud_url: str) -> str:
+    """查询云端当前 Root CA 指纹（识别云服务器是否更换）；不可达或不支持返回空串。"""
+    try:
+        resp = requests.get(f"{cloud_url}/api/pki/info", timeout=CLOUD_INFO_TIMEOUT)
+        if resp.status_code != 200:
+            return ""
+        return str(resp.json().get("sha256") or "").strip().lower()
+    except Exception:
+        return ""
+
+
 def _self_sign(crt_path: Path, key: rsa.RSAPrivateKey,
                dns: list[str], ips: list[str]) -> None:
     days = 365
@@ -278,8 +290,19 @@ def ensure_https_cert(base_dir: Path, lan_ips: list[str]) -> tuple[Path, Path]:
         and _valid_at_least(leaf, 1)
     signed_by_root = bool(leaf and root and _signed_by(leaf, root))
     cloud = _cloud_url(base_dir)
-    if leaf_long and (signed_by_root or not cloud):
-        return crt_path, key_path
+    if leaf_long:
+        if not cloud:
+            return crt_path, key_path
+        cloud_fp = _cloud_root_fingerprint(cloud)
+        if cloud_fp:
+            # 云端可达：仅当本地证书由当前云端的 Root CA 签发时才复用；
+            # 服务器 IP 变更（Root CA 指纹不同）时重新向新服务器申请
+            root_fp = root.fingerprint(hashes.SHA256()).hex().lower() if root is not None else ""
+            if cloud_fp == root_fp:
+                return crt_path, key_path
+        elif signed_by_root:
+            # 云端暂不可达/不支持查询：沿用已有云端证书
+            return crt_path, key_path
     if cloud:
         try:
             cert_pem, ca_pem = _request_cloud_cert(cloud, key, dns, ips)
