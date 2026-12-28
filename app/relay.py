@@ -24,7 +24,7 @@ import cv2
 import numpy as np
 
 from .pipeline import (
-    Pipeline, PlateWorker, PLATE_GOOD_CONF, get_detector, plate_hint,
+    Pipeline, PlateWorker, PLATE_GOOD_CONF, PLATE_UPLOAD_CONF, get_detector, plate_hint,
 )
 from .tracker import plate_stale
 from . import cloud_sync
@@ -254,6 +254,12 @@ class RelayPipeline(threading.Thread):
         self._hi_evt_batch = threading.Event()
         self._hi_collecting = False
         self._hi_batch: list = []
+        # 检测样本与车牌样本共用一个 4K 抓图请求队列：同一时刻只允许一个线程等待关键帧
+        self._hi_capture_lock = threading.Lock()
+        # 车牌（rec / pdet）样本后台上报：在 4K 高清帧上重裁车辆并重跑车牌定位/识别，
+        # 走独立线程避免等待关键帧（可达数秒）阻塞车牌 OCR 主流程
+        self._plate_sample_q: queue.Queue = queue.Queue(maxsize=4)
+        self._plate_reporter: threading.Thread | None = None
 
         # 资源策略（run() 里按 detector 的实际推理设备从 hardware.policy() 取）：
         # 轻量化 OCR（关闭 TTA/分带）、OCR 间隔/批量、双流检测、cv2 线程数都随设备档位变
@@ -328,7 +334,7 @@ class RelayPipeline(threading.Thread):
             self._apply_far_config(detector)
             self._apply_fastdet(detector)
             state.set_status(device=getattr(detector, "device_label", ""), message="正在分析")
-            self._plate = PlateWorker()
+            self._plate = PlateWorker(sample_sink=self._queue_plate_sample)
             self._plate.start()
             state.set_status(message="模型加载中...")
             warmup(block=True)
@@ -610,7 +616,17 @@ class RelayPipeline(threading.Thread):
             return None
 
     def _request_hi_capture(self, timeout: float = 6.0):
-        """等下一个主码流关键帧并硬解一帧原分辨率 BGR（4K 抓图），失败返回 None。"""
+        """等下一个主码流关键帧并硬解一帧原分辨率 BGR（4K 抓图）。
+
+        返回 (img, frame_ts)：img 为原分辨率 BGR 图，frame_ts 为该帧按主码流
+        PTS 映射到显示时间轴的时刻（用于按轨迹外推车辆位置）；失败返回 None。
+        """
+        if not self._hi_enabled:
+            return None
+        with self._hi_capture_lock:
+            return self._request_hi_capture_locked(timeout)
+
+    def _request_hi_capture_locked(self, timeout: float = 6.0):
         if not self._hi_enabled:
             return None
         with self._hi_lock:
@@ -644,6 +660,8 @@ class RelayPipeline(threading.Thread):
                 except Exception:
                     pass
             frame = None
+            frame_pts = None
+            frame_tb = None
             for payload, pts_sec, _ts in batch:
                 pkt = av.Packet(payload)
                 if pts_sec is not None:
@@ -654,8 +672,22 @@ class RelayPipeline(threading.Thread):
                         pass
                 fr = ctx.decode(pkt)
                 if fr:
+                    # 取批次里最后解出的帧：它最接近当前检测/OCR 时刻，按轨迹外推
+                    # 车辆位置时偏差最小（只解关键帧本身会落后半个批次时长）
                     frame = fr[-1]
-                    break
+                    frame_pts = frame.pts
+                    frame_tb = frame.time_base
+            try:
+                # 冲掉解码器重排缓冲里最后几帧：硬件解码器会滞后约 3~4 帧才吐帧，
+                # flush 后能拿到批次最后一包对应的最新画面
+                tail = ctx.decode(None)
+                if tail:
+                    f = tail[-1]
+                    frame = f
+                    frame_pts = f.pts
+                    frame_tb = f.time_base
+            except Exception:
+                pass
             try:
                 ctx.close()
             except Exception:
@@ -664,9 +696,19 @@ class RelayPipeline(threading.Thread):
                 log.debug("高清关键帧解码未出帧（%s，包数=%d）", self._hi_codec, len(batch))
                 return None
             arr = frame.to_ndarray(format="bgr24")
+            frame_ts = None
+            try:
+                origin = self._pts_origin
+                if frame_pts is not None and origin is not None:
+                    fb = float(frame_pts * (frame_tb or Fraction(1, 1_000_000)))
+                    frame_ts = float(origin[1]) + (fb - float(origin[0]))
+            except Exception:
+                frame_ts = None
+            if frame_ts is None:
+                frame_ts = float(batch[-1][2] or time.time())
             log.info("高清样本抓图成功: %dx%d %s（等待 %.0fms）",
                      arr.shape[1], arr.shape[0], self._hi_codec, (time.time() - t0) * 1000)
-            return np.ascontiguousarray(arr)
+            return np.ascontiguousarray(arr), frame_ts
         except Exception as exc:
             log.debug("高清关键帧解码失败: %s", exc)
             return None
@@ -675,14 +717,18 @@ class RelayPipeline(threading.Thread):
         """为标注样本抓一张高清原图，并在该图上重跑检测让框与图对齐。"""
         if not self._hi_enabled or self._detector is None:
             return None
-        img = self._request_hi_capture()
+        cap = self._request_hi_capture()
+        if not cap:
+            return None
+        img, _frame_ts = cap
         if img is None:
             return None
         h, w = img.shape[:2]
         boxes: list[dict] = []
+        weak: list[dict] = []
         try:
-            dets = self._detector.detect(img, conf=float(self.conf or 0.42))
-            weak = list(getattr(self._detector, "last_weak", None) or [])
+            # weak_out：不覆盖主检测线程共用的 detector.last_weak
+            dets = self._detector.detect(img, conf=float(self.conf or 0.42), weak_out=weak)
         except Exception as exc:
             log.debug("高清样本重检失败: %s", exc)
             dets, weak = [], []
@@ -731,14 +777,162 @@ class RelayPipeline(threading.Thread):
                 continue
             dets, weak, dw, dh, ts = req
             try:
-                cloud_sync.report_detections(
-                    None, dets, weak,
-                    frame_fn=lambda: self._report_frame_bgr(ts),
-                    det_size=(dw, dh),
-                    hi_capture_fn=self._capture_det_hi_sample,
-                )
+                if self._hi_enabled:
+                    # 有高清抓图能力：只用 4K 关键帧重检后的画面；抓不到就跳过，
+                    # 不回退低清检测流，保证上传的一定是源最高画质
+                    cloud_sync.report_detections(
+                        None, dets, weak, frame_fn=None, det_size=(dw, dh),
+                        hi_capture_fn=self._capture_det_hi_sample,
+                    )
+                elif self._dual_active:
+                    # 主码流比检测流清晰但高清抓图不可用：不上传低清样本
+                    continue
+                else:
+                    cloud_sync.report_detections(
+                        None, dets, weak,
+                        frame_fn=lambda: self._report_frame_bgr(ts),
+                        det_size=(dw, dh),
+                    )
             except Exception as exc:
                 log.debug("检测样本上报异常: %s", exc)
+
+    # ---------- 车牌（rec / pdet）高画质样本后台上报 ----------
+    def _queue_plate_sample(self, job: dict) -> None:
+        """PlateWorker 回调：车牌样本交给后台线程做高清抓图与上报，避免阻塞 OCR。"""
+        try:
+            self._plate_sample_q.put_nowait(job)
+        except queue.Full:
+            log.debug("车牌样本队列已满，跳过本次样本上报")
+
+    def _plate_reporter_loop(self):
+        while not self.stop_event.is_set():
+            try:
+                job = self._plate_sample_q.get(timeout=0.5)
+            except queue.Empty:
+                continue
+            try:
+                self._report_plate_sample(job)
+            except Exception as exc:
+                log.debug("车牌样本上报异常: %s", exc)
+
+    def _capture_plate_hi_sample(self, track):
+        """在主码流高清（如 4K）帧上裁出目标车辆原分辨率区域并重跑车牌定位/识别。
+
+        高清帧是等来的下一个关键帧，比 OCR 取图时刻晚：按轨迹外推目标在该帧时刻
+        的位置再裁（并留边距兜住外推误差与两路流的时间差），在裁图上重跑车牌检测/
+        识别，让上传的样本图与坐标都来自高清画面本身。失败返回 None。
+        """
+        if not self._hi_enabled:
+            return None
+        cap = self._request_hi_capture()
+        if not cap:
+            return None
+        img, frame_ts = cap
+        if img is None:
+            return None
+        fh, fw = img.shape[:2]
+        bbox = None
+        tracker = self._tracker
+        tid = getattr(track, "id", None)
+        tr = None
+        if tracker is not None and tid is not None:
+            try:
+                tr = tracker.tracks.get(tid)
+            except Exception:
+                tr = None
+        if tr is not None:
+            try:
+                bbox = tr.at(frame_ts, max_extrap=2.0)[0]
+                # 高清帧时刻可能略早于最近一次检测（等关键帧批次 + 解码耗时）：
+                # Track.at 只按速度向前外推，这里往回修正到帧时刻
+                dt = float(frame_ts) - float(getattr(tr, "detect_ts", frame_ts) or frame_ts)
+                if dt < -0.02:
+                    dt = max(dt, -1.0)
+                    vel = getattr(tr, "vel", None) or (0.0, 0.0)
+                    bbox = [bbox[0] + float(vel[0]) * dt, bbox[1] + float(vel[1]) * dt,
+                            bbox[2], bbox[3]]
+            except Exception:
+                bbox = None
+        if not bbox:
+            try:
+                bbox = list(track.bbox)
+            except Exception:
+                return None
+        try:
+            x, y, w, h = (float(v) for v in bbox)
+        except (TypeError, ValueError):
+            return None
+        if w <= 0 or h <= 0:
+            return None
+        # 边距比 1080p 裁图略大：关键帧比检测帧晚，外推/时间对齐误差靠边距兜住
+        pad_x, pad_y = w * 0.14, h * 0.16
+        x0 = max(0, int(x - pad_x))
+        y0 = max(0, int(y - pad_y))
+        x1 = min(fw, int(x + w + pad_x))
+        y1 = min(fh, int(y + h + pad_y))
+        if x1 - x0 < 12 or y1 - y0 < 12:
+            return None
+        crop = np.ascontiguousarray(img[y0:y1, x0:x1])
+        try:
+            from .ocr import read_plate_crop
+            from . import plate as plate_mod
+            result = read_plate_crop(crop, (0, 0))
+            weak = plate_mod.get_last_weak()
+            located, decoded = plate_mod.get_last_status()
+        except Exception as exc:
+            log.debug("高清车牌样本识别失败: %s", exc)
+            return None
+        conf = 0.0
+        if result:
+            conf = max(float(result.get("conf") or 0.0),
+                       float(result.get("det_conf") or 0.0))
+        return {"crop": crop, "result": result, "weak": weak,
+                "located": located, "decoded": decoded, "conf": conf}
+
+    def _report_plate_sample(self, job: dict) -> None:
+        """后台上报车牌样本：4K 源先在主码流高清帧上重裁车辆并重跑车牌识别。"""
+        track = job.get("track")
+        result = job.get("result")
+        prev_plate = job.get("prev_plate")
+        crop = job.get("crop")
+        weak = job.get("weak") or []
+        located = bool(job.get("located"))
+        decoded = bool(job.get("decoded"))
+        conf = float(job.get("conf") or 0.0)
+        if not cloud_sync.plate_sample_due(
+                track, result, prev_plate=prev_plate, good_conf=PLATE_UPLOAD_CONF,
+                weak=weak, located=located, conf=conf):
+            return
+        hi_used = False
+        if self._hi_enabled:
+            hi = self._capture_plate_hi_sample(track)
+            if hi is None:
+                log.debug("高清车牌样本抓取失败，跳过本次上报（不上传低清样本）")
+                return
+            crop = hi["crop"]
+            result = hi["result"]
+            weak = hi["weak"]
+            located = hi["located"]
+            decoded = hi["decoded"]
+            conf = hi["conf"]
+            hi_used = True
+            log.info("高清车牌样本抓图成功: 车辆区域 %dx%d（重识别置信度 %.2f）",
+                     crop.shape[1], crop.shape[0], conf)
+        elif self._dual_active:
+            # 主码流比检测流清晰但当前无法抓高清帧：不上传低清样本
+            return
+        extra = {"hi": True} if hi_used else None
+        try:
+            cloud_sync.report_result(track, result, prev_plate=prev_plate,
+                                     good_conf=PLATE_UPLOAD_CONF, extra=extra)
+        except Exception:
+            log.debug("车牌识别样本上报失败", exc_info=True)
+        try:
+            cloud_sync.report_plate_detections(
+                crop, weak, extra=extra, located=located, decoded=decoded,
+                conf=conf, result=result)
+        except Exception:
+            log.debug("车牌检测样本上报失败", exc_info=True)
 
     def _far_crop(self, cfg: dict, ts: float):
         """从被检测帧的 YUV 平面裁出远景 ROI（或整帧）并转 BGR，返回 (bgr, (x0, y0))。"""
@@ -1484,6 +1678,10 @@ class RelayPipeline(threading.Thread):
             self._det_reporter = threading.Thread(
                 target=self._det_reporter_loop, daemon=True, name="det-sample-reporter")
             self._det_reporter.start()
+        if self._plate_reporter is None:
+            self._plate_reporter = threading.Thread(
+                target=self._plate_reporter_loop, daemon=True, name="plate-sample-reporter")
+            self._plate_reporter.start()
         # 小目标过滤：远景十几像素宽的噪声目标不建轨（详见 tracker.update）
         tracker = Tracker(min_vehicle_w=TRACK_MIN_CAR_W * self._src_w / 1920,
                           frame_size=(self._src_w, self._src_h))

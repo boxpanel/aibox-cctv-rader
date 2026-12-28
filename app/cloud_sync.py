@@ -325,8 +325,77 @@ def _upload_loop() -> None:
                 log.debug("样本上报失败: %s", exc)
 
 
+SAMPLE_MAX_BYTES = 4 * 1024 * 1024  # 与服务端 /api/label/samples 的单张图片上限一致
+
+
+def _pdet_best(conf: float, result: dict | None) -> float:
+    """车牌定位/识别的综合置信度：优先用入参，缺省回退到识别结果里的置信度。"""
+    best = float(conf or 0.0)
+    if not best and result:
+        best = max(float(result.get("conf") or 0.0), float(result.get("det_conf") or 0.0))
+    return best
+
+
+def rec_needs_report(result: dict | None, prev_plate: str | None = None,
+                     good_conf: float = 0.9) -> bool:
+    """车牌识别结果是否属于需送审的难例（与 report_result 的准入条件一致，只读判断）。"""
+    if not CLOUD_URL or not AUTO_UPLOAD or not result:
+        return False
+    if not (result.get("raw_image") or result.get("image")):
+        return False
+    text = result.get("text") or ""
+    conf = float(result.get("conf") or 0.0)
+    valid = bool(result.get("valid"))
+    conflict = bool(valid and prev_plate and prev_plate != text)
+    return not (valid and conf >= good_conf and not conflict)
+
+
+def pdet_needs_report(weak: list[dict] | None, located: bool = False,
+                      conf: float = 0.0, result: dict | None = None) -> bool:
+    """车牌定位结果是否属于需送审的难例（与 report_plate_detections 的准入条件一致）。"""
+    if not CLOUD_URL or not AUTO_UPLOAD:
+        return False
+    if located and _pdet_best(conf, result) >= PDET_UPLOAD_CONF:
+        return False
+    return bool(weak) or bool(located)
+
+
+def plate_sample_due(track, result: dict | None, prev_plate: str | None = None,
+                     good_conf: float = 0.9, weak: list[dict] | None = None,
+                     located: bool = False, conf: float = 0.0) -> bool:
+    """这次车牌结果是否大概率触发样本上报（含节流/去重判断，只读不改状态）。
+
+    中继管线用它决定是否值得为样本等待并硬解高清（如 4K）主码流关键帧，避免为
+    会被节流/去重拦掉的结果白抓图；真正的上报仍由 report_result /
+    report_plate_detections 内部再判一次。
+    """
+    if not CLOUD_URL or not AUTO_UPLOAD:
+        return False
+    now = time.time()
+    if pdet_needs_report(weak, located=located, conf=conf, result=result) \
+            and now - _pdet_last_ts >= PDET_REPORT_SEC:
+        return True
+    if rec_needs_report(result, prev_plate=prev_plate, good_conf=good_conf):
+        text = result.get("text") or ""
+        rconf = float(result.get("conf") or 0.0)
+        rvalid = bool(result.get("valid"))
+        last = getattr(track, "_cloud_last", None)
+        blocked = False
+        if last is not None:
+            last_text, last_valid, last_conf = last
+            if text == last_text and rvalid == last_valid and rconf < last_conf + 0.1:
+                blocked = True
+        if not blocked:
+            dedup_key = (text, rvalid, round(rconf, 1))
+            with _recent_lock:
+                last_ts = _recent.get(dedup_key, 0.0)
+            if not (now - last_ts < 30 and last is None):
+                return True
+    return False
+
+
 def report_result(track, result, prev_plate: str | None = None,
-                  good_conf: float = 0.9) -> None:
+                  good_conf: float = 0.9, extra: dict | None = None) -> None:
     """从 PlateWorker 调用：把低质/非法/冲突结果作为难例上报。
 
     置信度低于 good_conf（默认 0.9）的结果一律上报；同一轨迹同一结果不重复上报；
@@ -334,7 +403,8 @@ def report_result(track, result, prev_plate: str | None = None,
     """
     if not CLOUD_URL or not AUTO_UPLOAD or not result:
         return
-    image = result.get("image") or b""
+    # 优先原分辨率车牌裁剪（最高画质）；预览图经过插值放大，仅作兜底
+    image = result.get("raw_image") or result.get("image") or b""
     if not image:
         return
     text = result.get("text") or ""
@@ -363,9 +433,10 @@ def report_result(track, result, prev_plate: str | None = None,
             for k in [k for k, v in _recent.items() if now - v > 300]:
                 _recent.pop(k, None)
 
-    extra = {"ocr_attempts": getattr(track, "ocr_attempts", 0)}
+    extra_info = dict(extra or {})
+    extra_info["ocr_attempts"] = getattr(track, "ocr_attempts", 0)
     if conflict:
-        extra["conflict"] = prev_plate
+        extra_info["conflict"] = prev_plate
     submit_report(
         image,
         pred_text=text,
@@ -374,7 +445,7 @@ def report_result(track, result, prev_plate: str | None = None,
         valid=valid,
         source="auto",
         track_id=getattr(track, "id", None),
-        extra=extra,
+        extra=extra_info,
     )
 
 
@@ -490,33 +561,24 @@ def report_detections(frame, detections: list[dict] | None,
 
     import cv2
 
+    # 始终上传原分辨率画面（4K 源就上传 4K）：只用 JPEG 质量阶梯适配服务端
+    # 4MB 上限，不再缩小分辨率
     img = frame
-    # 1080p 原图直接上传（保留标注细节）；超过 1920 宽的再等比缩到 1920
-    if not hi_used and w > 1920:
-        scale = 1920 / w
-        img = cv2.resize(frame, (1920, max(1, int(h * scale))), interpolation=cv2.INTER_AREA)
-    quality = 85 if hi_used else 82
+    quality = 90
     ok, buf = cv2.imencode(".jpg", img, [cv2.IMWRITE_JPEG_QUALITY, quality])
     if not ok:
         return False
     image_bytes = buf.tobytes()
-    limit = 4 * 1024 * 1024
-    while len(image_bytes) > limit and quality > 45:
+    limit = SAMPLE_MAX_BYTES
+    while len(image_bytes) > limit and quality > 30:
         quality -= 15
         ok, buf = cv2.imencode(".jpg", img, [cv2.IMWRITE_JPEG_QUALITY, quality])
         if not ok:
             return False
         image_bytes = buf.tobytes()
-    if len(image_bytes) > limit and img.shape[1] > 1920:
-        scale = 1920 / img.shape[1]
-        img = cv2.resize(img, (1920, max(1, int(img.shape[0] * scale))),
-                         interpolation=cv2.INTER_AREA)
-        ok, buf = cv2.imencode(".jpg", img, [cv2.IMWRITE_JPEG_QUALITY, 82])
-        if not ok:
-            return False
-        image_bytes = buf.tobytes()
-        if len(image_bytes) > limit:
-            return False
+    if len(image_bytes) > limit:
+        log.debug("检测样本图片超过服务端大小限制（%d 字节），跳过上传", len(image_bytes))
+        return False
 
     info = dict(extra or {})
     info["weak"] = len(useful)
@@ -544,9 +606,7 @@ def report_plate_detections(crop, weak: list[dict] | None,
     global _pdet_last_ts
     if not CLOUD_URL or not AUTO_UPLOAD or crop is None:
         return False
-    best = float(conf)
-    if not best and result:
-        best = max(float(result.get("conf") or 0.0), float(result.get("det_conf") or 0.0))
+    best = _pdet_best(conf, result)
     if located and best >= PDET_UPLOAD_CONF:
         return False
     # 既没候选框也没定位结果的样本无从标注，跳过
@@ -593,30 +653,34 @@ def report_plate_detections(crop, weak: list[dict] | None,
             for k in [k for k, v in _pdet_recent.items() if now - v > 600]:
                 _pdet_recent.pop(k, None)
 
+    if not _take_quota("pdet", PDET_REPORT_DAILY):
+        return False
+
     import cv2
 
+    # 车辆裁图来自源最高画质帧（4K 源即 4K 原生像素），不再降采样到 1280；
+    # 只用 JPEG 质量阶梯适配服务端 4MB 上限
     img = crop
-    if w > 1280:
-        scale = 1280 / w
-        img = cv2.resize(crop, (1280, max(1, int(h * scale))), interpolation=cv2.INTER_AREA)
-    ok, buf = cv2.imencode(".jpg", img, [cv2.IMWRITE_JPEG_QUALITY, 85])
+    quality = 90
+    ok, buf = cv2.imencode(".jpg", img, [cv2.IMWRITE_JPEG_QUALITY, quality])
     if not ok:
         return False
     image_bytes = buf.tobytes()
-    if len(image_bytes) > 4 * 1024 * 1024:
-        ok, buf = cv2.imencode(".jpg", img, [cv2.IMWRITE_JPEG_QUALITY, 60])
+    limit = SAMPLE_MAX_BYTES
+    while len(image_bytes) > limit and quality > 30:
+        quality -= 15
+        ok, buf = cv2.imencode(".jpg", img, [cv2.IMWRITE_JPEG_QUALITY, quality])
         if not ok:
             return False
         image_bytes = buf.tobytes()
-        if len(image_bytes) > 4 * 1024 * 1024:
-            return False
+    if len(image_bytes) > limit:
+        log.debug("车牌检测样本图片超过服务端大小限制（%d 字节），跳过上传", len(image_bytes))
+        return False
 
     info = dict(extra or {})
     info["weak"] = len(boxes)
     info["conf"] = round(best, 3)
     info["located"] = bool(located)
-    if not _take_quota("pdet", PDET_REPORT_DAILY):
-        return False
     ok = submit_report(image_bytes, kind="pdet", boxes=boxes, source="auto", extra=info)
     if ok:
         _pdet_last_ts = now

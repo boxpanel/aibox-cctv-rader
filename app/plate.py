@@ -827,6 +827,14 @@ def _preview(roi: np.ndarray) -> bytes:
     return buf.tobytes() if ok else b""
 
 
+def _native_jpeg(roi: np.ndarray) -> bytes:
+    """车牌区域原分辨率裁剪（不缩放、不插值放大），作为最高画质标注样本上传。"""
+    if roi is None or getattr(roi, "size", 0) == 0:
+        return b""
+    ok, buf = cv2.imencode(".jpg", roi, [cv2.IMWRITE_JPEG_QUALITY, 95])
+    return buf.tobytes() if ok else b""
+
+
 def _text_ok(text: str) -> bool:
     """严格校验：省份简称 + 字母 + 4~5 位字母数字（7 位普通牌 / 8 位新能源牌）。"""
     if len(text) not in (7, 8):
@@ -966,7 +974,9 @@ def _detect_region(img: np.ndarray, offset, conf: float, imgsz: int = DETECT_SIZ
         else:
             bump("ok")
         t0 = time.perf_counter()
-        preview = _preview(_split_merge(roi) if double else roi)
+        body = _split_merge(roi) if double else roi
+        preview = _preview(body)
+        raw = _native_jpeg(body)
         _timer.add("预览", time.perf_counter() - t0)
         quad = None
         if quads is not None:
@@ -986,6 +996,7 @@ def _detect_region(img: np.ndarray, offset, conf: float, imgsz: int = DETECT_SIZ
             "bbox": [x1 + ox, y1 + oy, bw, bh],
             "quad": quad,
             "image": preview,
+            "raw_image": raw,
         })
     return out
 
@@ -1018,6 +1029,7 @@ def recognize_plate_box(crop: np.ndarray, bbox, offset=(0, 0), quad=None):
         return None
     t0 = time.perf_counter()
     preview = _preview(roi)
+    raw = _native_jpeg(roi)
     _timer.add("预览", time.perf_counter() - t0)
     return {
         "text": text,
@@ -1030,6 +1042,7 @@ def recognize_plate_box(crop: np.ndarray, bbox, offset=(0, 0), quad=None):
         "bbox": [round(float(v), 1) for v in bbox],
         "quad": quad,
         "image": preview,
+        "raw_image": raw,
     }
 
 

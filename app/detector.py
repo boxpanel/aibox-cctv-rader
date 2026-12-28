@@ -547,12 +547,14 @@ class Detector:
         log.warning("检测推理异常缓慢（%.0fms/帧，推理设备 %s，cuda 可用 %s，线程数 %d）",
                     cost_ms, dev, cuda_ok, threading.active_count())
 
-    def detect(self, frame, conf: float = 0.35) -> list[dict]:
+    def detect(self, frame, conf: float = 0.35, weak_out: list | None = None) -> list[dict]:
+        """检测一帧。weak_out 非空时弱检出写入该列表而不覆盖共享的 last_weak，
+        供后台线程（如高清样本重检）并发调用，避免干扰主检测线程读取 last_weak。"""
         if self._edge is not None:
-            return self._detect_edge(frame, conf)
-        return self._detect_torch(frame, conf)
+            return self._detect_edge(frame, conf, weak_out=weak_out)
+        return self._detect_torch(frame, conf, weak_out=weak_out)
 
-    def _detect_edge(self, frame, conf: float) -> list[dict]:
+    def _detect_edge(self, frame, conf: float, weak_out: list | None = None) -> list[dict]:
         """RKNN/ONNX 边缘推理：letterbox → 推理 → 解码/NMS，输出格式与原 PyTorch 路径一致。"""
         h, w = frame.shape[:2]
         min_conf = max(0.05, conf * WEAK_CONF_RATIO)
@@ -578,10 +580,10 @@ class Detector:
                 outs[0], ratio, pad, conf=min_conf, iou=0.7,
                 num_classes=self._edge_num_classes,
             )
-        return self.format_edge_preds(preds, w, h, conf, cost_ms=cost_ms)
+        return self.format_edge_preds(preds, w, h, conf, cost_ms=cost_ms, weak_out=weak_out)
 
     def format_edge_preds(self, preds, w: int, h: int, conf: float,
-                          cost_ms: float | None = None) -> list[dict]:
+                          cost_ms: float | None = None, weak_out: list | None = None) -> list[dict]:
         """把 (cls_id, score, xyxy) 序列过滤成项目统一的检测框结构。
 
         原生零拷贝 C++ 后处理路径与 RKNNLite 路径共用：按类别最低置信度过滤、
@@ -613,7 +615,10 @@ class Detector:
                 "bbox": [x1, y1, x2 - x1, y2 - y1],
                 "source": "coco",
             })
-        self.last_weak = weak
+        if weak_out is not None:
+            weak_out.extend(weak)
+        else:
+            self.last_weak = weak
         self.last_pred_count = len(preds)
         out = _cap_vehicle_boxes(_dedupe(out), w, h)
         self.last_keep_count = len(out)
@@ -782,7 +787,7 @@ class Detector:
         self.far_passes += 1
         return out
 
-    def _detect_torch(self, frame, conf: float) -> list[dict]:
+    def _detect_torch(self, frame, conf: float, weak_out: list | None = None) -> list[dict]:
         # 推理阈值压低到正式阈值的一半，把边界弱检出留给难例上报
         model = self.model
         results = self._predict(model, frame, max(0.05, conf * WEAK_CONF_RATIO))
@@ -827,7 +832,10 @@ class Detector:
                     "source": "sign",
                 })
 
-        self.last_weak = weak
+        if weak_out is not None:
+            weak_out.extend(weak)
+        else:
+            self.last_weak = weak
         return _cap_vehicle_boxes(_dedupe(out), w, h)
 
 
@@ -881,7 +889,12 @@ def _dedupe(items: list[dict]) -> list[dict]:
             both_vehicle = item["cls"] in VEHICLE_CLASSES and other["cls"] in VEHICLE_CLASSES
             if not (same_group or both_vehicle):
                 continue
-            if _iou(item["bbox"], other["bbox"]) > 0.55 or _containment(item["bbox"], other["bbox"]) > 0.75:
+            # 车辆（远处/遮挡时模型常给同一辆车输出两个略偏的框，实测 IoU≈0.4、
+            # 包含度≈0.6；NMS 0.7 与旧的宽松阈值都拦不住）用更严格的合并阈值，
+            # 避免同一辆车被跟踪成多条轨迹、画面叠出多个框
+            iou_thr, contain_thr = (0.40, 0.60) if both_vehicle else (0.55, 0.75)
+            if _iou(item["bbox"], other["bbox"]) >= iou_thr \
+                    or _containment(item["bbox"], other["bbox"]) >= contain_thr:
                 duplicate = True
                 break
         if not duplicate:

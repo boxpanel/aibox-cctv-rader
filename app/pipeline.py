@@ -220,12 +220,16 @@ def apply_plate_result(track, result, ref_bbox=None) -> None:
 class PlateWorker(threading.Thread):
     """独立线程做车牌 OCR，避免阻塞检测主循环造成卡顿。"""
 
-    def __init__(self):
+    def __init__(self, sample_sink=None):
         super().__init__(daemon=True, name="plate-ocr")
         self._queue: queue.Queue = queue.Queue(maxsize=12)
         self._pending: set[int] = set()
         self._lock = threading.Lock()
         self._stop = threading.Event()
+        # 传入 sample_sink 时把待上报的车牌样本交给外部后台线程处理（中继管线
+        # 需要在最高画质帧上重裁车辆再上传，且等待高清关键帧不能阻塞 OCR 线程）；
+        # 不传则沿用原逻辑在当前线程直接上报
+        self._sample_sink = sample_sink
 
     def submit(self, track, crop, offset, hint=None, coord_scale: float = 1.0) -> None:
         """提交一帧车辆裁图给 OCR。
@@ -313,25 +317,44 @@ class PlateWorker(threading.Thread):
                         result["_rel"] = rel
                     apply_plate_result(track, result, ref_bbox)
                     t0 = time.perf_counter()
-                    try:
-                        cloud_sync.report_result(
-                            track, result, prev_plate=prev_plate, good_conf=PLATE_UPLOAD_CONF
-                        )
-                    except Exception:
-                        pass
-                    _timer_plate.add("上报结果", time.perf_counter() - t0)
-                    t0 = time.perf_counter()
-                    try:
-                        from . import plate as plate_mod
-                        weak = plate_mod.get_last_weak()
-                        located, decoded = plate_mod.get_last_status()
-                        cloud_sync.report_plate_detections(
-                            crop, weak, located=located, decoded=decoded,
-                            conf=float(track.plate_conf or 0.0),
-                        )
-                    except Exception:
-                        pass
-                    _timer_plate.add("上报弱检出", time.perf_counter() - t0)
+                    if self._sample_sink is not None:
+                        try:
+                            from . import plate as plate_mod
+                            weak = plate_mod.get_last_weak()
+                            located, decoded = plate_mod.get_last_status()
+                            self._sample_sink({
+                                "track": track,
+                                "crop": crop,
+                                "result": result,
+                                "prev_plate": prev_plate,
+                                "weak": weak,
+                                "located": located,
+                                "decoded": decoded,
+                                "conf": float(track.plate_conf or 0.0),
+                            })
+                        except Exception:
+                            pass
+                        _timer_plate.add("上报弱检出", time.perf_counter() - t0)
+                    else:
+                        try:
+                            cloud_sync.report_result(
+                                track, result, prev_plate=prev_plate, good_conf=PLATE_UPLOAD_CONF
+                            )
+                        except Exception:
+                            pass
+                        _timer_plate.add("上报结果", time.perf_counter() - t0)
+                        t0 = time.perf_counter()
+                        try:
+                            from . import plate as plate_mod
+                            weak = plate_mod.get_last_weak()
+                            located, decoded = plate_mod.get_last_status()
+                            cloud_sync.report_plate_detections(
+                                crop, weak, located=located, decoded=decoded,
+                                conf=float(track.plate_conf or 0.0),
+                            )
+                        except Exception:
+                            pass
+                        _timer_plate.add("上报弱检出", time.perf_counter() - t0)
             except Exception as exc:
                 log.warning("车牌识别失败 #%d: %s", track.id, exc)
             finally:

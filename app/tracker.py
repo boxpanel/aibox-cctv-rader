@@ -33,6 +33,19 @@ def iou(a, b) -> float:
     return inter / union if union > 0 else 0.0
 
 
+def containment(a, b) -> float:
+    """交集占较小框面积的比例（一个框被另一个框包住多少）。"""
+    ax, ay, aw, ah = a
+    bx, by, bw, bh = b
+    x1 = max(ax, bx)
+    y1 = max(ay, by)
+    x2 = min(ax + aw, bx + bw)
+    y2 = min(ay + ah, by + bh)
+    inter = max(0.0, x2 - x1) * max(0.0, y2 - y1)
+    smaller = min(aw * ah, bw * bh)
+    return inter / smaller if smaller > 0 else 0.0
+
+
 # 车辆框相对上次定位车牌时的宽度变化超过这个比例，就重新定位一次车牌：
 # 车辆驶近/驶远时视角会从正后方变成斜后方，车牌在车身框里的相对位置会变，
 # 一直用旧的归一化位置会让黄框飘到车顶/车尾外。
@@ -316,6 +329,18 @@ class Tracker:
             track.cls in VEHICLE_CLASSES and det["cls"] in VEHICLE_CLASSES
         )
 
+    @staticmethod
+    def _is_duplicate(det, cls, bbox, iou_thr: float = 0.30,
+                      contain_thr: float = 0.50) -> bool:
+        """剩余检测框与已占用检测框是否指向同一目标（同类或同为车辆且高度重叠）。"""
+        dcls = det.get("cls")
+        same = dcls == cls
+        both_vehicle = dcls in VEHICLE_CLASSES and cls in VEHICLE_CLASSES
+        if not (same or both_vehicle):
+            return False
+        db = det.get("bbox") or [0, 0, 0, 0]
+        return iou(db, bbox) >= iou_thr or containment(db, bbox) >= contain_thr
+
     def _assign(self, tids, dets, ts: float, thr: float, by_distance: bool = False):
         """按预测位置给轨迹分配检测（贪心，按 IoU 从高到低或距离从近到远）。"""
         cands = []
@@ -401,17 +426,29 @@ class Tracker:
         det_pairs.extend(pairs3)
 
         # 4) 失活轨迹 + 剩余检测：找回被短暂遮挡/漏检的车，延续原来的车牌
-        rest_d = [d for i, d in enumerate(high) if i not in used_d]
+        #    先剔除与已匹配检测框高度重叠的剩余框：检测器（NMS 阈值偏松）会为同
+        #    一辆车多输出一个位置略偏的框，若拿它去匹配失活轨迹或新建轨迹，画面里
+        #    同一辆车就会出现多个框、多个 ID。
+        occupied = [(det["cls"], list(det["bbox"])) for _, det in det_pairs]
+        rest_d = [d for i, d in enumerate(high)
+                  if i not in used_d
+                  and not any(self._is_duplicate(d, cls, bbox) for cls, bbox in occupied)]
         rest_t = [tid for tid in lost_ids]
         if rest_t and rest_d:
             pairs4, used_t4, _ = self._assign(rest_t, rest_d, ts, self.iou_thr)
             used_t.update(used_t4)
             det_pairs.extend(pairs4)
 
-        # 5) 没匹配上的检测：新建轨迹
+        # 5) 没匹配上的检测：新建轨迹。低分框（< high_thr）只用于延续已有轨迹、
+        #    不用于新建（ByteTrack 约定），否则残留的低分重复框会不断派生新轨迹。
         matched_det_ids = {id(det) for _, det in det_pairs}
-        for det in detections:
-            if id(det) in matched_det_ids:
+        occupied = [(det["cls"], list(det["bbox"])) for _, det in det_pairs]
+        leftovers = [det for det in detections
+                     if id(det) not in matched_det_ids
+                     and float(det.get("conf") or 0.0) >= self.high_thr]
+        leftovers.sort(key=lambda d: -float(d.get("conf") or 0.0))
+        for det in leftovers:
+            if any(self._is_duplicate(det, cls, bbox) for cls, bbox in occupied):
                 continue
             track = Track(self._next_id, det, now)
             track.px_scale = self._px_scale()
@@ -421,6 +458,7 @@ class Tracker:
             track.confirmed = self.confirm_hits <= 1
             self.tracks[self._next_id] = track
             self._next_id += 1
+            occupied.append((det["cls"], list(det["bbox"])))
 
         for tid, det in det_pairs:
             track = self.tracks[tid]

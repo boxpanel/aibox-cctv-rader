@@ -22,6 +22,8 @@ _engine = None
 _engine_kind = ""
 _engine_failed = False
 _lock = threading.Lock()
+# 通用 OCR 推理串行化：OCR 线程与高清样本上报线程可能同时触发兜底识别
+_infer_lock = threading.Lock()
 
 # 蓝牌/黄牌：省份简称 + 字母 + 5~6 位字母数字；新能源 8 位
 PLATE_RE = re.compile(r"^[\u4e00-\u9fa5][A-Z][A-Z0-9]{4,6}$")
@@ -119,10 +121,11 @@ def _warm() -> None:
 
 
 def _readtext(img):
-    if _engine_kind == "rapid":
-        results, _ = _engine(img)
-        return results or []
-    return _engine.readtext(img, detail=1, paragraph=False)
+    with _infer_lock:
+        if _engine_kind == "rapid":
+            results, _ = _engine(img)
+            return results or []
+        return _engine.readtext(img, detail=1, paragraph=False)
 
 
 def extract_region(frame, bbox):
@@ -201,8 +204,8 @@ def _merge_boxes(results):
     return out
 
 
-def _plate_preview(crop, box) -> bytes:
-    """裁出车牌小图并放大，作为卡片里的预览图（JPEG 字节）。"""
+def _plate_roi(crop, box):
+    """按 OCR 框从区域里裁出车牌小图（带少量边距），返回原分辨率图像。"""
     h, w = crop.shape[:2]
     x1, y1, x2, y2 = box
     pad_x = max(2.0, (x2 - x1) * 0.06)
@@ -212,12 +215,28 @@ def _plate_preview(crop, box) -> bytes:
     y1 = max(0, int(y1 - pad_y))
     y2 = min(h, int(y2 + pad_y))
     if x2 - x1 < 4 or y2 - y1 < 4:
+        return None
+    return crop[y1:y2, x1:x2]
+
+
+def _plate_preview(crop, box) -> bytes:
+    """裁出车牌小图并放大，作为卡片里的预览图（JPEG 字节）。"""
+    img = _plate_roi(crop, box)
+    if img is None:
         return b""
-    img = crop[y1:y2, x1:x2]
     scale = min(6.0, max(1.0, 300.0 / img.shape[1]))
     if scale > 1.0:
         img = cv2.resize(img, None, fx=scale, fy=scale, interpolation=cv2.INTER_CUBIC)
     ok, buf = cv2.imencode(".jpg", img, [cv2.IMWRITE_JPEG_QUALITY, 90])
+    return buf.tobytes() if ok else b""
+
+
+def _plate_native(crop, box) -> bytes:
+    """车牌原分辨率裁剪（不放大），作为最高画质标注样本上传。"""
+    img = _plate_roi(crop, box)
+    if img is None:
+        return b""
+    ok, buf = cv2.imencode(".jpg", img, [cv2.IMWRITE_JPEG_QUALITY, 95])
     return buf.tobytes() if ok else b""
 
 
@@ -282,6 +301,7 @@ def read_plate_crop(crop, offset, min_conf: float = 0.3, hint=None):
                 "bbox": [round(float(v), 1) for v in best["bbox"]],
                 "quad": best.get("quad"),
                 "image": best.get("image") or b"",
+                "raw_image": best.get("raw_image") or b"",
                 "color": best.get("color", ""),
             }
 
@@ -308,6 +328,7 @@ def read_plate_crop(crop, offset, min_conf: float = 0.3, hint=None):
             "bbox": [round(float(v), 1) for v in best["bbox"]],
             "quad": best.get("quad"),
             "image": best.get("image") or b"",
+            "raw_image": best.get("raw_image") or b"",
             "color": best.get("color", ""),
         }
 
@@ -348,6 +369,7 @@ def read_plate_crop(crop, offset, min_conf: float = 0.3, hint=None):
             "bbox": [round(float(v), 1) for v in best["bbox"]],
             "quad": best.get("quad"),
             "image": best.get("image") or b"",
+            "raw_image": best.get("raw_image") or b"",
             "color": best.get("color", ""),
         }
 
@@ -367,6 +389,7 @@ def read_plate_crop(crop, offset, min_conf: float = 0.3, hint=None):
             "bbox": [round(float(v), 1) for v in r["bbox"]],
             "quad": r.get("quad"),
             "image": r.get("image") or b"",
+            "raw_image": r.get("raw_image") or b"",
             "color": r.get("color", ""),
         }
     log.info("车牌未定位: 车辆区域 %dx%d，检测与通用 OCR 均无结果", crop.shape[1], crop.shape[0])
@@ -427,6 +450,7 @@ def _read_plate_crop_ocr(crop, offset, min_conf: float = 0.3):
         "conf": round(best[2], 3),
         "bbox": [round(float(v), 1) for v in best[3]],
         "image": _plate_preview(orig, best[4]),
+        "raw_image": _plate_native(orig, best[4]),
     }
 
 
