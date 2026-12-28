@@ -26,7 +26,7 @@ import numpy as np
 from .pipeline import (
     Pipeline, PlateWorker, PLATE_GOOD_CONF, PLATE_UPLOAD_CONF, get_detector, plate_hint,
 )
-from .tracker import plate_stale
+from .tracker import EXTRAP_MAX_SEC, plate_stale
 from . import cloud_sync
 from . import radar as radar_mod
 from .ocr import extract_region, warmup
@@ -54,10 +54,10 @@ _VEHICLE_LIKE = {"car", "motorcycle", "bus", "truck", "bicycle"}
 # 单核 NPU（RK3568）上 OCR 和整车检测抢同一个核：OCR 重试太密会把检测推理从
 # ~450ms 拖到 700ms+（检测掉到 1.2~1.6 FPS），所以重试间隔放宽、连续失败按
 # 尝试次数线性退避，每轮只优先提交车身最大（最近）的少量车辆
-OCR_RETRY_SEC = 1.5  # 同一辆车两次 OCR 的最小间隔
-OCR_RETRY_BACKOFF = 0.5  # 每失败一次间隔增加的比例，最多加倍 5 次
-OCR_RETRY_BACKOFF_MAX = 5
-OCR_BATCH = 2  # 每轮最多提交 OCR 的车辆数（非轻量化设备默认值）
+OCR_RETRY_SEC = 0.6  # 同一辆车两次 OCR 的最小间隔（恢复初版节奏，车牌定位更快）
+OCR_RETRY_BACKOFF = 0.25  # 每失败一次间隔增加的比例
+OCR_RETRY_BACKOFF_MAX = 3
+OCR_BATCH = 3  # 每轮最多提交 OCR 的车辆数（非轻量化设备默认值）
 # OCR 间隔/批量、是否双流检测、cv2 缩放线程数改由 hardware.policy() 按设备硬件档位
 # 自动给出（见 app/hardware.py；CCTV_OCR_EDGE_GAP / CCTV_DETECT_QUALITY /
 # CCTV_DETECT_STREAM 等环境变量仍可覆盖）
@@ -563,31 +563,43 @@ class RelayPipeline(threading.Thread):
                 pass
         return info
 
+    def _fast_snapshot(self, wait_ms: int = 40, min_ts: float = 0.0):
+        """从原生引擎同步抓一帧原始解码图及其码流时间戳（秒）。
+
+        min_ts > 0 时丢弃早于该时刻 0.15s 以上的旧快照（并发抓图残留），
+        重新请求一帧，避免用旧画面配当前车辆框裁偏。
+        """
+        eng = self._fast
+        if eng is None or av is None:
+            return None, None
+        try:
+            deadline = time.time() + max(0, int(wait_ms)) / 1000.0
+            while not self.stop_event.is_set():
+                snap = eng.get_snapshot()
+                if snap is not None:
+                    data, pts = snap
+                    snap_ts = float(pts) / 1000.0
+                    if min_ts <= 0 or snap_ts >= min_ts - 0.15:
+                        w, h = self._fast_w, self._fast_h
+                        nv12 = np.frombuffer(data, dtype=np.uint8).reshape(h * 3 // 2, w)
+                        return av.VideoFrame.from_ndarray(nv12, format="nv12"), snap_ts
+                if time.time() >= deadline:
+                    return None, None
+                eng.request_snapshot()
+                time.sleep(0.002)
+            return None, None
+        except Exception as exc:
+            log.debug("原生帧快照失败: %s", exc)
+            return None, None
+
     def _fast_frame(self, wait_ms: int = 40):
         """从原生引擎同步抓一帧原始解码图（NV12→AV 帧），供 OCR / 远景 ROI 使用。
 
         只在需要原图时调用（OCR 约每 2 秒、远景补检按 interval），不在每帧热路径上；
         原生引擎解码的是唯一一路低清流，Python 侧不再另开硬解（避免 MPP 会话争用）。
         """
-        eng = self._fast
-        if eng is None or av is None:
-            return None
-        try:
-            snap = eng.get_snapshot()
-            deadline = time.time() + max(0, int(wait_ms)) / 1000.0
-            while snap is None and time.time() < deadline and not self.stop_event.is_set():
-                eng.request_snapshot()
-                time.sleep(0.002)
-                snap = eng.get_snapshot()
-            if snap is None:
-                return None
-            data, _pts = snap
-            w, h = self._fast_w, self._fast_h
-            nv12 = np.frombuffer(data, dtype=np.uint8).reshape(h * 3 // 2, w)
-            return av.VideoFrame.from_ndarray(nv12, format="nv12")
-        except Exception as exc:
-            log.debug("原生帧快照失败: %s", exc)
-            return None
+        frame, _ts = self._fast_snapshot(wait_ms)
+        return frame
 
     def _report_frame_bgr(self, ts: float):
         """取一帧原分辨率 BGR 图用于难例样本上传（避免把模型输入小图当标注样本）。
@@ -1901,8 +1913,9 @@ class RelayPipeline(threading.Thread):
             return
         # 优先近车（车身大、车牌更可能读得出），减少无效 OCR 占用 NPU
         pending.sort(key=lambda t: t.bbox[2], reverse=True)
+        snap_ts = None
         if self._fast is not None:
-            vf = self._fast_frame(40)
+            vf, snap_ts = self._fast_snapshot(40, min_ts=ts)
         else:
             with self._frame_lock:
                 vf = None
@@ -1938,7 +1951,27 @@ class RelayPipeline(threading.Thread):
         for track in pending:
             t0 = time.perf_counter()
             crop, offset = None, (0, 0)
-            bbox = track.bbox
+            ref_bbox = list(track.bbox)
+            bbox = ref_bbox
+            # 车身框尺寸变化较大时不再复用旧车牌框（视角变了，旧相对位置已漂移），
+            # 传 hint=None 让 OCR 在当前帧重新定位一次车牌
+            stale = plate_stale(track)
+            hint = None if stale else plate_hint(track)
+            # 原生管线抓到的是最新快照帧，可能比被检测帧新几十~百毫秒：
+            # 把车辆框/车牌框按速度外推到快照时刻再裁图与计算相对位置，
+            # 否则用落后几帧的框去裁新画面，车牌容易被裁偏/定位不准
+            if snap_ts is not None and snap_ts > track.detect_ts + 0.005:
+                try:
+                    bb_at, pb_at, pq_at = track.at(snap_ts, max_extrap=EXTRAP_MAX_SEC)
+                except Exception:
+                    bb_at = pb_at = pq_at = None
+                if bb_at and bb_at[2] > 0:
+                    ref_bbox = list(bb_at)
+                    bbox = ref_bbox
+                    if not stale and pb_at:
+                        hint = {"bbox": pb_at, "quad": pq_at} if pq_at else pb_at
+                    elif stale:
+                        hint = None
             if coord_scale != 1.0:
                 x, y, w, h = bbox
                 bbox = [x / coord_scale, y / coord_scale, w / coord_scale, h / coord_scale]
@@ -1964,14 +1997,11 @@ class RelayPipeline(threading.Thread):
                     continue
             _timer_ocr.add("裁ROI", time.perf_counter() - t0)
             track.ocr_last = now
-            # 车身框尺寸变化较大时不再复用旧车牌框（视角变了，旧相对位置已漂移），
-            # 传 hint=None 让 OCR 在当前帧重新定位一次车牌
-            stale = plate_stale(track)
             if stale:
                 log.debug("车牌位置重定位 #%d w=%.0f ref=%.0f", track.id,
                           track.bbox[2], getattr(track, "plate_ref_w", 0.0))
-            hint = None if stale else plate_hint(track)
-            self._plate.submit(track, crop, offset, hint, coord_scale=coord_scale)
+            self._plate.submit(track, crop, offset, hint, coord_scale=coord_scale,
+                               ref_bbox=ref_bbox)
             count += 1
             if count >= self._ocr_batch:
                 break

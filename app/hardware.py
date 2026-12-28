@@ -53,7 +53,7 @@ _PROFILES: dict[str, dict] = {
         "backend": "rockchip_npu", "decode": "mpp+rga",
         "detect_quality": "1080p", "dual_stream": True,
         "model": "yolo11n", "input": [640, 384], "target_fps": 60,
-        "light_ocr": False, "ocr_gap": 0.5, "ocr_batch": 2, "cv2_threads": 0,
+        "light_ocr": False, "ocr_gap": 0.25, "ocr_batch": 3, "cv2_threads": 0,
     },
     "npu_single_sniper": {
         "backend": "rockchip_npu", "decode": "mpp+rga",

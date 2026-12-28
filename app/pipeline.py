@@ -231,19 +231,21 @@ class PlateWorker(threading.Thread):
         # 不传则沿用原逻辑在当前线程直接上报
         self._sample_sink = sample_sink
 
-    def submit(self, track, crop, offset, hint=None, coord_scale: float = 1.0) -> None:
+    def submit(self, track, crop, offset, hint=None, coord_scale: float = 1.0,
+               ref_bbox=None) -> None:
         """提交一帧车辆裁图给 OCR。
 
         coord_scale = 显示坐标 / 裁图帧坐标（检测帧来自低分辨率流时 > 1）：
         hint 与 ref_bbox 都是显示坐标，而 crop/offset 在裁图帧坐标里，
         因此 hint 传进 OCR 前要按比例缩到裁图帧坐标，OCR 结果返回后再放大回显示坐标。
+        ref_bbox 为裁图那一帧的车辆框（显示坐标）；不传时用 track.bbox。
         """
         with self._lock:
             if track.id in self._pending:
                 return
             self._pending.add(track.id)
         # 记录取图时刻的车辆框：OCR 期间车辆还会移动，车牌相对位置必须以这一帧为准
-        ref_bbox = list(track.bbox)
+        ref_bbox = list(ref_bbox) if ref_bbox is not None else list(track.bbox)
         scale = float(coord_scale or 1.0)
         # hint 是“取图这一帧”的车牌框，换算成相对车辆框的偏移；
         # 结果返回时车辆早已开走，不能再按旧偏移直接落到整帧坐标上
