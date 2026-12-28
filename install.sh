@@ -472,7 +472,12 @@ echo "=========================================="
 echo "  页面地址（HTTPS）:  https://${SERVER_IP}:${WEB_PORT}"
 echo "  本机访问（HTTPS）:  https://127.0.0.1:${WEB_PORT}"
 echo "  桌面 HTTP 兼容入口: http://localhost:8001（无需接受自签名证书）"
-echo "  手机摄像头: 手机打开 https://${SERVER_IP}:${WEB_PORT}/ ，自签名证书点“高级 → 继续前往”"
+echo "  手机摄像头: 手机打开 https://${SERVER_IP}:${WEB_PORT}/"
+if [ -n "$CLOUD_ADDR" ]; then
+  echo "  HTTPS 证书: 设备启动后自动向云端申请证书；访问前请先在手机/电脑安装一次根证书：${CLOUD_ADDR}/cert"
+else
+  echo "  HTTPS 证书: 未配置云端服务器，使用本地自签名证书（首次访问点“高级 → 继续前往”）"
+fi
 echo "  登录账号:   无（未设置账号密码，打开页面即可使用）"
 echo ""
 echo "  仓库目录:   $SCRIPT_DIR"
