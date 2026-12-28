@@ -326,6 +326,56 @@ def _upload_loop() -> None:
 
 
 SAMPLE_MAX_BYTES = 4 * 1024 * 1024  # 与服务端 /api/label/samples 的单张图片上限一致
+_VEHICLE_CLASSES = {"car", "motorcycle", "bus", "truck", "bicycle"}
+
+
+def _box_iou(a, b) -> float:
+    ax, ay, aw, ah = a
+    bx, by, bw, bh = b
+    x1, y1 = max(ax, bx), max(ay, by)
+    x2, y2 = min(ax + aw, bx + bw), min(ay + ah, by + bh)
+    inter = max(0.0, x2 - x1) * max(0.0, y2 - y1)
+    union = aw * ah + bw * bh - inter
+    return inter / union if union > 0 else 0.0
+
+
+def _box_contain(a, b) -> float:
+    ax, ay, aw, ah = a
+    bx, by, bw, bh = b
+    x1, y1 = max(ax, bx), max(ay, by)
+    x2, y2 = min(ax + aw, bx + bw), min(ay + ah, by + bh)
+    inter = max(0.0, x2 - x1) * max(0.0, y2 - y1)
+    smaller = min(aw * ah, bw * bh)
+    return inter / smaller if smaller > 0 else 0.0
+
+
+def _dedupe_boxes(items: list[dict]) -> list[dict]:
+    """合并叠在同一目标上的重复预测框（保留置信度最高的）。
+
+    检测样本上传的是「正式检出 + 弱检出」合并后的框；模型对同一目标常给多个略偏
+    的候选框（实测 IoU≈0.35~0.7），直接全部送到标注页会出现同一物体套好几个框。
+    与端上 detector._dedupe 同一套阈值：车辆 0.30/0.50，其它类别 0.55/0.75。
+    """
+    kept: list[dict] = []
+    for item in sorted(items, key=lambda d: -float(d.get("conf") or 0.0)):
+        bbox = item.get("bbox") or []
+        cls = item.get("cls")
+        if len(bbox) != 4:
+            continue
+        dup = False
+        for other in kept:
+            same_group = cls == other.get("cls")
+            both_vehicle = cls in _VEHICLE_CLASSES and other.get("cls") in _VEHICLE_CLASSES
+            if not (same_group or both_vehicle):
+                continue
+            iou_thr, contain_thr = (0.30, 0.50) if both_vehicle else (0.55, 0.75)
+            ob = other.get("bbox") or []
+            if _box_iou(bbox, ob) >= iou_thr or _box_contain(bbox, ob) >= contain_thr:
+                dup = True
+                break
+        if not dup:
+            kept.append(item)
+    return kept
 
 
 def _pdet_best(conf: float, result: dict | None) -> float:
@@ -557,6 +607,8 @@ def report_detections(frame, detections: list[dict] | None,
     boxes = [b for b in boxes
              if b.get("cls") and len(b.get("bbox") or []) == 4
              and b["bbox"][2] > 0.001 and b["bbox"][3] > 0.001]
+    # 同一物体只保留一个预标注框（正式+弱检出合并后去重），避免标注页叠好几个框
+    boxes = _dedupe_boxes(boxes)
     boxes = boxes[:DET_REPORT_MAX_BOXES]
 
     import cv2
