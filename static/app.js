@@ -859,6 +859,10 @@ function overlayLoop() {
         // vel 存在但全是 0（目标静止）时也不影响
         dx = t.vel[0] * dt;
         dy = t.vel[1] * dt;
+        // 与服务端一致：额外外推位移不超过框尺寸的 15%，速度抖动不会让框乱跳
+        const maxDx = w * 0.15, maxDy = h * 0.15;
+        dx = Math.max(-maxDx, Math.min(maxDx, dx));
+        dy = Math.max(-maxDy, Math.min(maxDy, dy));
       }
     }
     const bx = (x + dx) * sx, by = (y + dy) * sy, bw = w * sx, bh = h * sy;

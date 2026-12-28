@@ -65,9 +65,9 @@ OCR_MAX_ATTEMPTS = 16  # 覆盖车辆由远及近的全过程，低置信度结�
 # 车牌样本高清抓图的最小间隔：等关键帧+解码+在 4K 裁图上重跑车牌模型开销大，
 # 低清弱检出/未定位结果很密集，不节流会连续抓图把检测帧率拖垮
 PLATE_SAMPLE_HI_SEC = 20.0
-# 中继推送最多把检测结果外推多久：要盖住「检测帧 → 当前码流帧」的整段滞后
-# （5~7fps 检测时实测 300~650ms），又不能在检测断档时把框推到画面外。
-PUSH_EXTRAP_MAX_SEC = 0.65
+# 中继推送最多把检测结果外推多久：原生管线 60fps 检测，检测帧到播放帧只差
+# 几十毫秒；0.65s 的旧上限会把漏检轨迹按旧速度推出几百像素（框悬在空处/乱跳）。
+PUSH_EXTRAP_MAX_SEC = 0.15
 
 
 def available() -> bool:
@@ -1820,7 +1820,9 @@ class RelayPipeline(threading.Thread):
                 t0 = time.perf_counter()
                 # active_only：只留正在跟踪的目标。失活的老轨迹（age 到几秒、框凝固）
                 # 不占 push 带宽，/api/targets 也不会把死框当活目标返回
-                targets = Pipeline._snapshot(tracker, now, active_only=True)
+                # 与轨迹时间戳同一套码流时钟（ts），不能混用墙钟 now：
+                # 混用会让 age/外推时长失真，框被多推一截甚至悬在空处。
+                targets = Pipeline._snapshot(tracker, ts, active_only=True)
                 self._last_detect_ts = max(self._last_detect_ts, ts)
                 # 用被检测帧的时间戳，前端按帧对齐时不会整体滞后一个检测周期
                 state.update_frame(None, None, targets, fps, self._src_w, self._src_h, ts=ts)
