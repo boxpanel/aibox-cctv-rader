@@ -321,8 +321,10 @@ public:
         if (!mpi || !ctx) return -1;
         std::lock_guard<std::mutex> lk(feed_mu);
         last_pts.store(pts_ms);
-        // MPP 输入队列满时短暂重试；调用方（解码线程）可接受几毫秒阻塞
-        for (int t = 0; t < 8; t++) {
+        // MPP 输入队列满时必须等解码器消费，不能丢包：丢一个 H.264 包会破坏参考帧链，
+        // 解码器随后连续输出 errinfo/discard 帧直到下一个关键帧（实测检测会断档 3~8 秒，
+        // 画面上的框停在旧位置/乱飞）。调用方是独立解码线程，阻塞等待由码流节流吸收。
+        for (int t = 0; t < 2000; t++) {
             MppPacket pkt = nullptr;
             mpp_packet_init(&pkt, (void*)data, (size_t)len);
             mpp_packet_set_pts(pkt, (RK_S64)pts_ms);
@@ -751,6 +753,12 @@ public:
     uint64_t st_frames = 0, st_inferred = 0;
     double t_rga = 0, t_run = 0, t_get = 0, t_post = 0, t_setio = 0, t_waitfree = 0;
     int last_count = 0;
+    // 诊断计数：定位检测断档发生在哪一环（解码丢弃 / 无帧 / 等不到空 bank / RGA 失败）
+    std::atomic<uint64_t> a_bad{0};
+    std::atomic<uint64_t> a_info{0};
+    std::atomic<uint64_t> a_noframe{0};
+    std::atomic<uint64_t> a_nofree{0};
+    std::atomic<uint64_t> a_rgafail{0};
 
     const char* name() const override { return "rockchip_npu"; }
     const char* profile() const override { return profile_name.c_str(); }
@@ -946,15 +954,18 @@ public:
             MppFrame frame = nullptr;
             MPP_RET ret = mpp.mpi ? mpp.mpi->decode_get_frame(mpp.ctx, &frame) : MPP_NOK;
             if (ret != MPP_OK || frame == nullptr) {
+                a_noframe.fetch_add(1, std::memory_order_relaxed);
                 usleep(300);
                 continue;
             }
             if (mpp_frame_get_info_change(frame)) {
+                a_info.fetch_add(1, std::memory_order_relaxed);
                 mpp.mpi->control(mpp.ctx, MPP_DEC_SET_INFO_CHANGE_READY, nullptr);
                 mpp_frame_deinit(&frame);
                 continue;
             }
             if (mpp_frame_get_errinfo(frame) || mpp_frame_get_discard(frame)) {
+                a_bad.fetch_add(1, std::memory_order_relaxed);
                 mpp_frame_deinit(&frame);
                 continue;
             }
@@ -996,6 +1007,7 @@ public:
                 }
             }
             if (ci < 0) {
+                a_nofree.fetch_add(1, std::memory_order_relaxed);
                 mpp_frame_deinit(&frame);
                 continue;
             }
@@ -1006,6 +1018,7 @@ public:
                                     cores[ci]->in_mem[bank]->fd, inW, inH,
                                     rga_dx, rga_dy, rga_dw, rga_dh);
             double t_rga1 = now_ms();
+            if (!ok) a_rgafail.fetch_add(1, std::memory_order_relaxed);
             if (ok && snap_req.exchange(false)) {
                 std::lock_guard<std::mutex> lk(snap_mu);
                 if (rga_copy_nv12(fd, fw, fh, hs, vs, snap_mem->fd, cfg.src_w, cfg.src_h)) {
@@ -1119,6 +1132,18 @@ public:
         st.out_n = outN;
         st.npu_cores = ncores;
         st.state = 0;
+        st.bad_frames = a_bad.load(std::memory_order_relaxed);
+        st.info_change = a_info.load(std::memory_order_relaxed);
+        st.no_frame = a_noframe.load(std::memory_order_relaxed);
+        st.no_free = a_nofree.load(std::memory_order_relaxed);
+        st.rga_fail = a_rgafail.load(std::memory_order_relaxed);
+        st.feed_err = mpp.feed_errors.load(std::memory_order_relaxed);
+        int busy = 0;
+        for (const auto& cp : cores) {
+            if (cp->state[0] != 0) busy++;
+            if (cp->state[1] != 0) busy++;
+        }
+        st.busy_banks = busy;
     }
 
     void request_snapshot() override { snap_req.store(true); }
@@ -1241,6 +1266,12 @@ int fastdet_stats(void* h, FastDetStats* st) {
     st->frames = bs.frames;
     st->inferred = bs.inferred;
     st->dropped = bs.dropped;
+    st->bad_frames = bs.bad_frames;
+    st->info_change = bs.info_change;
+    st->no_frame = bs.no_frame;
+    st->no_free = bs.no_free;
+    st->rga_fail = bs.rga_fail;
+    st->feed_err = bs.feed_err;
     st->rga_ms = bs.rga_ms;
     st->run_ms = bs.run_ms;
     st->get_ms = bs.get_ms;
@@ -1255,6 +1286,7 @@ int fastdet_stats(void* h, FastDetStats* st) {
     st->out_n = bs.out_n;
     st->state = bs.state;
     st->npu_cores = bs.npu_cores;
+    st->busy_banks = bs.busy_banks;
     return 0;
 }
 

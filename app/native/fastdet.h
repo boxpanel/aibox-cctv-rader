@@ -40,6 +40,12 @@ typedef struct FastDetStats {
     uint64_t frames;      /* 解码并做过 RGA 的帧数 */
     uint64_t inferred;    /* NPU 推理帧数 */
     uint64_t dropped;     /* 结果队列积压丢弃数 */
+    uint64_t bad_frames;  /* MPP 解出但带 errinfo/discard 被丢弃的帧数 */
+    uint64_t info_change; /* 解码参数变化帧数 */
+    uint64_t no_frame;    /* decode_get_frame 无帧轮询次数 */
+    uint64_t no_free;     /* 等不到空闲 bank 被丢弃的帧数 */
+    uint64_t rga_fail;    /* RGA 缩放失败次数 */
+    uint64_t feed_err;    /* MPP 喂包失败次数 */
     double rga_ms;        /* 平均 RGA 前处理耗时 */
     double run_ms;        /* 平均 rknn_run 耗时 */
     double get_ms;        /* 平均 rknn_outputs_get 耗时 */
@@ -52,6 +58,7 @@ typedef struct FastDetStats {
     int32_t out_c, out_n; /* 模型输出 [C, N] */
     int32_t state;        /* 0 正常 */
     int32_t npu_cores;    /* 实际启用的 NPU context 数 */
+    int32_t busy_banks;   /* 统计时刻被占用（就绪/推理中）的 bank 数 */
 } FastDetStats;
 
 /* 创建引擎：加载 .rknn、分配两个 rknn 输入内存、启动解码+推理线程。

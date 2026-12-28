@@ -60,6 +60,12 @@ class _Stats(ctypes.Structure):
         ("frames", ctypes.c_uint64),
         ("inferred", ctypes.c_uint64),
         ("dropped", ctypes.c_uint64),
+        ("bad_frames", ctypes.c_uint64),
+        ("info_change", ctypes.c_uint64),
+        ("no_frame", ctypes.c_uint64),
+        ("no_free", ctypes.c_uint64),
+        ("rga_fail", ctypes.c_uint64),
+        ("feed_err", ctypes.c_uint64),
         ("rga_ms", ctypes.c_double),
         ("run_ms", ctypes.c_double),
         ("get_ms", ctypes.c_double),
@@ -74,6 +80,7 @@ class _Stats(ctypes.Structure):
         ("out_n", ctypes.c_int32),
         ("state", ctypes.c_int32),
         ("npu_cores", ctypes.c_int32),
+        ("busy_banks", ctypes.c_int32),
     ]
 
 
@@ -279,6 +286,10 @@ class FastDet:
         self._lib.fastdet_stats(h, ctypes.byref(st))
         return {
             "frames": int(st.frames), "inferred": int(st.inferred), "dropped": int(st.dropped),
+            "bad_frames": int(st.bad_frames), "info_change": int(st.info_change),
+            "no_frame": int(st.no_frame), "no_free": int(st.no_free),
+            "rga_fail": int(st.rga_fail), "feed_err": int(st.feed_err),
+            "busy_banks": int(st.busy_banks),
             "rga_ms": round(float(st.rga_ms), 3), "run_ms": round(float(st.run_ms), 2),
             "get_ms": round(float(st.get_ms), 3), "post_ms": round(float(st.post_ms), 3),
             "setio_ms": round(float(st.setio_ms), 3),

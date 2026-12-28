@@ -26,6 +26,13 @@ struct BackendStats {
     uint64_t frames = 0;
     uint64_t inferred = 0;
     uint64_t dropped = 0;
+    // 诊断计数：排查「检测结果断档」是解码丢帧、等不到空缓冲还是 RGA 失败
+    uint64_t bad_frames = 0;   // MPP 解出但带 errinfo/discard 被丢弃的帧
+    uint64_t info_change = 0;  // 解码参数变化帧
+    uint64_t no_frame = 0;     // decode_get_frame 无帧次数（轮询）
+    uint64_t no_free = 0;      // 等不到空闲 bank 被丢弃的帧
+    uint64_t rga_fail = 0;     // RGA 缩放失败次数
+    uint64_t feed_err = 0;     // MPP 喂包失败次数
     double rga_ms = 0.0;
     double run_ms = 0.0;
     double get_ms = 0.0;
@@ -37,6 +44,7 @@ struct BackendStats {
     int32_t out_type = 0, out_c = 0, out_n = 0;
     int32_t npu_cores = 1;
     int32_t state = 0;
+    int32_t busy_banks = 0;    // 统计时刻被占用（就绪/推理中）的 bank 数
 };
 
 class IDetectorBackend {

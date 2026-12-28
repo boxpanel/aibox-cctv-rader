@@ -107,6 +107,13 @@ public:
         d["frames"] = st.frames;
         d["inferred"] = st.inferred;
         d["dropped"] = st.dropped;
+        d["bad_frames"] = st.bad_frames;
+        d["info_change"] = st.info_change;
+        d["no_frame"] = st.no_frame;
+        d["no_free"] = st.no_free;
+        d["rga_fail"] = st.rga_fail;
+        d["feed_err"] = st.feed_err;
+        d["busy_banks"] = st.busy_banks;
         d["rga_ms"] = st.rga_ms;
         d["run_ms"] = st.run_ms;
         d["get_ms"] = st.get_ms;
