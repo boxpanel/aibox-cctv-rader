@@ -1511,15 +1511,6 @@ function renderStatus(st) {
   setModelRow("#mdlPlateDet", "#mdlPlateDetBtn", st.plate_det_model, st.plate_det_sha, st.plate_model_version, st.plate_model_date, st.plate_update_available);
   setModelRow("#mdlPlateRec", "#mdlPlateRecBtn", st.plate_rec_model, st.plate_rec_sha, st.model_version, st.model_date, st.model_update_available);
 
-  // 检测模型输入下拉：模型/输入尺寸变化或页面初次加载时刷新选项
-  const detKey = [st.det_model, st.det_model_sha, st.det_model_version, st.det_imgsz || 0].join("|");
-  if (st.det_model && !detInputBusy
-      && (detKey !== detInputModelKey || (!detInputLoaded && Date.now() - detInputRetryAt > 6000))) {
-    detInputModelKey = detKey;
-    if (!detInputLoaded) detInputRetryAt = Date.now();
-    loadDetInputs();
-  }
-
   // 当前系统：自动探测的 OS / 架构 / 平台 / 推理后端 / 加速器
   const sysBackendLabel = { rknn: "RKNN", onnx: "ONNXRuntime", torch: "PyTorch" };
   const sysBackend = sysBackendLabel[String(st.model_backend || "").toLowerCase()] || st.model_backend || "--";
@@ -1705,166 +1696,6 @@ document.addEventListener("click", async (event) => {
     btn.classList.remove("busy");
   }
 });
-
-/* ---------- 检测参数选择：检测流参数 + 输入分辨率 ---------- */
-const detStreamSelect = $("#detStreamSelect");
-const detStreamHint = $("#detStreamHint");
-let detStreamBusy = false;
-let detStreamLoaded = false;
-
-function renderDetStream(st) {
-  if (!detStreamSelect || !st) return;
-  const opts = st.options || [];
-  const sig = opts.map((o) => `${o.value}|${o.label}`).join("\n");
-  if (detStreamSelect.dataset.sig !== sig) {
-    detStreamSelect.dataset.sig = sig;
-    detStreamSelect.innerHTML = "";
-    for (const o of opts) {
-      const el = document.createElement("option");
-      el.value = o.value;
-      el.textContent = o.label || o.value;
-      detStreamSelect.appendChild(el);
-    }
-  }
-  if (document.activeElement !== detStreamSelect && st.value) detStreamSelect.value = st.value;
-  detStreamSelect.disabled = detStreamBusy || opts.length <= 1;
-  if (detStreamHint) {
-    const q = st.effective || st.profile_default || "原始主码流";
-    const parts = [`当前检测流：${q}`];
-    parts.push(st.dual_stream ? "双流检测（独立低清检测流）" : "单流检测（主码流）");
-    if (st.profile_default) parts.push(`设备档位默认：${st.profile_default}`);
-    detStreamHint.textContent = parts.join(" · ");
-  }
-}
-
-async function loadDetStream() {
-  if (!detStreamSelect) return;
-  try {
-    const res = await fetch("/api/detect/stream");
-    const data = await res.json().catch(() => ({}));
-    if (!res.ok) throw new Error(data.detail || "读取检测流参数失败");
-    detStreamLoaded = true;
-    renderDetStream(data);
-  } catch (err) {
-    detStreamSelect.disabled = true;
-    if (detStreamHint) detStreamHint.textContent = "检测流参数暂不可用：" + (err.message || err);
-  }
-}
-
-if (detStreamSelect) {
-  detStreamSelect.addEventListener("change", async () => {
-    const value = detStreamSelect.value;
-    if (!value || detStreamBusy) return;
-    detStreamBusy = true;
-    detStreamSelect.disabled = true;
-    if (detStreamHint) detStreamHint.textContent = "正在切换检测流参数…";
-    try {
-      const res = await fetch("/api/detect/stream", {
-        method: "POST",
-        headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({ value }),
-      });
-      const data = await res.json().catch(() => ({}));
-      if (!res.ok) throw new Error(data.detail || "切换失败");
-      renderDetStream(data.stream);
-      showToast("检测流参数已切换");
-    } catch (err) {
-      showToast("切换失败：" + (err.message || err), true);
-      detStreamLoaded = false;
-      loadDetStream();
-    } finally {
-      detStreamBusy = false;
-      if (detStreamSelect) detStreamSelect.disabled = false;
-    }
-  });
-}
-
-const detInputSelect = $("#detInputSelect");
-const detInputHint = $("#detInputHint");
-let detInputBusy = false;
-let detInputLoaded = false;
-let detInputRetryAt = 0;
-let detInputModelKey = "";
-
-function renderDetInput(info) {
-  if (!detInputSelect || !info) return;
-  const opts = info.options || [];
-  const sig = opts.map((o) => `${o.value}|${o.label}|${o.available === false ? 0 : 1}`).join("\n");
-  if (detInputSelect.dataset.sig !== sig) {
-    detInputSelect.dataset.sig = sig;
-    detInputSelect.innerHTML = "";
-    for (const o of opts) {
-      const el = document.createElement("option");
-      el.value = o.value;
-      el.textContent = o.label || o.value;
-      if (o.available === false) el.disabled = true;
-      detInputSelect.appendChild(el);
-    }
-    if (info.value && !Array.from(detInputSelect.options).some((o) => o.value === info.value)) {
-      const el = document.createElement("option");
-      el.value = info.value;
-      el.textContent = info.value;
-      detInputSelect.appendChild(el);
-    }
-  }
-  if (document.activeElement !== detInputSelect && info.value) detInputSelect.value = info.value;
-  detInputSelect.disabled = detInputBusy || opts.length <= 1;
-  if (detInputHint) {
-    const cur = info.current || {};
-    const parts = [];
-    if (cur.imgsz) parts.push(`当前输入 ${cur.imgsz}×${cur.imgsz}`);
-    if (cur.mode === "cloud" && cur.source_version) parts.push(`已固定 ${cur.source_version}`);
-    else if (cur.mode === "imgsz") parts.push("手动输入尺寸");
-    else parts.push(info.backend === "torch" ? "默认尺寸" : "跟随云端最新");
-    if (info.backend) parts.push(info.backend === "torch" ? "PyTorch" : String(info.backend).toUpperCase());
-    detInputHint.textContent = parts.join(" · ") + "。切换后自动重载检测模型。";
-  }
-}
-
-async function loadDetInputs() {
-  if (!detInputSelect) return;
-  detInputRetryAt = Date.now();
-  try {
-    const res = await fetch("/api/detect/inputs");
-    const data = await res.json().catch(() => ({}));
-    if (!res.ok) throw new Error(data.detail || "读取模型输入失败");
-    detInputLoaded = true;
-    renderDetInput(data);
-    if (data.stream) renderDetStream(data.stream);
-  } catch (err) {
-    detInputSelect.disabled = true;
-    if (detInputHint) detInputHint.textContent = "模型输入列表暂不可用：" + (err.message || err);
-  }
-}
-
-if (detInputSelect) {
-  detInputSelect.addEventListener("change", async () => {
-    const value = detInputSelect.value;
-    if (!value || detInputBusy) return;
-    detInputBusy = true;
-    detInputSelect.disabled = true;
-    if (detInputHint) detInputHint.textContent = "正在切换检测输入（下载并重载模型）…";
-    try {
-      const res = await fetch("/api/detect/input", {
-        method: "POST",
-        headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({ value }),
-      });
-      const data = await res.json().catch(() => ({}));
-      if (!res.ok) throw new Error(data.detail || "切换失败");
-      renderDetInput(data.input);
-      showToast("检测输入已切换");
-    } catch (err) {
-      showToast("切换失败：" + (err.message || err), true);
-      detInputLoaded = false;
-      detInputRetryAt = 0;
-      loadDetInputs();
-    } finally {
-      detInputBusy = false;
-      if (detInputSelect) detInputSelect.disabled = false;
-    }
-  });
-}
 
 /* ---------- 雷达：数据源开关 + 状态 ---------- */
 const radarModeEl = $("#radarMode");
@@ -2285,5 +2116,4 @@ if (calibCanvas) {
   });
 }
 
-loadDetStream();
 poll();

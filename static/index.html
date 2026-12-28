@@ -112,18 +112,6 @@
         <div>硬盘：<span id="useDisk">--</span></div>
       </div>
 
-      <div class="section-title">检测参数</div>
-      <label class="field-label" for="detStreamSelect">检测流参数：</label>
-      <select class="text-input" id="detStreamSelect" disabled>
-        <option value="auto">加载中…</option>
-      </select>
-      <p class="hint" id="detStreamHint">--</p>
-      <label class="field-label" for="detInputSelect">输入分辨率：</label>
-      <select class="text-input" id="detInputSelect" disabled>
-        <option value="auto">加载中…</option>
-      </select>
-      <p class="hint" id="detInputHint">模型输入分辨率：越大看越远、单帧耗时越高；NPU 设备切换时从云端下载对应模型并重载，PyTorch 设备直接切换推理尺寸。</p>
-
       <div class="section-title">图例</div>
       <div class="legend">
         <span><i style="background:#00d68f"></i>车辆</span>
@@ -250,7 +238,7 @@
   </div>
 
   <div class="toast" id="toast"></div>
-  <script src="/static/app.js?v=73"></script>
+  <script src="/static/app.js?v=74"></script>
   <script src="/static/radar_adc.js?v=4"></script>
 </body>
 </html>
