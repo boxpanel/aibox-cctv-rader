@@ -330,8 +330,8 @@ class Tracker:
         )
 
     @staticmethod
-    def _is_duplicate(det, cls, bbox, iou_thr: float = 0.30,
-                      contain_thr: float = 0.50) -> bool:
+    def _is_duplicate(det, cls, bbox, iou_thr: float = 0.25,
+                      contain_thr: float = 0.45) -> bool:
         """剩余检测框与已占用检测框是否指向同一目标（同类或同为车辆且高度重叠）。"""
         dcls = det.get("cls")
         same = dcls == cls

@@ -889,10 +889,10 @@ def _dedupe(items: list[dict]) -> list[dict]:
             both_vehicle = item["cls"] in VEHICLE_CLASSES and other["cls"] in VEHICLE_CLASSES
             if not (same_group or both_vehicle):
                 continue
-            # 车辆（远处/遮挡时模型常给同一辆车输出两个略偏的框，实测 IoU≈0.4、
-            # 包含度≈0.6；NMS 0.7 与旧的宽松阈值都拦不住）用更严格的合并阈值，
+            # 车辆（远处/遮挡时模型常给同一辆车输出两个略偏的框，实测 IoU≈0.35~0.45、
+            # 包含度≈0.5~0.65；NMS 0.7 与旧的宽松阈值都拦不住）用更严格的合并阈值，
             # 避免同一辆车被跟踪成多条轨迹、画面叠出多个框
-            iou_thr, contain_thr = (0.40, 0.60) if both_vehicle else (0.55, 0.75)
+            iou_thr, contain_thr = (0.30, 0.50) if both_vehicle else (0.55, 0.75)
             if _iou(item["bbox"], other["bbox"]) >= iou_thr \
                     or _containment(item["bbox"], other["bbox"]) >= contain_thr:
                 duplicate = True

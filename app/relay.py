@@ -615,18 +615,19 @@ class RelayPipeline(threading.Thread):
             log.debug("检测样本原图转换失败: %s", exc)
             return None
 
-    def _request_hi_capture(self, timeout: float = 6.0):
+    def _request_hi_capture(self, timeout: float = 12.0):
         """等下一个主码流关键帧并硬解一帧原分辨率 BGR（4K 抓图）。
 
         返回 (img, frame_ts)：img 为原分辨率 BGR 图，frame_ts 为该帧按主码流
         PTS 映射到显示时间轴的时刻（用于按轨迹外推车辆位置）；失败返回 None。
+        timeout 需大于主码流关键帧间隔（实测 4K AV1 约 5~6s，留余量防偶发超时）。
         """
         if not self._hi_enabled:
             return None
         with self._hi_capture_lock:
             return self._request_hi_capture_locked(timeout)
 
-    def _request_hi_capture_locked(self, timeout: float = 6.0):
+    def _request_hi_capture_locked(self, timeout: float = 12.0):
         if not self._hi_enabled:
             return None
         with self._hi_lock:
