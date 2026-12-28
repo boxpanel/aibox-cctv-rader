@@ -62,6 +62,9 @@ OCR_BATCH = 2  # 每轮最多提交 OCR 的车辆数（非轻量化设备默认�
 # 自动给出（见 app/hardware.py；CCTV_OCR_EDGE_GAP / CCTV_DETECT_QUALITY /
 # CCTV_DETECT_STREAM 等环境变量仍可覆盖）
 OCR_MAX_ATTEMPTS = 16  # 覆盖车辆由远及近的全过程，低置信度结果会被后续结果覆盖
+# 车牌样本高清抓图的最小间隔：等关键帧+解码+在 4K 裁图上重跑车牌模型开销大，
+# 低清弱检出/未定位结果很密集，不节流会连续抓图把检测帧率拖垮
+PLATE_SAMPLE_HI_SEC = 20.0
 # 中继推送最多把检测结果外推多久：要盖住「检测帧 → 当前码流帧」的整段滞后
 # （5~7fps 检测时实测 300~650ms），又不能在检测断档时把框推到画面外。
 PUSH_EXTRAP_MAX_SEC = 0.65
@@ -260,6 +263,7 @@ class RelayPipeline(threading.Thread):
         # 走独立线程避免等待关键帧（可达数秒）阻塞车牌 OCR 主流程
         self._plate_sample_q: queue.Queue = queue.Queue(maxsize=4)
         self._plate_reporter: threading.Thread | None = None
+        self._plate_capture_at = 0.0  # 最近一次车牌样本高清抓图时刻（节流用）
 
         # 资源策略（run() 里按 detector 的实际推理设备从 hardware.policy() 取）：
         # 轻量化 OCR（关闭 TTA/分带）、OCR 间隔/批量、双流检测、cv2 线程数都随设备档位变
@@ -906,6 +910,10 @@ class RelayPipeline(threading.Thread):
             return
         hi_used = False
         if self._hi_enabled:
+            now_t = time.time()
+            if now_t - self._plate_capture_at < PLATE_SAMPLE_HI_SEC:
+                return
+            self._plate_capture_at = now_t
             hi = self._capture_plate_hi_sample(track)
             if hi is None:
                 log.debug("高清车牌样本抓取失败，跳过本次上报（不上传低清样本）")
