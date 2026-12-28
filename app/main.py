@@ -23,7 +23,6 @@ from . import cloud_sync
 from . import depth3d
 from . import direct as direct_mod
 from . import lane3d
-from . import pki as pki_mod
 from . import plate as plate_mod
 from . import radar as radar_mod
 from . import radar_adc
@@ -365,25 +364,6 @@ def _model_status() -> dict:
     except Exception:
         pass
     return info
-
-
-@app.get("/rootCA.crt")
-def root_ca_download():
-    """下载云端签发给本设备的根证书（手机/电脑装一次，设备 HTTPS 即免警告）。"""
-    path = BASE_DIR / "certs" / "root_ca.crt"
-    if not path.is_file():
-        raise HTTPException(404, "暂无根证书（设备未从云端签发证书）")
-    return FileResponse(
-        path, media_type="application/x-x509-ca-cert",
-        filename="visionlab-root-ca.crt",
-        headers={"Cache-Control": "no-cache, no-store, must-revalidate"},
-    )
-
-
-@app.get("/api/cert/info")
-def cert_status():
-    """当前 HTTPS 证书概要：签发者、SAN（内网/公网 IP/域名）、是否由云端 CA 签发。"""
-    return pki_mod.cert_info(BASE_DIR)
 
 
 @app.get("/api/status")
@@ -945,9 +925,69 @@ def _lan_ips() -> list[str]:
 
 
 def _ensure_https_cert() -> tuple[Path, Path]:
-    """获取 HTTPS 证书/私钥：优先向云端 PKI 申请 Root CA 签发的证书（换 IP 自动续签），
-    云端不可用时沿用有效旧证书或回退本地自签名证书。"""
-    return pki_mod.ensure_https_cert(BASE_DIR, _lan_ips())
+    """生成/复用自签名证书（SAN 含 localhost/127.0.0.1/本机局域网 IP）。
+
+    生成时带 CA:TRUE + serverAuth 用途，加入系统受信任根证书后浏览器可免警告访问。
+    """
+    import datetime as dt
+    import ipaddress
+    from cryptography import x509
+    from cryptography.hazmat.primitives import hashes, serialization
+    from cryptography.hazmat.primitives.asymmetric import rsa
+    from cryptography.x509.oid import ExtendedKeyUsageOID, NameOID
+
+    cert_dir = BASE_DIR / "certs"
+    cert_dir.mkdir(exist_ok=True)
+    crt_path = cert_dir / "dev.crt"
+    key_path = cert_dir / "dev.key"
+    ips = _lan_ips()
+    if crt_path.exists() and key_path.exists():
+        try:
+            cert = x509.load_pem_x509_certificate(crt_path.read_bytes())
+            san = cert.extensions.get_extension_for_class(x509.SubjectAlternativeName).value
+            have = {str(ip) for ip in san.get_values_for_type(x509.IPAddress)}
+            if set(ips) <= have:
+                return crt_path, key_path
+        except Exception:
+            pass
+    key = rsa.generate_private_key(public_exponent=65537, key_size=2048)
+    name = x509.Name([x509.NameAttribute(NameOID.COMMON_NAME, "cctv-radar-local")])
+    now = dt.datetime.now(dt.timezone.utc)
+    sans = [x509.DNSName("localhost")]
+    for ip in ips:
+        if not ip.startswith("127."):
+            sans.append(x509.IPAddress(ipaddress.ip_address(ip)))
+    sans.append(x509.IPAddress(ipaddress.ip_address("127.0.0.1")))
+    try:
+        hname = socket.gethostname()
+        if hname and hname.lower() != "localhost":
+            sans.append(x509.DNSName(hname))
+    except Exception:
+        pass
+    cert = (
+        x509.CertificateBuilder()
+        .subject_name(name).issuer_name(name)
+        .public_key(key.public_key())
+        .serial_number(x509.random_serial_number())
+        .not_valid_before(now - dt.timedelta(days=1))
+        .not_valid_after(now + dt.timedelta(days=365))
+        .add_extension(x509.SubjectAlternativeName(sans), critical=False)
+        .add_extension(x509.BasicConstraints(ca=False, path_length=None), critical=True)
+        .add_extension(x509.KeyUsage(
+            digital_signature=True, content_commitment=False, key_encipherment=True,
+            data_encipherment=False, key_agreement=False, key_cert_sign=False,
+            crl_sign=False, encipher_only=False, decipher_only=False,
+        ), critical=True)
+        .add_extension(x509.ExtendedKeyUsage([ExtendedKeyUsageOID.SERVER_AUTH]), critical=False)
+        .add_extension(x509.SubjectKeyIdentifier.from_public_key(key.public_key()), critical=False)
+        .add_extension(x509.AuthorityKeyIdentifier.from_issuer_public_key(key.public_key()), critical=False)
+        .sign(key, hashes.SHA256())
+    )
+    key_path.write_bytes(key.private_bytes(
+        serialization.Encoding.PEM, serialization.PrivateFormat.TraditionalOpenSSL,
+        serialization.NoEncryption()))
+    crt_path.write_bytes(cert.public_bytes(serialization.Encoding.PEM))
+    return crt_path, key_path
 
 
 def _start_http_compat_listener():
@@ -996,8 +1036,7 @@ def _start_https_listener():
         HTTPS_PORT = port
         for ip in _lan_ips():
             if not ip.startswith("127."):
-                log.info("HTTPS 监听：https://%s:%d/（访问前请先在手机/电脑安装根证书 %s/rootCA.crt，或点“高级→继续访问”）",
-                         ip, port, f"http://{ip}:{os.getenv('CCTV_HTTP_COMPAT_PORT', '8001')}")
+                log.info("HTTPS 监听：https://%s:%d/（手机用摄像头请打开此地址，自签名证书点“高级→继续访问”）", ip, port)
     except Exception as exc:
         log.warning("HTTPS 监听启动失败（手机浏览器摄像头需要 HTTPS）: %s", exc)
 
@@ -1038,9 +1077,8 @@ if __name__ == "__main__":
             _start_http_compat_listener()
             for ip in _lan_ips():
                 if not ip.startswith("127."):
-                    log.info("服务已以 HTTPS 启动：https://%s:%d/（访问前请先在手机/电脑安装根证书 %s/rootCA.crt，"
-                             "或点“高级 → 继续前往”）", ip, port,
-                             f"http://{ip}:{os.getenv('CCTV_HTTP_COMPAT_PORT', '8001')}")
+                    log.info("服务已以 HTTPS 启动：https://%s:%d/（手机/其他设备用此地址，"
+                             "自签名证书点“高级 → 继续前往”）", ip, port)
         except Exception as exc:
             log.warning("HTTPS 证书准备失败，将以 HTTP 启动：%s", exc)
     uvicorn.run(

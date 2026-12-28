@@ -45,14 +45,10 @@ curl -fsSL https://raw.githubusercontent.com/boxpanel/aibox-cctv-rader/main/inst
 安装完成后会打印访问地址：
 
 - **HTTPS 页面**：`https://<本机IP>:<端口>/`（默认 8443）
-  - 手机调用摄像头请打开此地址
-  - **配置了云端服务器（`CLOUD_URL` / `.cctv_cloud`）时**：设备启动会自动向云端 `/api/pki/sign` 申请由云端 Root CA 签发的证书（SAN 含本机局域网 IP、配置的公网 IP/域名）。手机/电脑访问前导入一次根证书（云端 `http://<云端服务器>/cert` 下载页，或设备 `http://<本机IP>:8001/rootCA.crt`），之后访问设备 HTTPS 不再提示证书警告；设备换 IP 会自动用同一 Root CA 重签，无需重新安装
-  - 云端未配置或暂时不可达时回退为本地自签名证书，首次访问点「高级 → 继续前往」/「显示详细信息 → 访问此网站」
+  - 手机调用摄像头请打开此地址；自签名证书首次访问点「高级 → 继续前往」/「显示详细信息 → 访问此网站」
 - **桌面 HTTP 兼容入口**：`http://localhost:8001/`（无需接受自签名证书，仅本机可访问）
 
 > 说明：Web 页面端口以 HTTPS 监听（手机浏览器调用摄像头必须 HTTPS）；同时自动开启 HTTP 兼容入口（默认 8001，可用 `CCTV_HTTP_COMPAT_PORT` 修改）。
->
-> 公网访问：如需通过公网 IP 访问设备，把公网 IP 写入 `CCTV_PUBLIC_IPS`（或仓库目录下 `.cctv_public_ips`，逗号/换行分隔），证书 SAN 会同时包含内网 IP 与公网 IP；用域名/DDNS 访问时把域名写入 `CCTV_CERT_HOSTS`（`.cctv_cert_hosts`），并确保云端配置了 `PKI_ALLOWED_DOMAINS` 白名单。设备当前证书信息可访问 `http://<本机IP>:8001/api/cert/info` 查看。
 
 ### 常用命令
 
@@ -96,9 +92,6 @@ start.bat
 | `CLOUD_URL` | 云端模型服务器地址（优先级：环境变量 > `.cctv_cloud` > 默认值），留空关闭云端同步 | 安装时写入 `http://192.168.1.223` |
 | `CLOUD_TOKEN` | 云端写接口令牌（与服务器一致时携带） | 空 |
 | `CLOUD_DEVICE_ID` | 设备唯一标识 | 主机名 |
-| `CCTV_PUBLIC_IPS` | 额外写入 HTTPS 证书 SAN 的公网 IP（逗号分隔；也可写入 `.cctv_public_ips`） | 空 |
-| `CCTV_CERT_HOSTS` | 额外写入 HTTPS 证书 SAN 的域名（需在云端 `PKI_ALLOWED_DOMAINS` 内；也可写入 `.cctv_cert_hosts`） | 空 |
-| `CCTV_CERT_DAYS` | 云端不可用时本地自签证书有效期（天） | `365` |
 | `PLATE_COUNTRY` | 车牌规则国家代码 | `CN` |
 | `CCTV_BACKEND` | 强制推理后端：`rknn` / `ort` / `torch` | 自动判断 |
 | `CCTV_DET_BACKEND` / `CCTV_PLATE_BACKEND` | 分别指定检测 / 车牌推理后端 | 自动判断 |

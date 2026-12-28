@@ -344,28 +344,6 @@ if [ -n "$CLOUD_ADDR" ]; then
 else
   echo "  → 云端同步：已关闭（需要时写入 .cctv_cloud 后重启）"
 fi
-# 探测云端是否具备 HTTPS 证书签发能力（/api/pki/info）；有则启动时自动申请证书
-CLOUD_PKI=0
-CLOUD_PKI_FP=""
-if [ -n "$CLOUD_ADDR" ]; then
-  CLOUD_PKI_INFO="$("$VENV_PY" -c '
-import json, sys, urllib.request
-url = sys.argv[1].rstrip("/") + "/api/pki/info"
-try:
-    with urllib.request.urlopen(url, timeout=4) as r:
-        d = json.loads(r.read().decode("utf-8"))
-    print("1|" + str(d.get("sha256") or ""))
-except Exception:
-    print("0|")
-' "$CLOUD_ADDR" 2>/dev/null || echo "0|")"
-  CLOUD_PKI="${CLOUD_PKI_INFO%%|*}"
-  CLOUD_PKI_FP="${CLOUD_PKI_INFO#*|}"
-  if [ "$CLOUD_PKI" = "1" ]; then
-    echo "  → 云端支持 HTTPS 证书签发（Root CA 指纹 ${CLOUD_PKI_FP:-未知}），设备将自动申请证书"
-  else
-    echo "  → 云端未检测到证书签发接口（不可达或版本较旧），设备将回退本地自签名证书"
-  fi
-fi
 echo "---------------------------------------------------------------"
 
 # ---------- 6. 推理设备与加速确认 ----------
@@ -484,33 +462,6 @@ if [ "$START_OK" = "0" ]; then
   fi
 fi
 
-# 查询启动后设备 HTTPS 证书状态（云端签发 or 本地自签）
-CERT_KIND=""
-CERT_SANS=""
-if [ "$START_OK" = "1" ]; then
-  CERT_SUMMARY="$("$VENV_PY" -c '
-import json, ssl, sys, urllib.request
-port = sys.argv[1]
-ctx = ssl._create_unverified_context()
-try:
-    with urllib.request.urlopen(f"https://127.0.0.1:{port}/api/cert/info", context=ctx, timeout=4) as r:
-        d = json.loads(r.read().decode("utf-8"))
-    if not d.get("present"):
-        print("")
-    elif d.get("cloud_issued"):
-        sans = d.get("sans") or {}
-        print("cloud|" + ",".join(list(sans.get("ip") or []) + list(sans.get("dns") or [])))
-    else:
-        print("self|")
-except Exception:
-    print("")
-' "$WEB_PORT" 2>/dev/null || true)"
-  CERT_KIND="${CERT_SUMMARY%%|*}"
-  case "$CERT_SUMMARY" in
-    *"|"*) CERT_SANS="${CERT_SUMMARY#*|}" ;;
-  esac
-fi
-
 # ---------- 安装完成信息 ----------
 SERVER_IP="$(hostname -I 2>/dev/null | awk '{print $1}')"
 if [ -z "$SERVER_IP" ]; then SERVER_IP="localhost"; fi
@@ -521,16 +472,7 @@ echo "=========================================="
 echo "  页面地址（HTTPS）:  https://${SERVER_IP}:${WEB_PORT}"
 echo "  本机访问（HTTPS）:  https://127.0.0.1:${WEB_PORT}"
 echo "  桌面 HTTP 兼容入口: http://localhost:8001（无需接受自签名证书）"
-echo "  手机摄像头: 手机打开 https://${SERVER_IP}:${WEB_PORT}/"
-if [ "$CERT_KIND" = "cloud" ]; then
-  echo "  HTTPS 证书: 已由云端 CA 签发（SAN: ${CERT_SANS:-见 /api/cert/info}）"
-  echo "  根证书安装: 手机/电脑首次访问前安装一次：${CLOUD_ADDR}/cert（或设备 http://${SERVER_IP}:8001/rootCA.crt）"
-elif [ -n "$CLOUD_ADDR" ]; then
-  echo "  HTTPS 证书: 未取得云端证书（云端不支持签发或暂不可达），当前为本地自签名证书"
-  echo "  访问方式:   首次访问点“高级 → 继续前往”"
-else
-  echo "  HTTPS 证书: 未配置云端服务器，使用本地自签名证书（首次访问点“高级 → 继续前往”）"
-fi
+echo "  手机摄像头: 手机打开 https://${SERVER_IP}:${WEB_PORT}/ ，自签名证书点“高级 → 继续前往”"
 echo "  登录账号:   无（未设置账号密码，打开页面即可使用）"
 echo ""
 echo "  仓库目录:   $SCRIPT_DIR"
