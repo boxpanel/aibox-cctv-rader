@@ -14,20 +14,44 @@ LOST_HIDE_SEC = 0.6  # 超过多久没被检测到就判定「出画/消失」�
 SPEED_MAX = 1800.0  # 速度估计上限（px/s，1080p 基准）：超过视为误检抖动
 # 速度用 ~0.2s 窗口内的位移均值估计：60fps 下逐帧差分会把模型几像素的框抖动
 # 放大成上千 px/s（实测 vel 在 ±1800 之间来回翻），外推后画面里的框不停乱跳。
-VEL_WINDOW = 0.20
+VEL_WINDOW = 0.25
 VEL_MIN_SPAN = 0.06   # 窗口内至少积累该时长才估速度，避免只隔 1~2 帧就估速
 VEL_MAX_GAP = 0.25    # 距上次检测超过该时长（漏检/重配）重新累积，不沿用旧速度
+VEL_EMA_K = 0.22      # 速度 EMA 增益：压低单次检测跳变对速度的冲击
 EXTRAP_POS_RATIO = 0.25  # 外推位移不超过框宽/高的该比例，避免异常速度把框甩飞
 # 中心距离兜底匹配只用于刚漏检一两帧的情况：隔了很久（>0.15s，约 9 帧）还按距离
 # 硬接会把旧轨迹接到另一辆车上，框从一处「瞬移」到另一处，看起来就是乱跳。
 BY_DIST_MAX_GAP = 0.15
 # 小目标（远景小车）漏检后不沿用旧速度长推：像素速度本来就不准，推久了框
 # 会悬在空处。按 1080p 归一化框宽分档给外推上限（秒），超过就停在最后检测位置。
-EXTRAP_CAP_SMALL = (90.0, 0.05)
-EXTRAP_CAP_MID = (160.0, 0.08)
-EXTRAP_CAP_LARGE = (260.0, 0.10)
-EXTRAP_CAP_BIG = 0.15  # 大目标（近处大车）外推上限
+EXTRAP_CAP_SMALL = (90.0, 0.04)
+EXTRAP_CAP_MID = (160.0, 0.06)
+EXTRAP_CAP_LARGE = (260.0, 0.08)
+EXTRAP_CAP_BIG = 0.10  # 大目标（近处大车）外推上限
 LOST_HIDE_SMALL_SEC = 0.35  # 小目标（远景/小框）多久没检测到就失活，不保留残留框
+# 平滑系数：模型对大目标/遮挡目标的框常逐帧在两三个假设间跳（宽高差 20~30%），
+# 中心/宽高用更强的 EMA 平滑，滞后由按速度外推补回，画面上的框不再抖。
+CENTER_EMA = 0.20        # 已确认轨迹中心 EMA（原 0.55）
+CENTER_EMA_FIRST = 0.60  # 刚建轨前两帧快速锁定
+SIZE_EMA = 0.16          # 已确认轨迹宽/高 EMA（原 0.35）
+SIZE_EMA_FIRST = 0.60
+# 极端跳变限幅（围绕预测位置，阈值远高于正常抖动，不产生零均值抖动的静区偏移）：
+# 单帧中心偏差超过框尺寸 × max(25%, 6.0×帧间隔秒)、宽高变化超过 × max(30%, 3.0×间隔)
+# 才截断，防止检测框偶发整块跳到另一处时画面上的框瞬移。
+JUMP_CENTER_MIN = 0.25
+JUMP_CENTER_PER_SEC = 6.0
+JUMP_CENTER_MAX = 0.60
+JUMP_SIZE_MIN = 0.30
+JUMP_SIZE_PER_SEC = 3.0
+JUMP_SIZE_MAX = 0.60
+# 速度变化限幅：每次更新速度最多变化 框尺寸 × 6/s² × 帧间隔，避免单帧检测抖动把
+# 速度翻成 ±上千 px/s，外推后框来回甩。
+VEL_ACCEL_MAX = 6.0
+VEL_ACCEL_MIN_DT = 0.016
+CONFIRM_MIN_SPAN = 0.08  # 车辆建轨确认至少跨过的时长（秒），过滤 2~3 帧就消失的误检闪框
+CONFIRM_SIGN_MIN_SPAN = 0.22  # 红绿灯/路牌等非车辆类别需要更久的连续命中才算真目标
+NONVEH_HIDE_SEC = 0.30  # 非车辆目标丢失后保留时长：云朵/护栏偶发误检不长时间挂在天空
+MEDIAN_LEN = 3  # 原始检测框先做 3 帧中值滤波，剔掉单帧跳到另一套框的离群值
 
 
 def iou(a, b) -> float:
@@ -134,9 +158,15 @@ class Track:
         self.vel_ts = now
         # (ts, cx, cy) 位置历史，用于在 ~0.2s 窗口上估计速度，抑制逐帧框抖动
         self._vel_hist: deque[tuple[float, float, float]] = deque()
+        # (ts, cx, cy, w, h) 原始检测历史，用于 3 帧中值滤波剔除单帧离群框
+        self._det_hist: deque[tuple[float, float, float, float, float]] = deque()
+        # 中心 EMA 平滑造成的固定时间滞后（秒）：外推/匹配时补回去，框既不抖也不落后
+        self._lag_sec = 0.0
         # 最近一帧检测的码流时间戳：检测框 bbox 对应的时刻。匹配与外推都以它
         # 为基准，不能用墙上时钟（检测耗时会让两者相差一个推理周期）。
         self.detect_ts = now
+        # 首次检测到的码流时间：建轨确认还要求跨过 CONFIRM_MIN_SPAN，过滤闪框
+        self.first_detect_ts = now
         # 源分辨率相对 1080p 的缩放：box 宽/外推档位都按它归一化，
         # 4K 源里框和抖动都是 2 倍像素，不能拿 1080p 的阈值直接套
         self.px_scale = 1.0
@@ -155,7 +185,9 @@ class Track:
         self.ground_ts = 0.0
 
     def predict_bbox(self, ts: float) -> list[float]:
-        dt = ts - self.detect_ts
+        # 平滑后的 bbox 相对真实位置固定滞后 _lag_sec（EMA 的相位延迟），
+        # 外推/匹配时把这段补回去，否则车越快框越落后，且匹配 IoU 变差
+        dt = ts - self.detect_ts + self._lag_sec
         if dt <= 0 or (self.vel[0] == 0.0 and self.vel[1] == 0.0):
             return self.bbox
         dt = min(dt, 1.2)  # 轨迹丢失后限制外推时长，避免框飞走
@@ -170,17 +202,63 @@ class Track:
     # 最初版本的跟踪算法：框直接跟随检测；中心速度用相邻两次检测的中心差分，
     # 再做一阶 EMA 平滑；外推时尺寸不变，只按速度平移 bbox 左上角。
     def update_det(self, det_bbox, ts: float) -> None:
-        """用新检测更新框与速度：窗口位移估计速度（抑制框抖动），宽高 EMA 平滑。"""
+        """用新检测更新框与速度：中值滤波 + 强 EMA 平滑 + 速度限幅，抑制框抖动。"""
         old = self.bbox
+        ow, oh = max(old[2], 1.0), max(old[3], 1.0)
+        ocx, ocy = old[0] + old[2] * 0.5, old[1] + old[3] * 0.5
         nx, ny = det_bbox[0] + det_bbox[2] * 0.5, det_bbox[1] + det_bbox[3] * 0.5
+        nw, nh = max(det_bbox[2], 1.0), max(det_bbox[3], 1.0)
+        # 3 帧中值滤波：模型偶尔单帧跳到另一套框（中心/宽高突变），中值直接把它剔掉
+        self._det_hist.append((ts, nx, ny, nw, nh))
+        while len(self._det_hist) > MEDIAN_LEN:
+            self._det_hist.popleft()
+        if len(self._det_hist) >= MEDIAN_LEN:
+            nx = sorted(v[1] for v in self._det_hist)[MEDIAN_LEN // 2]
+            ny = sorted(v[2] for v in self._det_hist)[MEDIAN_LEN // 2]
+            nw = sorted(v[3] for v in self._det_hist)[MEDIAN_LEN // 2]
+            nh = sorted(v[4] for v in self._det_hist)[MEDIAN_LEN // 2]
         dt = ts - self.vel_ts
+        first = self.hits <= 2
+        if not first and dt > 0:
+            # 极端跳变限幅：围绕预测位置截断，阈值远大于正常抖动，不影响零均值噪声
+            dt_eff = max(VEL_ACCEL_MIN_DT, min(dt, VEL_MAX_GAP))
+            px_ = ocx + self.vel[0] * dt_eff
+            py_ = ocy + self.vel[1] * dt_eff
+            max_move = max(ow, oh) * max(JUMP_CENTER_MIN,
+                                         min(JUMP_CENTER_MAX, JUMP_CENTER_PER_SEC * dt_eff))
+            dx, dy = nx - px_, ny - py_
+            step = math.hypot(dx, dy)
+            if step > max_move:
+                k = max_move / step
+                nx, ny = px_ + dx * k, py_ + dy * k
+            max_dw = ow * max(JUMP_SIZE_MIN,
+                              min(JUMP_SIZE_MAX, JUMP_SIZE_PER_SEC * dt_eff))
+            max_dh = oh * max(JUMP_SIZE_MIN,
+                              min(JUMP_SIZE_MAX, JUMP_SIZE_PER_SEC * dt_eff))
+            nw = ow + max(-max_dw, min(max_dw, nw - ow))
+            nh = oh + max(-max_dh, min(max_dh, nh - oh))
+        # 中心/宽高 EMA：平滑前后的延迟由按速度外推补偿，视觉上既不抖也不落后
+        a = SIZE_EMA_FIRST if first else SIZE_EMA
+        w = ow * (1 - a) + nw * a
+        h = oh * (1 - a) + nh * a
+        ac = CENTER_EMA_FIRST if first else CENTER_EMA
+        cx = ocx * (1 - ac) + nx * ac
+        cy = ocy * (1 - ac) + ny * ac
+        self.bbox = [cx - w * 0.5, cy - h * 0.5, max(w, 1.0), max(h, 1.0)]
+        # EMA 的相位滞后时间：匹配间隔 × (1-ac)/ac，外推/匹配时按速度补回
+        if 0 < dt < VEL_MAX_GAP:
+            self._lag_sec = min(0.10, dt * (1.0 - ac) / ac)
+        else:
+            self._lag_sec = 0.0
+        # 速度用平滑后中心的窗口位移估计（原始检测抖动已先滤掉一层），再做 EMA 与
+        # 加速度限幅，避免单帧框抖动把速度翻成 ±上千 px/s，外推后框来回甩
         if dt > 1e-4:
             if dt > VEL_MAX_GAP:
                 # 漏检/重新匹配后隔了很久：旧速度已不可信，清空窗口重新累积
                 self._vel_hist.clear()
                 self.vel = [0.0, 0.0]
             else:
-                self._vel_hist.append((ts, nx, ny))
+                self._vel_hist.append((ts, cx, cy))
                 while self._vel_hist and ts - self._vel_hist[0][0] > VEL_WINDOW:
                     self._vel_hist.popleft()
                 if len(self._vel_hist) >= 2:
@@ -188,23 +266,18 @@ class Track:
                     span = ts - t0
                     if span >= VEL_MIN_SPAN:
                         vlim = SPEED_MAX * max(self.px_scale, 1.0)
-                        vx = max(-vlim, min(vlim, (nx - x0) / span))
-                        vy = max(-vlim, min(vlim, (ny - y0) / span))
-                        k = 0.5 if self.hits <= 2 else 0.4
-                        self.vel = [self.vel[0] * (1 - k) + vx * k,
-                                    self.vel[1] * (1 - k) + vy * k]
+                        vx = max(-vlim, min(vlim, (cx - x0) / span))
+                        vy = max(-vlim, min(vlim, (cy - y0) / span))
+                        k = 0.5 if first else VEL_EMA_K
+                        nvx = self.vel[0] * (1 - k) + vx * k
+                        nvy = self.vel[1] * (1 - k) + vy * k
+                        if not first:
+                            dt_eff = max(VEL_ACCEL_MIN_DT, min(dt, VEL_MAX_GAP))
+                            max_dv = max(w, h) * VEL_ACCEL_MAX * dt_eff
+                            nvx = self.vel[0] + max(-max_dv, min(max_dv, nvx - self.vel[0]))
+                            nvy = self.vel[1] + max(-max_dv, min(max_dv, nvy - self.vel[1]))
+                        self.vel = [nvx, nvy]
             self.vel_ts = ts
-        # 宽高 EMA：检测有框抖动，平滑后再画框/投影车牌，避免框边缘一跳一跳
-        a = 0.6 if self.hits <= 2 else 0.35
-        w = old[2] * (1 - a) + det_bbox[2] * a
-        h = old[3] * (1 - a) + det_bbox[3] * a
-        # 中心也做轻度 EMA（权重 0.55，约 0.8 帧滞后）：逐帧检测框抖动 ±几十像素时
-        # 框不会跟着来回闪；真车 60fps 平滑运动只滞后不到 1 帧，肉眼无感
-        ac = 0.55
-        ocx, ocy = old[0] + old[2] * 0.5, old[1] + old[3] * 0.5
-        cx = ocx * (1 - ac) + nx * ac
-        cy = ocy * (1 - ac) + ny * ac
-        self.bbox = [cx - w * 0.5, cy - h * 0.5, max(w, 1.0), max(h, 1.0)]
 
     def _extrap_cap(self, base: float) -> float:
         """外推时长上限：按 1080p 归一化框宽分档，整体收紧。
@@ -237,9 +310,10 @@ class Track:
         # 每次最多推 max_extrap：漏检期间速度沿用旧值，推久了框会跑到画面外。
         # 非车辆类（红绿灯/路牌/行人）大多是固定物或慢目标，误检时速度估计会冲到
         # 上千 px/s，一律不外推，只停在最后一次检测的位置。
-        if ts > self.detect_ts and self.active and self.cls in VEHICLE_CLASSES:
+        if self.active and self.cls in VEHICLE_CLASSES \
+                and (ts > self.detect_ts or self._lag_sec > 0):
             cap = self._extrap_cap(max_extrap)
-            b = self.predict_bbox(min(ts, self.detect_ts + cap))
+            b = self.predict_bbox(self.detect_ts + min(max(0.0, ts - self.detect_ts), cap))
             dx, dy = b[0] - x, b[1] - y
             # 位移按框自身尺寸兜底：速度估计偶发异常时也不会把框甩出目标位置
             max_dx, max_dy = w * EXTRAP_POS_RATIO, h * EXTRAP_POS_RATIO
@@ -480,16 +554,21 @@ class Tracker:
         #    不用于新建（ByteTrack 约定），否则残留的低分重复框会不断派生新轨迹。
         matched_det_ids = {id(det) for _, det in det_pairs}
         occupied = [(det["cls"], list(det["bbox"])) for _, det in det_pairs]
+        # 现有活动轨迹的平滑框也参与查重：模型对同一辆车的框上下/大小抖动时，新框
+        # 可能某帧与旧轨迹预测框 IoU 不够而另建新轨，导致同一辆车短暂出现两个框
+        active_boxes = [(t.cls, list(t.bbox)) for t in self.tracks.values() if t.active]
         leftovers = [det for det in detections
                      if id(det) not in matched_det_ids
                      and float(det.get("conf") or 0.0) >= self.high_thr]
         leftovers.sort(key=lambda d: -float(d.get("conf") or 0.0))
         for det in leftovers:
-            if any(self._is_duplicate(det, cls, bbox) for cls, bbox in occupied):
+            if any(self._is_duplicate(det, cls, bbox)
+                   for cls, bbox in occupied + active_boxes):
                 continue
             track = Track(self._next_id, det, now)
             track.px_scale = self._px_scale()
             track.detect_ts = ts
+            track.first_detect_ts = ts
             track.vel_ts = ts
             # 首帧就当作 1 次命中，连续匹配到 confirm_hits 帧才向外部“报到”
             track.confirmed = self.confirm_hits <= 1
@@ -530,8 +609,22 @@ class Tracker:
             track.hits += 1
             track.frames += 1
             track.active = True
-            if track.hits >= self.confirm_hits:
+            # 命中数够且跨过最短时长才确认，2~3 帧的误检闪框不会出现在画面上；
+            # 红绿灯/路牌等固定物要求更久，云朵/护栏的偶发误检不会闪出来
+            min_span = CONFIRM_MIN_SPAN if track.cls in VEHICLE_CLASSES \
+                else CONFIRM_SIGN_MIN_SPAN
+            if track.hits >= self.confirm_hits \
+                    and ts - track.first_detect_ts >= min_span:
                 track.confirmed = True
+
+        # 同一目标只保留一条轨迹：新确认轨迹与更早的已确认活动轨迹高度重叠时丢弃
+        # 后者（保留 id 更小/更早建立的），避免同一辆车套两个框、两个 ID 来回跳
+        confirmed = sorted((t for t in self.tracks.values() if t.confirmed and t.active),
+                           key=lambda t: t.id)
+        for i, t in enumerate(confirmed):
+            if i and any(self._is_duplicate({"cls": t.cls, "bbox": t.bbox}, o.cls, o.bbox)
+                         for o in confirmed[:i]):
+                t.active = False
 
         # 失活判定必须覆盖所有轨迹（含本帧新建的）：新建轨迹这帧虽未匹配到，
         # 但 detect_ts = ts，不会误判。用码流时间戳 ts 而非墙钟 now 判断，
@@ -555,6 +648,8 @@ class Tracker:
                 w_norm = track.bbox[2] / max(track.px_scale, 1e-6)
                 if w_norm < 120.0:
                     hide_sec = LOST_HIDE_SMALL_SEC
+            else:
+                hide_sec = NONVEH_HIDE_SEC
             if ts - track.detect_ts > hide_sec or now - track.last_seen > self.max_lost:
                 track.active = False
 
@@ -570,13 +665,15 @@ class Tracker:
                     continue
                 bx, by, bw, bh = track.bbox
                 cx, cy = bx + bw * 0.5, by + bh * 0.5
-                vx, vy = track.vel
-                if (cx < 0 or cx > cw or cy < 0 or cy > ch) or (
-                    (vx < 0 and cx + vx * EXTRAP_MAX_SEC < 0)
-                    or (vx > 0 and cx + vx * EXTRAP_MAX_SEC > cw)
-                    or (vy < 0 and cy + vy * EXTRAP_MAX_SEC < 0)
-                    or (vy > 0 and cy + vy * EXTRAP_MAX_SEC > ch)
-                ):
+                # 出画位移也按框尺寸限幅：噪声速度（±上千 px/s）乘 0.25s 会把画面内
+                # 上方/边缘的正常目标误判成「已出画」，框突然消失像在乱跳
+                vx = max(-bw * EXTRAP_POS_RATIO,
+                         min(bw * EXTRAP_POS_RATIO, track.vel[0] * EXTRAP_MAX_SEC))
+                vy = max(-bh * EXTRAP_POS_RATIO,
+                         min(bh * EXTRAP_POS_RATIO, track.vel[1] * EXTRAP_MAX_SEC))
+                if (cx < 0 or cx > cw or cy < 0 or cy > ch
+                        or cx + vx < -bw * 0.25 or cx + vx > cw + bw * 0.25
+                        or cy + vy < -bh * 0.25 or cy + vy > ch + bh * 0.25):
                     track.active = False
 
         # 失活轨迹不能一直留着：tracks 无限增长会让每帧匹配退化成 O(历史轨迹数)，
