@@ -486,6 +486,9 @@ class Pipeline(threading.Thread):
         self._h264_failed = False
         # 流程耗时统计（/api/status.pipeline_timing）
         self._timing: dict[str, float] = {}
+        # 检测视频源参数（/api/status.det_source）
+        self._detector = None
+        self._src_fps = 30.0
 
     def _ema_timing(self, key: str, ms: float, alpha: float = 0.2) -> None:
         try:
@@ -496,6 +499,21 @@ class Pipeline(threading.Thread):
             return
         old = self._timing.get(key)
         self._timing[key] = v if old is None else old + (v - old) * alpha
+
+    def det_source_info(self) -> dict:
+        det = self._detector
+        ihw = getattr(det, "input_hw", None) or ()
+        imgsz = int(getattr(det, "imgsz", 0) or 0)
+        mw = int(ihw[1]) if isinstance(ihw, (tuple, list)) and len(ihw) == 2 else imgsz
+        mh = int(ihw[0]) if isinstance(ihw, (tuple, list)) and len(ihw) == 2 else imgsz
+        return {
+            "width": int(self._src_w or 0),
+            "height": int(self._src_h or 0),
+            "fps": round(float(self._src_fps or 0.0), 1),
+            "model_w": mw,
+            "model_h": mh,
+            "stream": "main",
+        }
 
     def timing_info(self) -> dict:
         """检测/跟踪各段耗时（非中继模式；原生中继在 relay.py 提供更细的引擎分段）。"""
@@ -528,6 +546,7 @@ class Pipeline(threading.Thread):
         cap = None
         try:
             detector = get_detector()
+            self._detector = detector
             state.set_status(device=getattr(detector, "device_label", ""))
             state.set_status(message="模型加载中...")
             warmup(block=True)
@@ -611,6 +630,7 @@ class Pipeline(threading.Thread):
         src_fps = cap.get(cv2.CAP_PROP_FPS)
         if not (5 <= src_fps <= 61):
             src_fps = 30
+        self._src_fps = float(src_fps)
         frame_budget = 1.0 / src_fps
         seq = 0
 

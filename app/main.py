@@ -461,8 +461,11 @@ def status():
         p = _pipeline
         if p is not None and hasattr(p, "timing_info"):
             st["pipeline_timing"] = p.timing_info()
+        if p is not None and hasattr(p, "det_source_info"):
+            st["det_source"] = p.det_source_info()
     except Exception:
         st["pipeline_timing"] = {}
+    st.setdefault("det_source", {})
     st.update(_model_status())
     try:
         st["radar"] = radar_mod.manager.summary()

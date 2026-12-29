@@ -243,6 +243,10 @@ class RelayPipeline(threading.Thread):
         self._src_h = 0
         self._cfg: dict = {}
         self._fps = 30.0
+        # 实际送进检测模型的视频源参数（双流时为低清检测流，否则为主码流）
+        self._det_fps = 0.0
+        self._det_w = 0
+        self._det_h = 0
         self._annexb_head = b""
         # 源编码名（h264 / hevc / vp9）与浏览器 WebCodecs 用的 codec 串（如 vp09.00.51.08）
         self._codec_name = ""
@@ -642,6 +646,28 @@ class RelayPipeline(threading.Thread):
             for k in sorted(self._feed_wall)[:240]:
                 self._feed_wall.pop(k, None)
         self._feed_wall[key] = time.time()
+
+    def det_source_info(self) -> dict:
+        """检测视频源与模型输入参数（左侧「检测视频源」展示）。"""
+        fast = {}
+        if self._fast is not None:
+            try:
+                fast = self._fast.stats() or {}
+            except Exception:
+                fast = {}
+        det = getattr(self._detector, "input_hw", None) or ()
+        mw = int(fast.get("in_w") or (det[1] if len(det) == 2 else 0) or 0)
+        mh = int(fast.get("in_h") or (det[0] if len(det) == 2 else 0) or 0)
+        w = int(fast.get("det_w") or self._det_w or self._src_w or 0)
+        h = int(fast.get("det_h") or self._det_h or self._src_h or 0)
+        return {
+            "width": w,
+            "height": h,
+            "fps": round(float(self._det_fps or self._fps or 0.0), 1),
+            "model_w": mw,
+            "model_h": mh,
+            "stream": "detect" if self._dual_active else "main",
+        }
 
     def timing_info(self) -> dict:
         """整条检测链路的各段耗时（从上到下：解码→缩放→推理→后处理→跟踪→推送）。"""
@@ -1806,6 +1832,13 @@ class RelayPipeline(threading.Thread):
             stream.thread_type = "AUTO"
             cc = stream.codec_context
             name = (cc.name or "").lower()
+            self._det_w = int(cc.width or 0)
+            self._det_h = int(cc.height or 0)
+            try:
+                _df = float(stream.average_rate) if stream.average_rate else 0.0
+            except Exception:
+                _df = 0.0
+            self._det_fps = _df if 5.0 <= _df <= 61.0 else 30.0
             extra = bytes(cc.extradata or b"")
             if name == "vp9":
                 mode = "raw"
@@ -1950,6 +1983,8 @@ class RelayPipeline(threading.Thread):
 
     def _decode_main_loop(self):
         """主码流解码（单流模式，或低分辨率检测流失败后的回退路径）。"""
+        self._det_w, self._det_h = int(self._src_w or 0), int(self._src_h or 0)
+        self._det_fps = float(self._fps or 30.0)
         ctx = None
         hw_active = False
         while not self.stop_event.is_set():

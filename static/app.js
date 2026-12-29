@@ -1668,17 +1668,31 @@ function renderStatus(st) {
     btn.title = available ? "服务端有新版本，点击立即升级" : "检查更新";
     btn.innerHTML = available ? ICON_UPGRADE : ICON_REFRESH;
   };
-  setModelRow("#mdlDet", "#mdlDetBtn", st.det_model, st.det_model_sha, st.det_model_version, st.det_model_date, st.det_update_available);
-  setModelRow("#mdlPlateDet", "#mdlPlateDetBtn", st.plate_det_model, st.plate_det_sha, st.plate_model_version, st.plate_model_date, st.plate_update_available);
-  setModelRow("#mdlPlateRec", "#mdlPlateRecBtn", st.plate_rec_model, st.plate_rec_sha, st.model_version, st.model_date, st.model_update_available);
-
-  // 当前系统：自动探测的 OS / 架构 / 平台 / 推理后端 / 加速器
-  const sysBackendLabel = { rknn: "RKNN", onnx: "ONNXRuntime", torch: "PyTorch" };
-  const sysBackend = sysBackendLabel[String(st.model_backend || "").toLowerCase()] || st.model_backend || "--";
   const setSysText = (sel, text) => {
     const el = $(sel);
     if (el) el.textContent = text || "--";
   };
+  setModelRow("#mdlDet", "#mdlDetBtn", st.det_model, st.det_model_sha, st.det_model_version, st.det_model_date, st.det_update_available);
+  setModelRow("#mdlPlateDet", "#mdlPlateDetBtn", st.plate_det_model, st.plate_det_sha, st.plate_model_version, st.plate_model_date, st.plate_update_available);
+  setModelRow("#mdlPlateRec", "#mdlPlateRecBtn", st.plate_rec_model, st.plate_rec_sha, st.model_version, st.model_date, st.model_update_available);
+  // 检测视频源：实际送进检测模型的那路视频参数 + 模型输入尺寸
+  const ds = st.det_source || {};
+  const dsW = Number(ds.width) || 0;
+  const dsH = Number(ds.height) || 0;
+  const dsFps = Number(ds.fps) || 0;
+  const mW = Number(ds.model_w) || 0;
+  const mH = Number(ds.model_h) || 0;
+  let detSrcText = "--";
+  if (dsW > 0 && dsH > 0) {
+    detSrcText = `${dsW}×${dsH}`;
+    if (dsFps > 0) detSrcText += `@${dsFps.toFixed(0)}fps`;
+    if (mW > 0 && mH > 0) detSrcText += ` → 输入 ${mW}×${mH}`;
+  }
+  setSysText("#mdlDetSrc", detSrcText);
+
+  // 当前系统：自动探测的 OS / 架构 / 平台 / 推理后端 / 加速器
+  const sysBackendLabel = { rknn: "RKNN", onnx: "ONNXRuntime", torch: "PyTorch" };
+  const sysBackend = sysBackendLabel[String(st.model_backend || "").toLowerCase()] || st.model_backend || "--";
   setSysText("#sysOs", st.system_os);
   setSysText("#sysArch", st.system_arch);
   setSysText("#sysPlatform", st.platform);
