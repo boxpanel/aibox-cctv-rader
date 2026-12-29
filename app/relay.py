@@ -2186,6 +2186,11 @@ class RelayPipeline(threading.Thread):
             while (not self.stop_event.is_set() and self._pts_origin is None
                    and time.time() < deadline):
                 time.sleep(0.02)
+            # 送检节拍：按包序号推进的单调时间轴（B 帧流包 PTS 是解码顺序、会前后跳，
+            # 若按单包 PTS 节流，后面的 P 帧会被等很久，前面的 B 帧也被压着不送解码器，
+            # 凭空多出 1~3 帧解码延迟；按序号节拍送包，解码器可按到达顺序连续出帧）
+            t_pace = None
+            frame_dt = 1.0 / max(1.0, float(self._det_fps or 30.0))
             for packet in container.demux(stream):
                 if self.stop_event.is_set():
                     break
@@ -2205,10 +2210,17 @@ class RelayPipeline(threading.Thread):
                 if pts_sec is not None and origin is not None:
                     ts = origin[1] + (pts_sec - origin[0])
                     # 检测空闲时允许解码最多超前 0.12s（约 1~7 帧），避免等满整帧间隔；
-                    # 检测忙时按显示时间轴节流，但用 _cond.wait 等待（检测完成会 notify）：
+                    # 检测忙时按播放时间轴节流，但用 _cond.wait 等待（检测完成会 notify）：
                     # 否则解码线程睡到下一帧到点才醒来，检测线程白等最多 16ms 拉低帧率。
+                    if t_pace is None:
+                        t_pace = ts
+                    else:
+                        t_pace += frame_dt
+                    # 长时间运行按真实包显示时间纠偏，避免平均帧率误差累积导致节拍漂移
+                    if t_pace < ts - 0.25 or t_pace > ts + 0.25:
+                        t_pace = ts
                     while not self.stop_event.is_set():
-                        wait = ts - time.time()
+                        wait = t_pace - time.time()
                         if wait <= 0:
                             break
                         with self._cond:

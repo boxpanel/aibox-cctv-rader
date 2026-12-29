@@ -114,6 +114,7 @@ public:
         d["rga_fail"] = st.rga_fail;
         d["feed_err"] = st.feed_err;
         d["busy_banks"] = st.busy_banks;
+        d["dec_ms"] = st.dec_ms;
         d["rga_ms"] = st.rga_ms;
         d["run_ms"] = st.run_ms;
         d["get_ms"] = st.get_ms;

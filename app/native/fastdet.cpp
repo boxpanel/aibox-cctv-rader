@@ -314,6 +314,10 @@ public:
             mpi->control(ctx, MPP_DEC_SET_CFG, cfg);
             mpp_dec_cfg_deinit(cfg);
         }
+        // 低延迟：解码结果不额外排队，关键帧立即输出（带 B 帧的流仍必须等参考帧重排，
+        // 但可去掉 MPP 内部非必要的缓冲层，缩短「送检→解码出帧」环节）
+        mpi->control(ctx, MPP_DEC_SET_IMMEDIATE_OUT, nullptr);
+        mpi->control(ctx, MPP_DEC_SET_ENABLE_FAST_PLAY, nullptr);
         return true;
     }
 
@@ -762,6 +766,13 @@ public:
     uint64_t st_frames = 0, st_inferred = 0;
     double t_rga = 0, t_run = 0, t_get = 0, t_post = 0, t_setio = 0, t_waitfree = 0;
     int last_count = 0;
+    // 送包→解码出帧耗时统计：记录最近 256 个送入包的 pts 与时刻，解码拿到同 pts 帧时配对
+    struct FeedMark { int64_t pts = 0; double t = 0.0; };
+    FeedMark feed_log[256];
+    int feed_pos = 0;
+    std::mutex feed_mu;
+    double t_dec = 0.0;
+    uint64_t n_dec = 0;
     // 诊断计数：定位检测断档发生在哪一环（解码丢弃 / 无帧 / 等不到空 bank / RGA 失败）
     std::atomic<uint64_t> a_bad{0};
     std::atomic<uint64_t> a_info{0};
@@ -1003,6 +1014,27 @@ public:
             int vs = (int)mpp_frame_get_ver_stride(frame);
             int64_t pts = (int64_t)mpp_frame_get_pts(frame);
             if (pts <= 0) pts = mpp.last_pts.load();
+            {
+                // 送包→解码出帧耗时：配对同 pts 的送入时刻，用于区分解码重排延迟与 Python 等待
+                double dec_done = now_ms();
+                double ft = 0.0;
+                std::lock_guard<std::mutex> lk(feed_mu);
+                for (int i = 0; i < 256; i++) {
+                    if (feed_log[i].t > 0 && feed_log[i].pts == pts) {
+                        ft = feed_log[i].t;
+                        feed_log[i].t = 0.0;
+                        break;
+                    }
+                }
+                if (ft > 0) {
+                    std::lock_guard<std::mutex> lk2(smu);
+                    // 跳过启动/首关键帧等热身帧的抖动，统计稳态解码延迟
+                    if (st_frames > 60) {
+                        t_dec += dec_done - ft;
+                        n_dec++;
+                    }
+                }
+            }
             MppBuffer mb = mpp_frame_get_buffer(frame);
             int fd = mb ? mpp_buffer_get_fd(mb) : -1;
             if (fd < 0 || fw <= 0 || fh <= 0) {
@@ -1122,7 +1154,14 @@ public:
     int push_frame(const uint8_t* data, size_t len, int64_t pts_ms, bool key) override {
         (void)key;
         if (!data || len == 0 || !mpp.mpi) return -1;
-        return mpp.feed(data, (int)len, pts_ms);
+        int rc = mpp.feed(data, (int)len, pts_ms);
+        if (rc == 0) {
+            std::lock_guard<std::mutex> lk(feed_mu);
+            feed_log[feed_pos].pts = pts_ms;
+            feed_log[feed_pos].t = now_ms();
+            feed_pos = (feed_pos + 1) % 256;
+        }
+        return rc;
     }
 
     bool get_latest_boxes(DetectFrame& out, int timeout_ms) override {
@@ -1168,6 +1207,7 @@ public:
             st.post_ms = st_inferred ? t_post / st_inferred : 0.0;
             st.setio_ms = st_inferred ? t_setio / st_inferred : 0.0;
             st.last_count = last_count;
+            st.dec_ms = n_dec ? t_dec / (double)n_dec : 0.0;
         }
         st.dropped = dropped.load();
         st.in_w = inW;
@@ -1374,6 +1414,7 @@ int fastdet_stats(void* h, FastDetStats* st) {
     st->state = bs.state;
     st->npu_cores = bs.npu_cores;
     st->busy_banks = bs.busy_banks;
+    st->dec_ms = bs.dec_ms;
     return 0;
 }
 

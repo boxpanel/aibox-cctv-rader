@@ -45,6 +45,7 @@ struct BackendStats {
     int32_t npu_cores = 1;
     int32_t state = 0;
     int32_t busy_banks = 0;    // 统计时刻被占用（就绪/推理中）的 bank 数
+    double dec_ms = 0.0;       // 送包→MPP 解码出帧的平均耗时（含解码重排）
 };
 
 class IDetectorBackend {
