@@ -1688,7 +1688,13 @@ function renderStatus(st) {
     if (dsFps > 0) detSrcText += `@${dsFps.toFixed(0)}fps`;
   }
   setSysText("#mdlDetSrc", detSrcText);
-  setSysText("#mdlDetInput", mW > 0 && mH > 0 ? `${mW}×${mH}` : "--");
+  let detInText = "--";
+  if (mW > 0 && mH > 0) {
+    detInText = `${mW}×${mH}`;
+    const inFps = Number(st.detect_fps) || 0;
+    if (inFps > 0) detInText += `@${inFps.toFixed(0)}fps`;
+  }
+  setSysText("#mdlDetInput", detInText);
 
   // 当前系统：自动探测的 OS / 架构 / 平台 / 推理后端 / 加速器
   const sysBackendLabel = { rknn: "RKNN", onnx: "ONNXRuntime", torch: "PyTorch" };
