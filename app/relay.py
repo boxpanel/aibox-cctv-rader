@@ -68,6 +68,10 @@ PLATE_SAMPLE_HI_SEC = 20.0
 # 中继推送最多把检测结果外推多久：原生管线 60fps 检测，检测帧到播放帧只差
 # 几十毫秒；0.65s 的旧上限会把漏检轨迹按旧速度推出几百像素（框悬在空处/乱跳）。
 PUSH_EXTRAP_MAX_SEC = 0.15
+# 推送快照里目标距上次检测超过这个年龄就不再下发：正常目标外推到播放时刻
+# 年龄上限约 0.15s，明显超过说明检测已断档，继续画只会是停在原处的幽灵框
+# （恢复检测时再瞬移回来，看起来就是框在抖）。
+PUSH_VISIBLE_AGE = 0.22
 
 
 def available() -> bool:
@@ -1884,9 +1888,11 @@ class RelayPipeline(threading.Thread):
         # 会留下一个飞出去的幽灵框。正常检测周期下这个上限够覆盖整段滞后。
         target = min(target, last + PUSH_EXTRAP_MAX_SEC)
         try:
-            state.update_wall_targets(
-                Pipeline._snapshot(tracker, target, active_only=True,
-                                   max_extrap=PUSH_EXTRAP_MAX_SEC), target)
+            targets = Pipeline._snapshot(tracker, target, active_only=True,
+                                         max_extrap=PUSH_EXTRAP_MAX_SEC)
+            # 断档目标不下发：框要么被外推停在错误位置，要么恢复检测时瞬移回来
+            targets = [t for t in targets if float(t.get("age") or 0.0) <= PUSH_VISIBLE_AGE]
+            state.update_wall_targets(targets, target)
         except Exception as exc:
             log.debug("外推推送失败: %s", exc)
 

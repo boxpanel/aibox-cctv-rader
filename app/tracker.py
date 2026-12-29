@@ -10,7 +10,15 @@ from .detector import CN_NAMES
 VEHICLE_CLASSES = {"car", "motorcycle", "bus", "truck", "bicycle"}
 STALE_SEC = 12.0  # 失活轨迹保留时长：够画面里短暂遮挡后重连，又不至于无限堆积
 EXTRAP_MAX_SEC = 0.25  # 单次快照最多外推多久：漏检期间速度沿用旧值，推太久框会飞
-LOST_HIDE_SEC = 0.6  # 超过多久没被检测到就判定「出画/消失」，不再当作活动目标推送
+# 车辆检测断档超过这个窗口就不再作为活动目标推送：沿用旧速度外推/停在原处的
+# 「幽灵框」在车已经开走或视角大变后仍挂在画面上，等恢复检测再瞬移回来，
+# 看起来就是框在乱抖。窗口按当前检测帧间隔自适应：60fps 约 0.12s（7 帧），
+# 低帧率放宽到 3~4 个帧间隔，保证短暂漏检/遮挡不会闪没；轨迹本身保留
+# STALE_SEC 秒用于找回，ID 与车牌缓存都不丢。
+LOST_HIDE_SEC = 0.12  # 车辆失活窗口下限（秒）
+LOST_HIDE_FRAMES = 3.0  # 车辆失活窗口 = 帧间隔 × 该倍数
+LOST_HIDE_SMALL_SEC = 0.16  # 远景小框检测更不稳，留稍长窗口
+LOST_HIDE_SMALL_FRAMES = 4.0
 SPEED_MAX = 1800.0  # 速度估计上限（px/s，1080p 基准）：超过视为误检抖动
 # 中心距离兜底匹配：先用 IoU 接，接不上再按预测中心距离接（取最近者）。
 # 普通过程只允许刚漏检一两帧；失活轨迹重新找回允许更长的预测间隔。
@@ -21,20 +29,22 @@ LOST_DIST_MAX_GAP = 1.2
 EXTRAP_CAP_SMALL = (90.0, 0.08)
 EXTRAP_CAP_MID = (160.0, 0.15)
 EXTRAP_CAP_LARGE = (260.0, 0.30)
-LOST_HIDE_SMALL_SEC = 0.35  # 小目标（远景/小框）多久没检测到就失活，不保留残留框
 EXTRAP_EXIT_RATIO = 0.25  # 出画判定时速度位移按框尺寸限幅，避免噪声速度误判出画
 # 逐轴常速度卡尔曼滤波：中心 (cx,cy)、宽高 (w,h) 各一个 2D 状态 [位置, 速度]。
 # 原生检测框逐帧抖动很大（4K 实测中心/宽高单帧可跳几十像素、宽高差 20~30%），
 # 直接跟随会疯狂抖动，强 EMA 又会固定滞后、滞后补偿不准时框偏出车身；
 # 常速度卡尔曼对匀速目标零滞后、加减速 1~2 帧跟上，同时把抖动压到 ±10px 级。
-KF_Q_POS = 500.0      # 中心加速度噪声强度（px/s²）
-KF_R_POS = 32.0       # 中心观测噪声标准差（px）
-KF_Q_SIZE = 100.0     # 宽高加速度噪声强度（px/s²）
+KF_Q_POS = 1000.0     # 中心加速度噪声标准差（px/s²）
+KF_R_POS = 45.0       # 中心观测噪声标准差（px）
+KF_Q_SIZE = 200.0     # 宽高加速度噪声标准差（px/s²）
 KF_R_SIZE = 25.0      # 宽高观测噪声标准差（px）
 KF_VEL_INIT = 1500.0  # 初始速度标准差（px/s）
 KF_SIZE_VEL_INIT = 500.0
 KF_MAX_DT = 0.20      # 距上次更新超过该时长：旧速度不可信，按新检测重置滤波
-KF_GATE_RATIO = 1.2   # 观测偏离预测超过 框尺寸×该比例 视为偶发离群框，跳过本次更新
+KF_SIZE_MEDIAN = 3  # 宽高观测做 3 帧中值滤波：抑制单帧尺寸突跳/交替抖动
+KF_GATE_RATIO = 0.5   # 观测偏离预测超过 框尺寸×该比例 视为偶发离群框/串号，跳过本次更新
+SIZE_EXTRAP_RATIO = 0.06  # 宽高外推最多变化当前尺寸的该比例（抑制尺寸速度噪声把框拉变形）
+PLATE_REL_RATE = 0.5  # 车牌相对位置向新定位平滑移动的最大速度（车身归一化比例/秒）
 CONFIRM_MIN_SPAN = 0.08  # 车辆建轨确认至少跨过的时长（秒），过滤 2~3 帧就消失的误检闪框
 CONFIRM_SIGN_MIN_SPAN = 0.22  # 红绿灯/路牌等非车辆类别需要更久的连续命中才算真目标
 NONVEH_HIDE_SEC = 0.30  # 非车辆目标丢失后保留时长：云朵/护栏偶发误检不长时间挂在天空
@@ -81,6 +91,51 @@ def plate_stale(track) -> bool:
     return abs(track.bbox[2] - ref_w) / ref_w > PLATE_STALE_RATIO
 
 
+def _step_toward(old, new, max_step):
+    """把嵌套列表/标量 old 逐项向 new 移动最多 max_step（数值量纲统一为归一化比例）。"""
+    if old is None or new is None or len(old) != len(new):
+        return new
+    out = []
+    for ov, nv in zip(old, new):
+        if isinstance(ov, (list, tuple)) and isinstance(nv, (list, tuple)) and len(ov) == len(nv):
+            out.append(_step_toward(ov, nv, max_step))
+            continue
+        try:
+            o = float(ov)
+            n = float(nv)
+        except (TypeError, ValueError):
+            out.append(nv)
+            continue
+        d = max(-max_step, min(max_step, n - o))
+        out.append(o + d)
+    return out
+
+
+def _move_plate_rel(track, ts: float, rate: float = PLATE_REL_RATE) -> None:
+    """车牌相对位置向目标平滑滑动：OCR 重定位结果先存成目标值，再按固定速度
+    逐帧逼近，避免一次把黄框跳到车身另一处；无新目标时保持不变。"""
+    rel_tgt = getattr(track, "plate_rel_target", None)
+    quad_tgt = getattr(track, "plate_quad_rel_target", None)
+    if rel_tgt is None and quad_tgt is None:
+        return
+    if not ts or ts <= 0:
+        return
+    last_t = getattr(track, "plate_rel_t", 0.0)
+    if last_t <= 0.0:
+        track.plate_rel_t = ts
+        return
+    dt = ts - last_t
+    if dt <= 0:
+        return
+    track.plate_rel_t = ts
+    step = rate * min(dt, 0.2)
+    if rel_tgt is not None:
+        track.plate_rel = _step_toward(getattr(track, "plate_rel", None), rel_tgt, step)
+    if quad_tgt is not None:
+        track.plate_quad_rel = _step_toward(
+            getattr(track, "plate_quad_rel", None), quad_tgt, step)
+
+
 def project_plate(track) -> None:
     """把缓存的车牌位置按当前车辆框重新投影。
 
@@ -88,6 +143,8 @@ def project_plate(track) -> None:
     车辆靠近/远离时检测框会变大变小，车牌在车身上的相对位置不变、
     尺寸跟着放大缩小；如果只按左上角平移，车一开近车牌框就落到车身外面。
     """
+    # 有新定位目标时先平滑推进一帧（用检测时间戳作时钟，每帧调用一次）
+    _move_plate_rel(track, float(getattr(track, "detect_ts", 0.0) or 0.0))
     quad_rel = getattr(track, "plate_quad_rel", None)
     if quad_rel:
         vx, vy, vw, vh = track.bbox
@@ -112,11 +169,13 @@ class AxisKF:
     def __init__(self, z: float, q: float, r: float, vel_std: float):
         self.pos = float(z)
         self.vel = 0.0
-        self.p00 = float(r)
+        # 观测噪声方差：q 与 r 都按「标准差」传入，协方差统一用方差量纲，
+        # 否则 R 偏小会让滤波过度相信带噪观测（速度增益 >1，速度噪声被放大）
+        self.r = float(r) ** 2
+        self.p00 = self.r
         self.p01 = 0.0
         self.p11 = float(vel_std) ** 2
         self.q = float(q)
-        self.r = float(r)
 
     def predict(self, dt: float) -> None:
         self.pos += self.vel * dt
@@ -168,6 +227,11 @@ class Track:
         # 车牌 4 角点相对车辆框的归一化偏移 [[u, v] x 4]，随车辆框缩放
         self.plate_quad_rel = None
         self.plate_quad = None
+        # 车牌相对位置的目标值：新定位写入目标，由 project_plate 按 PLATE_REL_RATE
+        # 平滑滑动到目标，黄框既跟得上视角变化又不会一次跳半个车身
+        self.plate_rel_target = None
+        self.plate_quad_rel_target = None
+        self.plate_rel_t = 0.0
         self.plate_jpeg = None
         # 定位到当前车牌位置时的车辆框宽度：车身缩放超过 PLATE_STALE_RATIO
         # 后需要重新定位车牌，避免归一化位置随视角变化越飘越远
@@ -182,6 +246,8 @@ class Track:
         self.vel_ts = now
         # 逐轴卡尔曼状态（中心/宽高）：平滑检测抖动、估计速度
         self._kf_t = now
+        # 宽高原始观测的最近几帧，做中值滤波后再进卡尔曼，挡掉单帧尺寸突跳
+        self._size_hist = deque(maxlen=KF_SIZE_MEDIAN)
         _bx, _by, _bw, _bh = det["bbox"]
         self._kf_cx = AxisKF(_bx + _bw * 0.5, KF_Q_POS, KF_R_POS, KF_VEL_INIT)
         self._kf_cy = AxisKF(_by + _bh * 0.5, KF_Q_POS, KF_R_POS, KF_VEL_INIT)
@@ -216,21 +282,33 @@ class Track:
         dt = min(dt, 1.2)  # 轨迹丢失后限制外推时长，避免框飞走
         cx = self._kf_cx.pos + self._kf_cx.vel * dt
         cy = self._kf_cy.pos + self._kf_cy.vel * dt
-        w, h = self.bbox[2], self.bbox[3]
-        return [cx - w * 0.5, cy - h * 0.5, w, h]
+        # 宽高同样按卡尔曼速度外推：近车驶来/远去时框尺寸变化很快，只外推中心
+        # 会让框比车偏小/偏大；限幅在当前尺寸 ±6%，尺寸速度噪声不会把框拉变形
+        w0, h0 = self._kf_w.pos, self._kf_h.pos
+        w = w0 + self._kf_w.vel * dt
+        h = h0 + self._kf_h.vel * dt
+        w = max(w0 * (1 - SIZE_EXTRAP_RATIO), min(w0 * (1 + SIZE_EXTRAP_RATIO), w))
+        h = max(h0 * (1 - SIZE_EXTRAP_RATIO), min(h0 * (1 + SIZE_EXTRAP_RATIO), h))
+        return [cx - w * 0.5, cy - h * 0.5, max(w, 1.0), max(h, 1.0)]
 
     # ---------- 检测更新 ----------
     # 逐轴常速度卡尔曼滤波：既压住原生检测框的逐帧抖动，又不产生 EMA 式固定滞后，
     # 加减速由速度状态在几帧内跟上，外推直接用滤波后的速度。
-    def update_det(self, det_bbox, ts: float) -> None:
-        """用新检测更新框与速度：卡尔曼平滑中心/宽高并估计速度。"""
+    def update_det(self, det_bbox, ts: float) -> bool:
+        """用新检测更新框与速度：卡尔曼平滑中心/宽高并估计速度。
+
+        返回 False 表示本次检测被门控判为离群/串号框，未更新滤波（调用方
+        不能拿它续命轨迹，否则轨迹会被错误检测一路拖着走）。
+        """
         nw = max(float(det_bbox[2]), 1.0)
         nh = max(float(det_bbox[3]), 1.0)
         nx = float(det_bbox[0]) + nw * 0.5
         ny = float(det_bbox[1]) + nh * 0.5
         dt = ts - self._kf_t
         if dt > KF_MAX_DT:
-            # 漏检太久后重新匹配：旧速度已不可信，按新检测重置
+            # 漏检太久后重新匹配：旧速度/旧尺寸历史已不可信，按新检测重置
+            self._size_hist.clear()
+            self._size_hist.append((nw, nh))
             self._kf_cx = AxisKF(nx, KF_Q_POS, KF_R_POS, KF_VEL_INIT)
             self._kf_cy = AxisKF(ny, KF_Q_POS, KF_R_POS, KF_VEL_INIT)
             self._kf_w = AxisKF(nw, KF_Q_SIZE, KF_R_SIZE, KF_SIZE_VEL_INIT)
@@ -243,25 +321,39 @@ class Track:
                 self._kf_w.predict(dt)
                 self._kf_h.predict(dt)
                 self._kf_t = ts
-            # 偶发离群框（检测框整块跳到另一处）不参与更新，保持预测位置，避免框瞬移
+            # 宽高中值滤波：检测器对小车/边缘目标偶尔给出尺寸突跳框，或两个尺寸假设
+            # 来回跳；取最近 3 帧中值再进卡尔曼，既不被单帧离群值带偏，也不给交替
+            # 抖动制造偏差（直接限幅会在持续交替抖动时产生固定偏移）
+            self._size_hist.append((nw, nh))
+            if len(self._size_hist) >= 2:
+                ws_sorted = sorted(p[0] for p in self._size_hist)
+                hs_sorted = sorted(p[1] for p in self._size_hist)
+                nw = ws_sorted[len(ws_sorted) // 2] if len(ws_sorted) % 2 else \
+                    0.5 * (ws_sorted[len(ws_sorted) // 2 - 1] + ws_sorted[len(ws_sorted) // 2])
+                nh = hs_sorted[len(hs_sorted) // 2] if len(hs_sorted) % 2 else \
+                    0.5 * (hs_sorted[len(hs_sorted) // 2 - 1] + hs_sorted[len(hs_sorted) // 2])
+            # 偶发离群框（检测框整块跳到另一辆车/另一处）不参与更新，保持预测位置，
+            # 并告知调用方按漏检处理，避免框瞬移或把别的车接进这条轨迹
             reach = max(nw, nh, self._kf_w.pos, self._kf_h.pos) * KF_GATE_RATIO
             if math.hypot(nx - self._kf_cx.pos, ny - self._kf_cy.pos) > reach:
                 self.bbox = [self._kf_cx.pos - self._kf_w.pos * 0.5,
                              self._kf_cy.pos - self._kf_h.pos * 0.5,
                              max(self._kf_w.pos, 1.0), max(self._kf_h.pos, 1.0)]
                 self.vel = [self._kf_cx.vel, self._kf_cy.vel]
-                return
+                return False
             self._kf_cx.update(nx)
             self._kf_cy.update(ny)
             self._kf_w.update(nw)
             self._kf_h.update(nh)
         vlim = SPEED_MAX * max(self.px_scale, 1.0)
-        self.vel = [max(-vlim, min(vlim, self._kf_cx.vel)),
-                    max(-vlim, min(vlim, self._kf_cy.vel))]
+        new_vel = [max(-vlim, min(vlim, self._kf_cx.vel)),
+                   max(-vlim, min(vlim, self._kf_cy.vel))]
+        self.vel = new_vel
         self.vel_ts = ts
         w = max(self._kf_w.pos, 1.0)
         h = max(self._kf_h.pos, 1.0)
         self.bbox = [self._kf_cx.pos - w * 0.5, self._kf_cy.pos - h * 0.5, w, h]
+        return True
 
     def _extrap_cap(self, base: float) -> float:
         """外推时长上限：小框（远景目标）检测断档时少推或不推。
@@ -297,6 +389,7 @@ class Track:
             cap = self._extrap_cap(max_extrap)
             b = self.predict_bbox(min(ts, self.detect_ts + cap))
             dx, dy = b[0] - x, b[1] - y
+            w, h = b[2], b[3]
         quad_rel = getattr(self, "plate_quad_rel", None)
         if quad_rel:
             quad = [[x + dx + u * w, y + dy + v * h] for u, v in quad_rel]
@@ -400,6 +493,9 @@ class Tracker:
         self.min_vehicle_w = min_vehicle_w
         self.tracks: dict[int, Track] = {}
         self._next_id = 1
+        # 检测帧间隔 EMA：失活窗口按它自适应，60fps 与 15fps 都不会让幽灵框滞留
+        self._frame_dt = 1.0 / 60.0
+        self._last_ts = 0.0
 
     def _px_scale(self) -> float:
         """源分辨率相对 1080p 的缩放，用于把框宽/外推阈值换算到统一基准。"""
@@ -457,8 +553,15 @@ class Tracker:
                     if gap > max_gap:
                         continue
                     grow = 1.0 + min(gap, 0.25) * 2.0
-                    reach_x = max(pred[2], det["bbox"][2]) * 0.75 * grow
-                    reach_y = max(pred[3], det["bbox"][3]) * 0.75 * grow
+                    # 0.45 倍框尺寸：够接住漏检一两帧/快车的小偏差，又不会把
+                    # 旁边的车（中心差近一个车身）接成同一条轨迹导致框瞬移到别的车上；
+                    # 框尺寸差一倍以上也直接拒绝（远近不同的车串号）
+                    dw, dh = det["bbox"][2], det["bbox"][3]
+                    if min(pred[2], dw) / max(pred[2], dw, 1.0) < 0.5 \
+                            or min(pred[3], dh) / max(pred[3], dh, 1.0) < 0.5:
+                        continue
+                    reach_x = max(pred[2], dw) * 0.45 * grow
+                    reach_y = max(pred[3], dh) * 0.45 * grow
                     if abs(dcx) > reach_x or abs(dcy) > reach_y:
                         continue
                     cands.append(((dcx / reach_x) ** 2 + (dcy / reach_y) ** 2, tid, i))
@@ -480,6 +583,11 @@ class Tracker:
 
     def update(self, detections: list[dict], now: float, ts: float | None = None) -> list[Track]:
         ts = now if ts is None else ts
+        if self._last_ts > 0:
+            fdt = ts - self._last_ts
+            if 0.0 < fdt < 0.5:
+                self._frame_dt = self._frame_dt * 0.8 + fdt * 0.2
+        self._last_ts = ts
         # 小目标过滤：远景里十几像素宽的车（车位、交通灯、反光）几乎每帧都换 ID，
         # 是「ID 每 6 秒全部换新」「框凝固不动」的主要噪声来源。这类目标即使
         # 检测到也读不出车牌，直接不建轨。阈值按 1080p 校准，高分辨率按宽度比例放大。
@@ -573,10 +681,13 @@ class Tracker:
             self._next_id += 1
             occupied.append((det["cls"], list(det["bbox"])))
 
+        accepted_pairs = []
         for tid, det in det_pairs:
             track = self.tracks[tid]
-            # 两帧中心差分求速度（EMA 平滑），框跟随本次检测
-            track.update_det(det["bbox"], ts)
+            # 两帧中心差分求速度（EMA 平滑），框跟随本次检测；离群检测不续命
+            if not track.update_det(det["bbox"], ts):
+                continue
+            accepted_pairs.append((tid, det))
             # 检测框对应的码流时刻：匹配、外推、前端对齐全部以它为准
             track.detect_ts = ts
             # 车牌框按相对位置随车辆框同步移动，避免车走了框还停在识别时的位置
@@ -613,6 +724,8 @@ class Tracker:
             if track.hits >= self.confirm_hits \
                     and ts - track.first_detect_ts >= min_span:
                 track.confirmed = True
+        # 被门控拒绝的离群检测不算匹配：轨迹按漏检处理（超时失活），不续命
+        det_pairs = accepted_pairs
 
         # 同一目标只保留一条轨迹：新确认轨迹与更早的已确认活动轨迹高度重叠时丢弃
         # 后者（保留 id 更小/更早建立的），避免同一辆车套两个框、两个 ID 来回跳
@@ -633,6 +746,9 @@ class Tracker:
                 if (t.plate_quad_rel or t.plate_rel) and not (dup.plate_quad_rel or dup.plate_rel):
                     dup.plate_quad_rel = t.plate_quad_rel
                     dup.plate_rel = t.plate_rel
+                    dup.plate_quad_rel_target = t.plate_quad_rel_target
+                    dup.plate_rel_target = t.plate_rel_target
+                    dup.plate_rel_t = t.plate_rel_t
                     dup.plate_ref_w = t.plate_ref_w
                     dup.plate_bbox = t.plate_bbox
                     dup.plate_quad = t.plate_quad
@@ -656,11 +772,11 @@ class Tracker:
             #    用码流时间戳 ts（不是墙钟 now）判断，和 kf/外推同一基准。
             #    远景小框（宽 < 120，1080p 基准）漏检概率高、估的速度也不准，残留框
             #    更扎眼，失活时间收紧到 LOST_HIDE_SMALL_SEC。
-            hide_sec = LOST_HIDE_SEC
             if track.cls in VEHICLE_CLASSES:
+                hide_sec = max(LOST_HIDE_SEC, LOST_HIDE_FRAMES * self._frame_dt)
                 w_norm = track.bbox[2] / max(track.px_scale, 1e-6)
                 if w_norm < 120.0:
-                    hide_sec = LOST_HIDE_SMALL_SEC
+                    hide_sec = max(LOST_HIDE_SMALL_SEC, LOST_HIDE_SMALL_FRAMES * self._frame_dt)
             else:
                 hide_sec = NONVEH_HIDE_SEC
             if ts - track.detect_ts > hide_sec or now - track.last_seen > self.max_lost:

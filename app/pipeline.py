@@ -146,8 +146,20 @@ def _set_plate_bbox(track, bbox, ref_bbox=None, quad=None, rel_info=None) -> Non
     info = rel_info or _plate_rel_from(bbox, quad, (vx, vy, vw, vh))
     if info is None:
         return
-    track.plate_quad_rel = info.get("quad_rel")
-    track.plate_rel = info.get("rel")
+    rel = info.get("rel")
+    quad_rel = info.get("quad_rel")
+    if getattr(track, "plate_rel", None) is None and getattr(track, "plate_quad_rel", None) is None:
+        # 首次定位直接落位
+        track.plate_rel = rel
+        track.plate_quad_rel = quad_rel
+        track.plate_rel_target = None
+        track.plate_quad_rel_target = None
+        track.plate_rel_t = 0.0
+    else:
+        # 后续重新定位写成目标值，由 tracker.project_plate 按固定速度平滑滑过去，
+        # 黄框不会一次跳半个车身，也不会因为限幅卡在旧位置
+        track.plate_rel_target = rel
+        track.plate_quad_rel_target = quad_rel
     # 记下定位时车辆框宽度：车身框缩放超过阈值后车辆视角已变，
     # 归一化位置不再准确，需要重新定位（见 tracker.plate_stale）
     track.plate_ref_w = float(vw)
@@ -195,7 +207,27 @@ def apply_plate_result(track, result, ref_bbox=None) -> None:
     if (loc_bbox or loc_quad) and not result.get("from_hint"):
         # 读不出文字时只有定位置信度够高才接受，挡掉护栏/反光上的低分误定位
         det_conf = result.get("det_conf")
-        if text or det_conf is None or float(det_conf) >= 0.3:
+        has_old_loc = bool(getattr(track, "plate_quad_rel", None) or getattr(track, "plate_rel", None))
+        accept_loc = bool(text or det_conf is None or float(det_conf) >= 0.3)
+        stale = plate_stale(track)
+        if accept_loc and has_old_loc:
+            # 已有车牌框时收紧位置刷新：OCR 读不出字（纯检测框）不移动已有黄框，
+            # 否则每轮重试都可能把它挪到车身另一处（实测框在车身上来回跳）；
+            # 已读出高置信度合法车牌后，新定位必须读出同一车牌才允许挪位置，
+            # 避免定位到相邻车辆/反光文字后把车牌框甩到别处。
+            # 例外：车身框缩放明显（plate_stale，旧相对位置随视角失效）时，
+            # 高置信的纯检测定位也接受，否则黄框会一直停在失效的旧位置。
+            if not text:
+                accept_loc = bool(stale and det_conf is not None and float(det_conf) >= 0.5)
+            elif track.plate_valid and track.plate_conf >= PLATE_GOOD_CONF:
+                old_txt = "".join(str(track.plate or "").split()).upper()
+                new_txt = "".join(str(text).split()).upper()
+                if old_txt and new_txt and old_txt != new_txt:
+                    accept_loc = False
+        elif accept_loc and not text and det_conf is not None and float(det_conf) < 0.5:
+            # 首次定位且没读出文字：要求更高的检测置信度才画黄框
+            accept_loc = False
+        if accept_loc:
             _set_plate_bbox(track, loc_bbox, ref_bbox, loc_quad, rel_info)
     if not text:
         return

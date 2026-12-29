@@ -727,6 +727,32 @@ function pickRelay(tsSec) {
   return detHistory[0] || null;
 }
 
+// 取包住画面时刻的前后两条快照做线性插值：不再用速度外推，画面帧率再高也平滑。
+// 下一帧快照比画面晚太久（推送断档）时不插值，退回旧逻辑保持画面不冻结。
+const RELAY_PAIR_MAX_GAP = 0.12;
+function pickRelayPair(tsSec) {
+  const n = detHistory.length;
+  if (!n) return null;
+  let i = n - 1;
+  while (i >= 0 && detHistory[i].ts > tsSec + 0.004) i--;
+  if (i < 0) return { prev: detHistory[0], next: null, alpha: 0 };
+  const prev = detHistory[i];
+  let next = i + 1 < n ? detHistory[i + 1] : null;
+  let alpha = 0;
+  if (next && next.ts > prev.ts && next.ts - prev.ts <= RELAY_PAIR_MAX_GAP) {
+    alpha = Math.max(0, Math.min(1, (tsSec - prev.ts) / (next.ts - prev.ts)));
+  } else {
+    next = null;
+  }
+  return { prev, next, alpha };
+}
+
+// 显示层轻量低通：按时间常数平滑框/车牌坐标，压住残留的逐帧抖动（增加约 1 帧视觉滞后）
+const DISPLAY_SMOOTH = true;
+const DISPLAY_SMOOTH_TAU = 0.028;
+const DISPLAY_SMOOTH_MAX_GAP = 0.25;
+const displaySmooth = new Map();
+
 // 服务端画框模式：画面帧是服务端渲染时画上框的那一帧，向服务端要这帧对应的检测时刻。
 // 不用固定的 syncLatency 猜延迟——猜大了框跑到车前面，猜小了框落在车后面。
 function syncServerDet() {
@@ -807,8 +833,13 @@ function overlayLoop() {
     if (!srvDet.detTs) return;
     wantTs = srvDet.detTs;
   }
-  let snap = relayActive ? pickRelay(wantTs) : pickAt(wantTs);
+  // 播放时钟版本：优先取前后两条快照插值到画面时刻（替代按速度外推，避免速度噪声
+  // 变成高频抖动）；没有合适的下一帧时才退回旧的 pickRelay。
+  const pair = relayActive && relayClock ? pickRelayPair(wantTs) : null;
+  let snap = pair ? pair.prev : (relayActive ? pickRelay(wantTs) : pickAt(wantTs));
   if (!snap) snap = detHistory[detHistory.length - 1];
+  const nextSnap = pair ? pair.next : null;
+  const interpA = pair ? pair.alpha : 0;
   const items = snap && Array.isArray(snap.targets) ? snap.targets : [];
   // 没有可画的目标且上一帧也没画过框：跳过清屏/重绘。4K 画面下每帧清一次整块
   // 叠框画布会白占观看端主线程，软件合成/远程桌面时会把上屏帧率拖低。
@@ -825,8 +856,7 @@ function overlayLoop() {
   const sy = vr.height / videoEl.videoHeight;
   const k = Math.max(1, vr.width / 1280);
 
-  // 播放时钟版本：权威坐标就是 snap.ts 时刻的位置。画面比它快时把速度往小推，
-  // 画面比它慢（正常情况）时最多匀速补 1 帧，不再用 snap.ts + age 的旧基准重复外推。
+  // 播放时钟版本：权威坐标就是 snap.ts 时刻的位置。
   const clockSnap = relayClock && Array.isArray(snap.targets);
   const dtAll = relayActive ? wantTs - snap.ts : 0;
   // 画面比快照旧（dtAll>0）时按速度补一段；补的上限随检测周期走：快照本身
@@ -834,6 +864,9 @@ function overlayLoop() {
   // dtAll<=0（快照比画面新，或时间基准不一致）时不能用负的外推量，直接用
   // 快照坐标——否则算出负 dt 把框往回拉，表现为一直落后车半拍。
   const clockDt = clockSnap && dtAll > 0 ? Math.min(dtAll, RELAY_INTERP_MAX) : 0;
+  const nextById = clockSnap && nextSnap && interpA > 0 && Array.isArray(nextSnap.targets)
+    ? new Map(nextSnap.targets.map((x) => [x.id, x])) : null;
+  const nowMs = performance.now();
 
   let drewAny = false;
   for (const t of items) {
@@ -847,13 +880,34 @@ function overlayLoop() {
     if (age > STALE_HIDE) continue;
     const alpha = age > STALE_KEEP ? Math.max(0.15, 1 - (age - STALE_KEEP) / (STALE_HIDE - STALE_KEEP)) : 1;
 
-    // 服务端 bbox 已外推到 now，这里只补 now → wantTs 的一小段（通常只有几十毫秒），
-    // 车牌框用同一个位移，画面里车牌才会一直贴在车身上。
+    let x = t.bbox[0], y = t.bbox[1], w = t.bbox[2], h = t.bbox[3];
+    let plateBbox = Array.isArray(t.plate_bbox) && t.plate_bbox.length === 4 ? t.plate_bbox.slice() : null;
+    let plateQuad = Array.isArray(t.plate_quad) && t.plate_quad.length === 4
+      ? t.plate_quad.map((p) => [p[0], p[1]]) : null;
+    // 用下一帧快照里同一目标的位置做线性插值（车牌按同一插值系数跟上车身）
+    const nxt = nextById ? nextById.get(t.id) : null;
+    if (nxt && Array.isArray(nxt.bbox) && nxt.bbox.length === 4) {
+      const a = interpA;
+      x += (nxt.bbox[0] - x) * a;
+      y += (nxt.bbox[1] - y) * a;
+      w += (nxt.bbox[2] - w) * a;
+      h += (nxt.bbox[3] - h) * a;
+      if (plateBbox && Array.isArray(nxt.plate_bbox) && nxt.plate_bbox.length === 4) {
+        for (let q = 0; q < 4; q++) plateBbox[q] += (nxt.plate_bbox[q] - plateBbox[q]) * a;
+      }
+      if (plateQuad && Array.isArray(nxt.plate_quad) && nxt.plate_quad.length === 4) {
+        for (let q = 0; q < 4; q++) {
+          plateQuad[q][0] += (nxt.plate_quad[q][0] - plateQuad[q][0]) * a;
+          plateQuad[q][1] += (nxt.plate_quad[q][1] - plateQuad[q][1]) * a;
+        }
+      }
+    }
+    // 速度外推只在插值不可用时兜底（快照推送断档，或旧的检测帧对齐模式）。
     // 超过 PLATE_LAG_EXTRAP 说明检测断档，不再按速度外推（越推越歪），只淡出。
-    const [x, y, w, h] = t.bbox;
     let dx = 0, dy = 0;
     const moveDt = clockSnap ? clockDt : dtAll;
-    if (moveDt > 0 && (clockSnap || age <= PLATE_LAG_EXTRAP) && Array.isArray(t.vel)) {
+    const allowVel = clockSnap ? (!nextSnap && !nxt) : true;
+    if (allowVel && moveDt > 0 && age <= PLATE_LAG_EXTRAP && Array.isArray(t.vel)) {
       const dt = clockSnap ? moveDt : Math.min(moveDt, PLATE_LAG_EXTRAP - age);
       if (dt > 0) {
         // vel 存在但全是 0（目标静止）时也不影响
@@ -865,7 +919,44 @@ function overlayLoop() {
         dy = Math.max(-maxDy, Math.min(maxDy, dy));
       }
     }
-    const bx = (x + dx) * sx, by = (y + dy) * sy, bw = w * sx, bh = h * sy;
+    x += dx; y += dy;
+    if (plateBbox) { plateBbox[0] += dx; plateBbox[1] += dy; }
+    if (plateQuad) for (const p of plateQuad) { p[0] += dx; p[1] += dy; }
+
+    // 显示层轻量低通：同一目标按时间常数向新位置收敛；位置突变（框换了目标）直接跟新
+    if (DISPLAY_SMOOTH && clockSnap) {
+      const prev = displaySmooth.get(t.id);
+      if (prev && nowMs - prev.ms <= DISPLAY_SMOOTH_MAX_GAP * 1000) {
+        const dtS = Math.max(0.001, (nowMs - prev.ms) / 1000);
+        const cx = x + w / 2, cy = y + h / 2;
+        const pcx = prev.x + prev.w / 2, pcy = prev.y + prev.h / 2;
+        const jumpOk = Math.hypot(cx - pcx, cy - pcy)
+          <= Math.max(w, h, prev.w, prev.h, 1) * 0.8;
+        if (jumpOk) {
+          const a = 1 - Math.exp(-dtS / DISPLAY_SMOOTH_TAU);
+          x = prev.x + (x - prev.x) * a;
+          y = prev.y + (y - prev.y) * a;
+          w = prev.w + (w - prev.w) * a;
+          h = prev.h + (h - prev.h) * a;
+          if (plateBbox && Array.isArray(prev.pb) && prev.pb.length === 4) {
+            for (let q = 0; q < 4; q++) plateBbox[q] = prev.pb[q] + (plateBbox[q] - prev.pb[q]) * a;
+          }
+          if (plateQuad && Array.isArray(prev.pq) && prev.pq.length === 4) {
+            for (let q = 0; q < 4; q++) {
+              plateQuad[q][0] = prev.pq[q][0] + (plateQuad[q][0] - prev.pq[q][0]) * a;
+              plateQuad[q][1] = prev.pq[q][1] + (plateQuad[q][1] - prev.pq[q][1]) * a;
+            }
+          }
+        }
+      }
+      displaySmooth.set(t.id, {
+        ms: nowMs, x, y, w, h,
+        pb: plateBbox ? plateBbox.slice() : null,
+        pq: plateQuad ? plateQuad.map((p) => [p[0], p[1]]) : null,
+      });
+    }
+
+    const bx = x * sx, by = y * sy, bw = w * sx, bh = h * sy;
     // 完全在画面外的框不画（服务端外推/误检可能产生画面外的坐标，
     // canvas 画上去只是白耗性能，用户也看不到）
     if (bx + bw < 0 || bx > vr.width || by + bh < 0 || by > vr.height) continue;
@@ -881,22 +972,22 @@ function overlayLoop() {
     ctx.strokeRect(bx, by, bw, bh);
     ctx.setLineDash([]);
 
-    if (Array.isArray(t.plate_quad) && t.plate_quad.length === 4) {
+    if (plateQuad) {
       ctx.strokeStyle = CLR.plate;
       ctx.lineWidth = Math.max(2, 1.6 * k);
       ctx.beginPath();
-      t.plate_quad.forEach(([qx, qy], i) => {
-        const X = (qx + dx) * sx, Y = (qy + dy) * sy;
+      plateQuad.forEach(([qx, qy], i) => {
+        const X = qx * sx, Y = qy * sy;
         if (i === 0) ctx.moveTo(X, Y);
         else ctx.lineTo(X, Y);
       });
       ctx.closePath();
       ctx.stroke();
-    } else if (t.plate_bbox) {
-      const [px, py, pw, ph] = t.plate_bbox;
+    } else if (plateBbox) {
+      const [px, py, pw, ph] = plateBbox;
       ctx.strokeStyle = CLR.plate;
       ctx.lineWidth = Math.max(2, 1.6 * k);
-      ctx.strokeRect((px + dx) * sx, (py + dy) * sy, pw * sx, ph * sy);
+      ctx.strokeRect(px * sx, py * sy, pw * sx, ph * sy);
     }
 
     const radarKmh = t.radar_speed != null ? Math.round(t.radar_speed * 3.6) : null;
@@ -928,6 +1019,11 @@ function overlayLoop() {
       ctx.fillText(ptxt, bx + 6, by + bh + lh / 2);
     }
     ctx.globalAlpha = 1;
+  }
+  if (clockSnap && displaySmooth.size) {
+    for (const [id, rec] of displaySmooth) {
+      if (nowMs - rec.ms > 400) displaySmooth.delete(id);
+    }
   }
   overlayDrawn = drewAny;
 }
