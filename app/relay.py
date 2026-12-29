@@ -28,6 +28,8 @@ import numpy as np
 from .pipeline import (
     Pipeline, PlateWorker, PLATE_GOOD_CONF, PLATE_UPLOAD_CONF, get_detector, plate_hint,
 )
+from . import tracker as tracker_mod
+from .autotune import AutoTuner, measure_box_edge_offsets
 from .tracker import EXTRAP_MAX_SEC, plate_stale
 from .motion import (
     CMC_ENABLED, FLOW_ENABLED, MOTION_ENABLED, MOTION_SAMPLE_INTERVAL,
@@ -382,6 +384,11 @@ class RelayPipeline(threading.Thread):
         self._timing_win: dict[str, deque] = {}
         # 原生引擎 C++ 各段累计统计的上次快照，用于差分还原每帧样本
         self._cpp_prev: dict[str, tuple[int, float]] = {}
+        # 自动校准：在线监测框贴合/滞后/抖动并自优化跟踪与显示平滑参数
+        self._autotuner = AutoTuner(on_apply=self._apply_autotune)
+        self._at_thread: threading.Thread | None = None
+        self._at_next_edge = 0.0
+        self._at_edge_diag: dict = {"try": 0, "snap": 0, "boxes": 0, "offs": 0, "err": ""}
 
     # ---------- 生命周期 ----------
     def stop(self):
@@ -417,6 +424,9 @@ class RelayPipeline(threading.Thread):
             self._detect_thread = threading.Thread(
                 target=self._detect_loop, args=(detector,), daemon=True, name="relay-detect")
             self._detect_thread.start()
+            self._at_thread = threading.Thread(
+                target=self._autotune_loop, daemon=True, name="autotune")
+            self._at_thread.start()
             if self._ocr4k_active:
                 self._ocr4k_thread = threading.Thread(
                     target=self._ocr4k_loop, daemon=True, name="ocr4k-decode")
@@ -433,7 +443,7 @@ class RelayPipeline(threading.Thread):
             if self._plate is not None:
                 self._plate.stop()
             for th in (self._decode_thread, self._detect_thread, self._motion_thread,
-                       self._ocr4k_thread):
+                       self._ocr4k_thread, self._at_thread):
                 if th is not None and th.is_alive():
                     th.join(timeout=2)
             self._release_fastdet()
@@ -634,6 +644,169 @@ class RelayPipeline(threading.Thread):
             except Exception:
                 pass
         return info
+
+    # ---------- 自动校准：监测 + 参数闭环优化 ----------
+    def _apply_autotune(self, params: dict) -> None:
+        """把自动校准参数写到运行期可调位置（跟踪器常量/已有轨迹、推送外推、失活窗口）。"""
+        global PUSH_EXTRAP_MAX_SEC, PUSH_VISIBLE_AGE
+        try:
+            q = params.get("kf_q_pos")
+            r = params.get("kf_r_pos")
+            tracker_mod.set_kf_params(q_pos=q, r_pos=r)
+            trk = self._tracker
+            if trk is not None and hasattr(trk, "apply_kf_params"):
+                trk.apply_kf_params()
+        except Exception:
+            log.debug("自动校准应用 KF 参数失败", exc_info=True)
+        try:
+            pe = float(params.get("push_extrap_sec", PUSH_EXTRAP_MAX_SEC))
+            PUSH_EXTRAP_MAX_SEC = max(0.04, min(0.30, pe))
+            # 可见年龄窗口跟随外推上限，比外推上限多留 70ms 余量
+            PUSH_VISIBLE_AGE = max(0.18, PUSH_EXTRAP_MAX_SEC + 0.07)
+        except Exception:
+            log.debug("自动校准应用外推参数失败", exc_info=True)
+        try:
+            lh = params.get("lost_hide_sec")
+            if lh is not None:
+                tracker_mod.LOST_HIDE_SEC = max(0.04, min(0.40, float(lh)))
+        except Exception:
+            log.debug("自动校准应用失活窗口失败", exc_info=True)
+
+    def autotune_info(self) -> dict:
+        at = self._autotuner
+        if at is None:
+            return {"available": False, "enabled": False}
+        info = at.status()
+        info["edge_enabled"] = self._fast is not None
+        info["edge_diag"] = dict(self._at_edge_diag)
+        return info
+
+    def autotune_control(self, enabled=None, reset: bool = False,
+                         reoptimize: bool = False) -> dict:
+        at = self._autotuner
+        if at is None:
+            return {"ok": False}
+        res = at.control(enabled=enabled, reset=reset, reoptimize=reoptimize)
+        log.info("自动校准控制: enabled=%s reset=%s reoptimize=%s -> state=%s",
+                 enabled, reset, reoptimize, res.get("status", {}).get("state"))
+        return res
+
+    def autotune_report(self, display: dict) -> dict:
+        at = self._autotuner
+        if at is None:
+            return {"ok": False}
+        try:
+            lag = float(display.get("lag_ms"))
+            jit = float(display.get("jitter_px"))
+            n = int(display.get("n") or 0)
+        except Exception:
+            return {"ok": False}
+        if n > 0:
+            at.record_display(lag, jit, n)
+        return {"ok": True}
+
+    def _autotune_edge_sample(self) -> None:
+        """低频抓一帧检测帧快照，测量车辆框四边与图像梯度峰的偏差（边缘贴合度）。"""
+        dg = self._at_edge_diag
+        dg["try"] += 1
+        dg["err"] = ""
+        eng = self._fast
+        trk = self._tracker
+        if eng is None or trk is None:
+            dg["err"] = "no_engine"
+            return
+        w, h = int(self._fast_w or 0), int(self._fast_h or 0)
+        if w <= 0 or h <= 0 or self._src_w <= 0 or self._src_h <= 0:
+            dg["err"] = "no_size"
+            return
+        deadline = time.time() + 0.2
+        data = None
+        pts = 0
+        try:
+            with self._snap_lock:
+                while not self.stop_event.is_set() and time.time() < deadline:
+                    snap = eng.get_snapshot()
+                    if snap is not None:
+                        data, pts = snap
+                        break
+                    eng.request_snapshot()
+                    time.sleep(0.003)
+        except Exception as exc:
+            dg["err"] = f"snap:{type(exc).__name__}"
+            return
+        if data is None or len(data) < w * h:
+            dg["err"] = "snap_none"
+            return
+        dg["snap"] += 1
+        snap_ts = float(pts) / 1000.0
+        sx = w / float(self._src_w)
+        sy = h / float(self._src_h)
+        boxes = []
+        n_tracks = 0
+        try:
+            tracks = list(trk.tracks.values())
+        except Exception:
+            tracks = []
+        for t in tracks:
+            try:
+                if not (t.active and t.confirmed and t.cls in _VEHICLE_LIKE):
+                    continue
+                n_tracks += 1
+                if abs(float(t.detect_ts) - snap_ts) > 0.2:
+                    continue
+                bx, by, bw, bh = t.bbox
+                boxes.append((bx * sx, by * sy, bw * sx, bh * sy))
+            except Exception:
+                continue
+        if not boxes:
+            dg["err"] = f"no_box(veh={n_tracks},snap_ts={snap_ts:.2f})"
+            return
+        dg["boxes"] += len(boxes)
+        try:
+            y = np.frombuffer(data, dtype=np.uint8, count=w * h).reshape(h, w)
+        except Exception:
+            dg["err"] = "reshape"
+            return
+        offs = measure_box_edge_offsets(y, boxes, scale=1920.0 / float(w))
+        if offs:
+            dg["offs"] += len(offs)
+            self._autotuner.record_edge(offs)
+
+    def _autotune_loop(self) -> None:
+        """自动校准采样/推进线程：约每 0.5s 汇总一次指标，每 2s 测一次边缘贴合。"""
+        prev_tracker = None
+        prev_q = None
+        prev_ts = 0.0
+        next_edge = 0.0
+        while not self.stop_event.is_set():
+            now = time.time()
+            try:
+                trk = self._tracker
+                if trk is not None and hasattr(trk, "quality_totals"):
+                    if trk is not prev_tracker:
+                        prev_tracker = trk
+                        prev_q = None
+                        prev_ts = now
+                    cur = trk.quality_totals()
+                    if prev_q is not None:
+                        delta = {k: cur.get(k, 0) - prev_q.get(k, 0) for k in cur}
+                        self._autotuner.record_tracker(delta, now - prev_ts, now)
+                    prev_q = cur
+                    prev_ts = now
+            except Exception:
+                log.debug("自动校准采集轨迹指标失败", exc_info=True)
+            if now >= next_edge:
+                next_edge = now + 2.0
+                try:
+                    self._autotune_edge_sample()
+                except Exception:
+                    log.debug("自动校准边缘采样失败", exc_info=True)
+            try:
+                self._autotuner.edge_expected = self._fast is not None
+                self._autotuner.tick(now)
+            except Exception:
+                log.debug("自动校准推进失败", exc_info=True)
+            self.stop_event.wait(0.5)
 
     # ---------- 流程耗时统计（前端卡片栏） ----------
     def _push_win(self, key: str, v: float) -> None:
@@ -2446,6 +2619,17 @@ class RelayPipeline(threading.Thread):
             # 断档目标不下发：框要么被外推停在错误位置，要么恢复检测时瞬移回来
             targets = [t for t in targets if float(t.get("age") or 0.0) <= PUSH_VISIBLE_AGE]
             state.update_wall_targets(targets, target)
+            # 自动校准指标：外推过久（幽灵框风险）的目标占比 + 外推上限截断导致的推送滞后
+            try:
+                at = self._autotuner
+                if at is not None:
+                    ghost_thr = max(0.10, float(PUSH_EXTRAP_MAX_SEC) * 0.6)
+                    n_ghost = sum(1 for t in targets
+                                  if float(t.get("age") or 0.0) > ghost_thr)
+                    push_lag_ms = max(0.0, self._stream_ts - target) * 1000.0
+                    at.record_push(len(targets), n_ghost, push_lag_ms)
+            except Exception:
+                pass
         except Exception as exc:
             log.debug("外推推送失败: %s", exc)
 

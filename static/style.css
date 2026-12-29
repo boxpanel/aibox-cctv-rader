@@ -231,6 +231,22 @@ button.ghost:disabled { opacity: 0.35; cursor: not-allowed; }
 .flow-total b { font-family: var(--mono); font-size: 14px; color: var(--accent); }
 .flow-total .flow-sub b { font-size: 9.5px; color: #b9c8d6; }
 .flow-empty { font-size: 11px; color: var(--muted); padding: 4px 0; }
+/* 自动校准：流程耗时下方，展示框贴合/滞后/抖动指标与参数自优化状态 */
+#autotuneLine { display: flex; flex-direction: column; gap: 5px; }
+.at-head { display: flex; align-items: center; justify-content: space-between; }
+.at-toggle { display: inline-flex; align-items: center; gap: 5px; font-size: 10.5px; color: var(--muted); cursor: pointer; }
+.at-toggle input { accent-color: var(--accent); }
+.at-state { font-size: 11px; color: #b9c8d6; }
+.at-state b { color: var(--accent); font-family: var(--mono); }
+.at-metrics { display: flex; flex-direction: column; gap: 2px; font-size: 10px; color: #7f90a1; font-family: var(--mono); line-height: 1.5; }
+.at-metrics b { color: #b9c8d6; font-weight: 500; }
+.at-params { font-size: 9.5px; color: #6b7d8f; font-family: var(--mono); line-height: 1.6; }
+.at-actions { display: flex; gap: 6px; }
+.at-btn {
+  flex: 1; padding: 4px 6px; font-size: 10.5px; color: var(--muted);
+  background: transparent; border: 1px solid var(--border); border-radius: 6px; cursor: pointer;
+}
+.at-btn:hover { color: var(--text); border-color: #3f566c; }
 .stat.clickable {
   cursor: pointer;
   position: relative;

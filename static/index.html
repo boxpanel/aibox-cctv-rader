@@ -4,7 +4,7 @@
   <meta charset="UTF-8">
   <meta name="viewport" content="width=device-width, initial-scale=1.0">
   <title>CCTV Radar · 视频目标识别</title>
-  <link rel="stylesheet" href="/static/style.css?v=27">
+  <link rel="stylesheet" href="/static/style.css?v=28">
 </head>
 <body>
   <div class="app">
@@ -125,6 +125,20 @@
             <b id="flowTotalMs">--</b>
           </div>
           <div class="flow-sub" id="flowTotalSub"></div>
+        </div>
+      </div>
+
+      <div class="hint" id="autotuneLine" hidden title="监测框滞后/抖动/边缘贴合/外推比例/显示误差，自动小步调参并回滚变差项">
+        <div class="at-head">
+          <span>自动校准</span>
+          <label class="at-toggle"><input type="checkbox" id="atEnabled"><span>启用</span></label>
+        </div>
+        <div class="at-state" id="atState">等待数据…</div>
+        <div class="at-metrics" id="atMetrics"></div>
+        <div class="at-params" id="atParams"></div>
+        <div class="at-actions">
+          <button type="button" class="at-btn" id="atReopt">重新校准</button>
+          <button type="button" class="at-btn" id="atReset">恢复默认</button>
         </div>
       </div>
 
@@ -254,7 +268,7 @@
   </div>
 
   <div class="toast" id="toast"></div>
-  <script src="/static/app.js?v=81"></script>
+  <script src="/static/app.js?v=83"></script>
   <script src="/static/radar_adc.js?v=4"></script>
 </body>
 </html>

@@ -88,6 +88,16 @@ class DetInputRequest(BaseModel):
     value: str = "auto"
 
 
+class AutoTuneRequest(BaseModel):
+    enabled: bool | None = None
+    reset: bool = False
+    reoptimize: bool = False
+
+
+class AutoTuneReport(BaseModel):
+    display: dict | None = None
+
+
 class CorrectRequest(BaseModel):
     track_id: int
     text: str
@@ -286,6 +296,34 @@ def stop():
     return {"ok": True}
 
 
+@app.get("/api/autotune")
+def autotune_get():
+    """自动校准状态：指标、代价、当前参数与调整历史。"""
+    p = _pipeline
+    if p is not None and hasattr(p, "autotune_info"):
+        return p.autotune_info()
+    return {"available": False, "enabled": False}
+
+
+@app.post("/api/autotune")
+def autotune_set(req: AutoTuneRequest):
+    """自动校准控制：启停 / 恢复默认参数 / 重新校准。"""
+    p = _pipeline
+    if p is None or not hasattr(p, "autotune_control"):
+        return {"ok": False, "error": "当前管线不支持自动校准"}
+    return p.autotune_control(enabled=req.enabled, reset=req.reset,
+                              reoptimize=req.reoptimize)
+
+
+@app.post("/api/autotune/report")
+def autotune_report(req: AutoTuneReport):
+    """浏览器上报显示层质量指标（显示抖动 / 显示滞后）。"""
+    p = _pipeline
+    if p is not None and hasattr(p, "autotune_report") and req.display:
+        return p.autotune_report(req.display)
+    return {"ok": False}
+
+
 def _model_status() -> dict:
     """当前在线模型版本信息。
 
@@ -466,6 +504,13 @@ def status():
     except Exception:
         st["pipeline_timing"] = {}
     st.setdefault("det_source", {})
+    try:
+        p = _pipeline
+        if p is not None and hasattr(p, "autotune_info"):
+            st["autotune"] = p.autotune_info()
+    except Exception:
+        pass
+    st.setdefault("autotune", {"available": False, "enabled": False})
     st.update(_model_status())
     try:
         st["radar"] = radar_mod.manager.summary()

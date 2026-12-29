@@ -766,9 +766,13 @@ function pickRelayPair(tsSec) {
 // 显示层轻量低通：按时间常数平滑框/车牌坐标，压住残留的逐帧抖动。
 // 低通对匀速目标有 速度×TAU 的稳态滞后，取坐标时把这部分提前量补回来（见 overlayLoop）
 const DISPLAY_SMOOTH = true;
-const DISPLAY_SMOOTH_TAU = 0.028;
+// 平滑时间常数由自动校准动态下发（/api/status.autotune.params.display_smooth_tau）
+let displaySmoothTau = 0.028;
 const DISPLAY_SMOOTH_MAX_GAP = 0.25;
 const displaySmooth = new Map();
+// 显示层质量指标采样：每目标保留上一帧显示中心/速度，供抖动/滞后估计与上报
+const dispTrack = new Map();
+const dispMetric = { lagSum: 0, jitSum: 0, n: 0, lastPost: 0 };
 
 // 服务端画框模式：画面帧是服务端渲染时画上框的那一帧，向服务端要这帧对应的检测时刻。
 // 不用固定的 syncLatency 猜延迟——猜大了框跑到车前面，猜小了框落在车后面。
@@ -845,7 +849,7 @@ function overlayLoop() {
     // 速度×TAU 的稳态滞后，一并提前补回，框才不会整体落在车后面。
     const disp = relayClock ? displayTs() : relayFrameTs;
     const lead = presentedFrameDt > 0.004 && presentedFrameDt < 0.05 ? presentedFrameDt : 1 / 60;
-    const smoothLead = DISPLAY_SMOOTH ? DISPLAY_SMOOTH_TAU : 0;
+    const smoothLead = DISPLAY_SMOOTH ? displaySmoothTau : 0;
     wantTs = relayClock ? (disp + lead * DISPLAY_LEAD_FRAMES + smoothLead)
       : (disp ? disp - FRAME_HALF : 0);
   } else {
@@ -946,6 +950,7 @@ function overlayLoop() {
     if (plateQuad) for (const p of plateQuad) { p[0] += dx; p[1] += dy; }
 
     // 显示层轻量低通：同一目标按时间常数向新位置收敛；位置突变（框换了目标）直接跟新
+    const rawCx = x + w / 2, rawCy = y + h / 2;
     if (DISPLAY_SMOOTH && clockSnap) {
       const prev = displaySmooth.get(t.id);
       if (prev && nowMs - prev.ms <= DISPLAY_SMOOTH_MAX_GAP * 1000) {
@@ -955,7 +960,7 @@ function overlayLoop() {
         const jumpOk = Math.hypot(cx - pcx, cy - pcy)
           <= Math.max(w, h, prev.w, prev.h, 1) * 0.8;
         if (jumpOk) {
-          const a = 1 - Math.exp(-dtS / DISPLAY_SMOOTH_TAU);
+          const a = 1 - Math.exp(-dtS / displaySmoothTau);
           x = prev.x + (x - prev.x) * a;
           y = prev.y + (y - prev.y) * a;
           w = prev.w + (w - prev.w) * a;
@@ -976,6 +981,44 @@ function overlayLoop() {
         pb: plateBbox ? plateBbox.slice() : null,
         pq: plateQuad ? plateQuad.map((p) => [p[0], p[1]]) : null,
       });
+    }
+    // 显示层质量采样（仅运动目标）：显示抖动 = 显示中心相对上一帧速度外推的残差；
+    // 显示滞后 = 平滑输出相对「理想位置=raw 按速度回退 tau」的沿运动方向偏差。
+    // 由 overlayLoop 汇总后周期上报给自动校准，用于评估 display_smooth_tau 的效果。
+    if (DISPLAY_SMOOTH && clockSnap) {
+      const vx = Array.isArray(t.vel) ? Number(t.vel[0]) || 0 : 0;
+      const vy = Array.isArray(t.vel) ? Number(t.vel[1]) || 0 : 0;
+      const sp = Math.hypot(vx, vy);
+      const videoW = videoEl.videoWidth || 1920;
+      const srcScale = videoW / 1920;
+      if (sp > 60 * srcScale) {
+        const scx = x + w / 2, scy = y + h / 2;
+        const rec = dispTrack.get(t.id);
+        if (rec && nowMs - rec.ms > 1 && nowMs - rec.ms < 150) {
+          const dt = (nowMs - rec.ms) / 1000;
+          const norm = 1920 / videoW;
+          const px = rec.cx + rec.vx * dt;
+          const py = rec.cy + rec.vy * dt;
+          const resid = Math.hypot(scx - px, scy - py) * norm;
+          const idealX = rawCx - vx * displaySmoothTau;
+          const idealY = rawCy - vy * displaySmoothTau;
+          const ex = scx - idealX, ey = scy - idealY;
+          const lagMs = (ex * vx + ey * vy) / Math.max(sp * sp, 1e-6) * 1000;
+          if (resid < 80 && Math.abs(lagMs) < 120) {
+            dispMetric.jitSum += resid;
+            dispMetric.lagSum += Math.abs(lagMs);
+            dispMetric.n += 1;
+          }
+          const ivx = (scx - rec.cx) / dt, ivy = (scy - rec.cy) / dt;
+          dispTrack.set(t.id, {
+            ms: nowMs, cx: scx, cy: scy,
+            vx: rec.vx * 0.6 + ivx * 0.4,
+            vy: rec.vy * 0.6 + ivy * 0.4,
+          });
+        } else {
+          dispTrack.set(t.id, { ms: nowMs, cx: scx, cy: scy, vx, vy });
+        }
+      }
     }
 
     const bx = x * sx, by = y * sy, bw = w * sx, bh = h * sy;
@@ -1046,6 +1089,30 @@ function overlayLoop() {
     for (const [id, rec] of displaySmooth) {
       if (nowMs - rec.ms > 400) displaySmooth.delete(id);
     }
+  }
+  if (dispTrack.size) {
+    for (const [id, rec] of dispTrack) {
+      if (nowMs - rec.ms > 400) dispTrack.delete(id);
+    }
+  }
+  // 周期上报显示层指标（每 2s，累计足够样本后发送）
+  if (dispMetric.n >= 20 && nowMs - dispMetric.lastPost >= 2000) {
+    const payload = {
+      display: {
+        lag_ms: dispMetric.lagSum / dispMetric.n,
+        jitter_px: dispMetric.jitSum / dispMetric.n,
+        n: dispMetric.n,
+      },
+    };
+    dispMetric.lagSum = 0;
+    dispMetric.jitSum = 0;
+    dispMetric.n = 0;
+    dispMetric.lastPost = nowMs;
+    fetch("/api/autotune/report", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify(payload),
+    }).catch(() => {});
   }
   overlayDrawn = drewAny;
 }
@@ -1634,6 +1701,99 @@ function renderPipelineTiming(pt) {
   }
 }
 
+/* ---------- 自动校准：显示框贴合/滞后/抖动指标、参数自优化状态与控制 ---------- */
+const AT_STATE_LABEL = {
+  baseline: "基线采样",
+  cand: "试探调整",
+  back: "对称复核",
+  warmup: "基线采样",
+  trial: "试探调整",
+  locked: "已收敛",
+  disabled: "已关闭",
+};
+
+function postAutotune(payload) {
+  fetch("/api/autotune", {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify(payload),
+  })
+    .then((r) => r.json())
+    .then(() => {
+      if (payload.reoptimize) showToast("已开始重新校准");
+      if (payload.reset) showToast("已恢复默认参数");
+    })
+    .catch(() => {});
+}
+
+function renderAutotune(at) {
+  const box = $("#autotuneLine");
+  if (!box) return;
+  if (!at || !at.available) {
+    box.hidden = true;
+    return;
+  }
+  box.hidden = false;
+  const en = $("#atEnabled");
+  if (en && document.activeElement !== en) en.checked = !!at.enabled;
+  const num = (v) => (typeof v === "number" && isFinite(v) ? v : null);
+  const fmt = (v, unit = "", digits = 1) => {
+    const n = num(v);
+    if (n === null) return "--";
+    return n.toFixed(Math.abs(n) >= 100 ? 0 : digits) + unit;
+  };
+  const stateEl = $("#atState");
+  if (stateEl) {
+    const stateText = AT_STATE_LABEL[at.state] || at.state || "--";
+    const cost = num(at.cost);
+    let html = `${stateText}`;
+    if (cost !== null) html += ` · 代价 <b>${cost.toFixed(2)}</b>`;
+    const tr = at.trial;
+    if (tr && tr.param) {
+      const lb = (at.labels && at.labels[tr.param]) || tr.param;
+      html += `<div>试探：${escapeHtml(lb)} ${tr.from} → ${tr.to}</div>`;
+    }
+    stateEl.innerHTML = html;
+  }
+  const m = at.metrics || {};
+  const mEl = $("#atMetrics");
+  if (mEl) {
+    const rows = [
+      `框滞后 <b>${fmt(m.lag_ms, " ms")}</b> · 框抖动 <b>${fmt(m.jitter_px, " px")}</b>`,
+      `边缘 <b>${fmt(m.edge_px, " px")}</b> · 外推 <b>${m.ghost_ratio != null ? (m.ghost_ratio * 100).toFixed(0) + "%" : "--"}</b> · 闪没 <b>${m.flicker_pct != null ? fmt(m.flicker_pct, "%") : "--"}</b>`,
+      `推送滞后 <b>${fmt(m.push_lag_ms, " ms")}</b> · 显示 <b>${fmt(m.disp_jitter_px, " px")}</b>/<b>${fmt(m.disp_lag_ms, " ms")}</b>`,
+    ];
+    mEl.innerHTML = rows.map((r) => `<div>${r}</div>`).join("");
+  }
+  const pEl = $("#atParams");
+  if (pEl) {
+    const p = at.params || {};
+    const parts = [];
+    if (num(p.kf_q_pos) !== null) parts.push(`Q${fmt(p.kf_q_pos, "", 0)}`);
+    if (num(p.kf_r_pos) !== null) parts.push(`R${fmt(p.kf_r_pos, "", 1)}`);
+    if (num(p.push_extrap_sec) !== null) parts.push(`外推${fmt(p.push_extrap_sec * 1000, "", 0)}`);
+    if (num(p.lost_hide_sec) !== null) parts.push(`隐藏${fmt(p.lost_hide_sec * 1000, "", 0)}`);
+    if (num(p.display_smooth_tau) !== null) parts.push(`平滑${fmt(p.display_smooth_tau * 1000, "", 0)}ms`);
+    let html = parts.join(" · ");
+    const hist = Array.isArray(at.history) && at.history.length
+      ? at.history[at.history.length - 1] : null;
+    if (hist && hist.param) {
+      const lb = (at.labels && at.labels[hist.param]) || hist.param;
+      html += `<div>最近调整：${escapeHtml(lb)} ${hist.from} → ${hist.to} ${hist.accepted ? "✓ 保留" : "↩ 回滚"}</div>`;
+    }
+    pEl.innerHTML = html;
+  }
+}
+
+(function wireAutotuneUi() {
+  const en = $("#atEnabled");
+  if (en) en.addEventListener("change", () => postAutotune({ enabled: en.checked }));
+  const rs = $("#atReset");
+  if (rs) rs.addEventListener("click", () => postAutotune({ reset: true }));
+  const ro = $("#atReopt");
+  if (ro) ro.addEventListener("click", () => postAutotune({ reoptimize: true }));
+})();
+
 function renderStatus(st) {
   const running = !!st.running;
   $("#liveDot").className = "live-dot" + (st.error ? " err" : running ? " on" : "");
@@ -1741,6 +1901,14 @@ function renderStatus(st) {
       : diskPct
   );
   renderPipelineTiming(st.pipeline_timing);
+
+  // 自动校准：应用显示平滑参数并渲染指标/状态面板
+  const at = st.autotune || {};
+  if (at.params && typeof at.params.display_smooth_tau === "number"
+      && isFinite(at.params.display_smooth_tau)) {
+    displaySmoothTau = Math.max(0.004, Math.min(0.08, at.params.display_smooth_tau));
+  }
+  renderAutotune(at);
 
   if (st.source_type === "camera" && st.source) {
     $("#sourceName").textContent = "本机/手机摄像头 · camera";

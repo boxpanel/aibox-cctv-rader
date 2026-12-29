@@ -58,6 +58,15 @@ CONFIRM_SIGN_MIN_SPAN = 0.22  # 红绿灯/路牌等非车辆类别需要更久�
 NONVEH_HIDE_SEC = 0.30  # 非车辆目标丢失后保留时长：云朵/护栏偶发误检不长时间挂在天空
 
 
+def set_kf_params(q_pos: float | None = None, r_pos: float | None = None) -> None:
+    """运行期设置中心卡尔曼 Q/R（自动校准用）：新轨迹与缺口重建都读模块级常量。"""
+    global KF_Q_POS, KF_R_POS
+    if q_pos is not None:
+        KF_Q_POS = max(100.0, float(q_pos))
+    if r_pos is not None:
+        KF_R_POS = max(1.0, float(r_pos))
+
+
 def iou(a, b) -> float:
     ax, ay, aw, ah = a
     bx, by, bw, bh = b
@@ -301,6 +310,11 @@ class Track:
         self._motion = None
         self._cam_now = [0.0, 0.0]
         self._cam_at_det = [0.0, 0.0]
+        # 自动校准用：最近一次卡尔曼新息 (ex, ey, vx, vy)（观测-预测，更新前记录）；
+        # 缺口重建/门控拒绝/重置时保持 None，不计入质量样本
+        self._last_innov = None
+        # 自动校准用：上一次输出中心与滤波速度，计算逐帧输出残差（抖动）
+        self._q_prev = None
 
     def predict_bbox(self, ts: float) -> list[float]:
         dt = ts - self._kf_t
@@ -373,6 +387,7 @@ class Track:
         nh = max(float(det_bbox[3]), 1.0)
         nx = float(det_bbox[0]) + nw * 0.5
         ny = float(det_bbox[1]) + nh * 0.5
+        self._last_innov = None
         dt = ts - self._kf_t
         if dt > KF_MAX_DT:
             # 漏检太久后重新匹配：旧速度/旧尺寸历史已不可信，按新检测重置
@@ -403,8 +418,10 @@ class Track:
                     0.5 * (hs_sorted[len(hs_sorted) // 2 - 1] + hs_sorted[len(hs_sorted) // 2])
             # 偶发离群框（检测框整块跳到另一辆车/另一处）不参与更新，保持预测位置，
             # 并告知调用方按漏检处理，避免框瞬移或把别的车接进这条轨迹
+            ex = nx - self._kf_cx.pos
+            ey = ny - self._kf_cy.pos
             reach = max(nw, nh, self._kf_w.pos, self._kf_h.pos) * KF_GATE_RATIO
-            if math.hypot(nx - self._kf_cx.pos, ny - self._kf_cy.pos) > reach:
+            if math.hypot(ex, ey) > reach:
                 self.bbox = [self._kf_cx.pos - self._kf_w.pos * 0.5,
                              self._kf_cy.pos - self._kf_h.pos * 0.5,
                              max(self._kf_w.pos, 1.0), max(self._kf_h.pos, 1.0)]
@@ -434,6 +451,9 @@ class Track:
                 self.vel_ts = ts
                 self.bbox = [nx - nw * 0.5, ny - nh * 0.5, max(nw, 1.0), max(nh, 1.0)]
                 return True
+            # 自动校准质量采样：记录更新前的新息（观测-预测）与当前滤波速度，
+            # 轨迹采样线程据此估计框相对目标的滞后/抖动
+            self._last_innov = (ex, ey, self._kf_cx.vel, self._kf_cy.vel)
             self._kf_cx.update(nx)
             self._kf_cy.update(ny)
             self._kf_w.update(nw)
@@ -593,6 +613,69 @@ class Tracker:
         # 为 None 时退化为纯卡尔曼外推，不影响离线测试
         self.motion = None
         self.cam_vel = [0.0, 0.0]
+        # 自动校准质量累计量（单调递增，由外部按差分取窗口指标）：
+        #   lag_sum/lag_n     新息沿运动方向投影换算的滞后毫秒数
+        #   jit_sum/jit_n     输出中心相对匀速外推的残差（1080p 像素）
+        #   hide_n/new_n      已确认车辆被隐藏次数 / 新建确认车辆数
+        self._q_lag_sum = 0.0
+        self._q_lag_n = 0
+        self._q_jit_sum = 0.0
+        self._q_jit_n = 0
+        self._q_hide_n = 0
+        self._q_new_n = 0
+        self._q_veh_n = 0
+
+    def apply_kf_params(self) -> None:
+        """把当前模块级 KF_Q_POS / KF_R_POS 同步到已有轨迹的滤波器。"""
+        try:
+            tracks = list(self.tracks.values())
+        except Exception:
+            tracks = []
+        rpos = KF_R_POS * KF_R_POS
+        for t in tracks:
+            try:
+                for axis in (t._kf_cx, t._kf_cy):
+                    axis.q = KF_Q_POS
+                    axis.r = rpos
+            except Exception:
+                continue
+
+    def quality_totals(self) -> dict:
+        """返回单调累计的质量计数，供自动校准按窗口差分。"""
+        return {
+            "lag_sum": self._q_lag_sum, "lag_n": self._q_lag_n,
+            "jit_sum": self._q_jit_sum, "jit_n": self._q_jit_n,
+            "hide_n": self._q_hide_n, "new_n": self._q_new_n,
+            "veh_n": self._q_veh_n,
+        }
+
+    def _collect_quality(self, track, ts: float) -> None:
+        """记录一次检测更新的质量样本（滞后 / 输出抖动），开销按每条轨迹 O(1)。"""
+        sc = max(float(getattr(track, "px_scale", 1.0) or 1.0), 1e-6)
+        inn = getattr(track, "_last_innov", None)
+        if inn is not None:
+            ex, ey, vx, vy = inn
+            sp = math.hypot(vx, vy)
+            # 只统计在运动的目标：静止目标没有方向，投影没有意义
+            if sp >= 60.0 * sc:
+                lag_ms = (ex * vx + ey * vy) / max(sp * sp, 1e-6) * 1000.0
+                if -200.0 <= lag_ms <= 200.0:
+                    self._q_lag_sum += lag_ms
+                    self._q_lag_n += 1
+        bx, by, bw, bh = track.bbox
+        cx, cy = bx + bw * 0.5, by + bh * 0.5
+        prev = getattr(track, "_q_prev", None)
+        if prev is not None:
+            pcx, pcy, pvx, pvy, pts = prev
+            dt = ts - pts
+            if 0.0 < dt <= 0.12:
+                px = pcx + pvx * dt
+                py = pcy + pvy * dt
+                resid = math.hypot(cx - px, cy - py) / sc
+                if resid <= 80.0:
+                    self._q_jit_sum += resid
+                    self._q_jit_n += 1
+        track._q_prev = (cx, cy, track.vel[0], track.vel[1], ts)
 
     def _px_scale(self) -> float:
         """源分辨率相对 1080p 的缩放，用于把框宽/外推阈值换算到统一基准。"""
@@ -801,6 +884,12 @@ class Tracker:
             # 两帧中心差分求速度（EMA 平滑），框跟随本次检测；离群检测不续命
             if not track.update_det(det["bbox"], ts):
                 continue
+            try:
+                self._collect_quality(track, ts)
+                if track.cls in VEHICLE_CLASSES:
+                    self._q_veh_n += 1
+            except Exception:
+                pass
             track._cam_at_det = list(cam_now)
             accepted_pairs.append((tid, det))
             # 检测框对应的码流时刻：匹配、外推、前端对齐全部以它为准
@@ -836,9 +925,12 @@ class Tracker:
             # 红绿灯/路牌等固定物要求更久，云朵/护栏的偶发误检不会闪出来
             min_span = CONFIRM_MIN_SPAN if track.cls in VEHICLE_CLASSES \
                 else CONFIRM_SIGN_MIN_SPAN
+            was_confirmed = track.confirmed
             if track.hits >= self.confirm_hits \
                     and ts - track.first_detect_ts >= min_span:
                 track.confirmed = True
+                if not was_confirmed and track.cls in VEHICLE_CLASSES:
+                    self._q_new_n += 1
         # 被门控拒绝的离群检测不算匹配：轨迹按漏检处理（超时失活），不续命
         det_pairs = accepted_pairs
 
@@ -897,6 +989,8 @@ class Tracker:
             else:
                 hide_sec = NONVEH_HIDE_SEC
             if ts - track.detect_ts > hide_sec or now - track.last_seen > self.max_lost:
+                if track.active and track.confirmed and track.cls in VEHICLE_CLASSES:
+                    self._q_hide_n += 1
                 track.active = False
 
         # 出画失活：最近检测到的中心已经靠近/越过画面边界，且速度指向画外，
