@@ -1583,6 +1583,49 @@ function renderTargets() {
     .join("");
 }
 
+let lastFlowHtml = "";
+function renderPipelineTiming(pt) {
+  const list = $("#flowList");
+  const totalEl = $("#flowTotal");
+  if (!list) return;
+  const stages = pt && Array.isArray(pt.stages) ? pt.stages : [];
+  const hasAny = stages.some((s) => s && typeof s.ms === "number" && isFinite(s.ms));
+  if (!stages.length || !hasAny) {
+    if (lastFlowHtml !== "empty") {
+      list.innerHTML = '<div class="flow-empty">等待数据…</div>';
+      lastFlowHtml = "empty";
+    }
+    if (totalEl) totalEl.hidden = true;
+    return;
+  }
+  const maxMs = Math.max(1, ...stages.map((s) =>
+    (s && typeof s.ms === "number" && isFinite(s.ms) ? s.ms : 0)));
+  const fmt = (v) => (typeof v === "number" && isFinite(v) ? v.toFixed(v >= 100 ? 0 : 1) : "--") + " ms";
+  const html = stages.map((s) => {
+    const has = s && typeof s.ms === "number" && isFinite(s.ms);
+    const w = has ? Math.max(3, Math.min(100, (s.ms / maxMs) * 100)) : 0;
+    const slow = has && s.ms >= 20 ? " slow" : "";
+    return `<div class="flow-card">
+      <div class="flow-row">
+        <div class="flow-path"><span class="from">${escapeHtml(s.from || "")}</span><span class="flow-arrow">→</span><span class="to">${escapeHtml(s.to || "")}</span></div>
+        <span class="flow-ms${slow}">${has ? fmt(s.ms) : "--"}</span>
+      </div>
+      <div class="flow-bar"><i style="width:${w.toFixed(1)}%"></i></div>
+      ${s.note ? `<div class="flow-note">${escapeHtml(s.note)}</div>` : ""}
+    </div>`;
+  }).join("");
+  if (html !== lastFlowHtml) {
+    list.innerHTML = html;
+    lastFlowHtml = html;
+  }
+  if (totalEl) {
+    const total = pt && typeof pt.total_ms === "number" && isFinite(pt.total_ms) ? pt.total_ms : null;
+    totalEl.hidden = total === null;
+    const msEl = $("#flowTotalMs");
+    if (msEl && total !== null) msEl.textContent = fmt(total);
+  }
+}
+
 function renderStatus(st) {
   const running = !!st.running;
   $("#liveDot").className = "live-dot" + (st.error ? " err" : running ? " on" : "");
@@ -1669,6 +1712,7 @@ function renderStatus(st) {
       ? `${diskPct}（已用 ${diskUsed || "--"}，剩余 ${diskFree || "--"}）`
       : diskPct
   );
+  renderPipelineTiming(st.pipeline_timing);
 
   if (st.source_type === "camera" && st.source) {
     $("#sourceName").textContent = "本机/手机摄像头 · camera";

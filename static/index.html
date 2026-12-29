@@ -4,7 +4,7 @@
   <meta charset="UTF-8">
   <meta name="viewport" content="width=device-width, initial-scale=1.0">
   <title>CCTV Radar · 视频目标识别</title>
-  <link rel="stylesheet" href="/static/style.css?v=25">
+  <link rel="stylesheet" href="/static/style.css?v=26">
 </head>
 <body>
   <div class="app">
@@ -110,6 +110,17 @@
         <div>内存：<span id="useMem">--</span></div>
         <div>NPU：<span id="useNpu">--</span></div>
         <div>硬盘：<span id="useDisk">--</span></div>
+      </div>
+
+      <div class="hint" id="timingLine">
+        <div>流程耗时</div>
+        <div class="flow-list" id="flowList">
+          <div class="flow-empty">等待数据…</div>
+        </div>
+        <div class="flow-total" id="flowTotal" hidden>
+          <span>整个流程耗时</span>
+          <b id="flowTotalMs">--</b>
+        </div>
       </div>
 
       <div class="section-title">图例</div>
@@ -238,7 +249,7 @@
   </div>
 
   <div class="toast" id="toast"></div>
-  <script src="/static/app.js?v=74"></script>
+  <script src="/static/app.js?v=75"></script>
   <script src="/static/radar_adc.js?v=4"></script>
 </body>
 </html>

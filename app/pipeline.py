@@ -484,6 +484,34 @@ class Pipeline(threading.Thread):
         # H.264 编码器（按需创建；不可用时退回 JPEG 通道）
         self._h264 = None
         self._h264_failed = False
+        # 流程耗时统计（/api/status.pipeline_timing）
+        self._timing: dict[str, float] = {}
+
+    def _ema_timing(self, key: str, ms: float, alpha: float = 0.2) -> None:
+        try:
+            v = float(ms)
+        except Exception:
+            return
+        if v != v or v < 0.0 or v > 5000.0:
+            return
+        old = self._timing.get(key)
+        self._timing[key] = v if old is None else old + (v - old) * alpha
+
+    def timing_info(self) -> dict:
+        """检测/跟踪各段耗时（非中继模式；原生中继在 relay.py 提供更细的引擎分段）。"""
+        t = self._timing
+        _v = lambda k: round(float(t[k]), 2) if float(t.get(k) or 0.0) > 0 else None
+        stages = [
+            {"from": "检测帧", "to": "AI 推理", "ms": _v("infer_ms")},
+            {"from": "推理输出", "to": "跟踪/快照", "ms": _v("track_ms")},
+        ]
+        total = _v("lag_ms")
+        return {
+            "available": total is not None,
+            "mode": "py",
+            "stages": stages,
+            "total_ms": total,
+        }
 
     def stop(self):
         self.stop_event.set()
@@ -667,11 +695,13 @@ class Pipeline(threading.Thread):
                 last_seq = self._detect_seq
 
             now = time.time()
+            t_loop = time.perf_counter()
             t0 = time.perf_counter()
             detections = detector.detect(frame, conf=self.conf)
             if tracker.frame_size is None and getattr(frame, "shape", None) is not None:
                 tracker.frame_size = (float(frame.shape[1]), float(frame.shape[0]))
             _timer_detect.add("YOLO检测", time.perf_counter() - t0)
+            self._ema_timing("infer_ms", (time.perf_counter() - t0) * 1000.0)
             weak = detector.last_weak
             try:
                 cloud_sync.report_detections(frame, detections, weak)
@@ -686,7 +716,9 @@ class Pipeline(threading.Thread):
                 log.debug("雷达匹配失败", exc_info=True)
             self._queue_ocr(frame, tracker, last_seq)
             _timer_detect.add("跟踪+排队", time.perf_counter() - t0)
+            self._ema_timing("track_ms", (time.perf_counter() - t0) * 1000.0)
             targets = self._snapshot(tracker, now)
+            self._ema_timing("lag_ms", (time.perf_counter() - t_loop) * 1000.0)
 
             # 真实窗口帧率：窗口内完成检测的帧数 / 窗口真实时长，
             # 不再用 1/dt EWMA（结果脉冲式到达会把瞬时帧率放大到上百）

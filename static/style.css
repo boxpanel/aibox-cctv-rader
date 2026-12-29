@@ -195,6 +195,38 @@ button.ghost:disabled { opacity: 0.35; cursor: not-allowed; }
 }
 .stat-value { font-size: 17px; font-weight: 600; font-family: var(--mono); }
 .stat-label { font-size: 10.5px; color: var(--muted); letter-spacing: 0.5px; }
+
+/* 流程耗时：资源占用下方，按链路从上到下堆叠的卡片栏 */
+.flow-list { display: flex; flex-direction: column; gap: 6px; margin-top: 6px; }
+.flow-card {
+  background: var(--panel-2);
+  border: 1px solid var(--border);
+  border-radius: 8px;
+  padding: 7px 9px;
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+}
+.flow-row { display: flex; align-items: baseline; justify-content: space-between; gap: 8px; }
+.flow-path { display: flex; align-items: center; gap: 4px; min-width: 0; font-size: 10.5px; color: var(--muted); }
+.flow-path .from, .flow-path .to { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.flow-path .to { color: var(--text); }
+.flow-arrow { color: #3d5063; flex: 0 0 auto; }
+.flow-ms { font-family: var(--mono); font-size: 11px; color: var(--blue); font-weight: 600; flex: 0 0 auto; }
+.flow-ms.slow { color: var(--amber); }
+.flow-bar { height: 3px; border-radius: 2px; background: #182430; overflow: hidden; }
+.flow-bar i { display: block; height: 100%; min-width: 2px; background: linear-gradient(90deg, #1d9b74, var(--accent)); border-radius: 2px; }
+.flow-note { font-size: 9.5px; color: #5c6c7c; margin-top: -1px; }
+.flow-total {
+  display: flex; justify-content: space-between; align-items: center;
+  margin-top: 6px; padding: 7px 9px;
+  border-radius: 8px;
+  background: rgba(0, 214, 143, 0.08);
+  border: 1px solid rgba(0, 214, 143, 0.25);
+  font-size: 11px; color: var(--muted);
+}
+.flow-total b { font-family: var(--mono); font-size: 14px; color: var(--accent); }
+.flow-empty { font-size: 11px; color: var(--muted); padding: 4px 0; }
 .stat.clickable {
   cursor: pointer;
   position: relative;

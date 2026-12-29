@@ -367,6 +367,10 @@ class RelayPipeline(threading.Thread):
         self._fast_h = 0
         self._fast_failed = False
         self._fast_error = ""
+        # 流程耗时（/api/status.pipeline_timing）：送检时间戳→取到结果的实际延迟，
+        # 以及 Python 侧各阶段耗时 EMA，供前端卡片栏显示整条链路
+        self._feed_wall: dict[int, float] = {}
+        self._timing: dict[str, float] = {}
 
     # ---------- 生命周期 ----------
     def stop(self):
@@ -619,6 +623,74 @@ class RelayPipeline(threading.Thread):
             except Exception:
                 pass
         return info
+
+    # ---------- 流程耗时统计（前端卡片栏） ----------
+    def _ema_timing(self, key: str, ms: float, alpha: float = 0.2) -> None:
+        try:
+            v = float(ms)
+        except Exception:
+            return
+        if v != v or v < 0.0 or v > 5000.0:
+            return
+        old = self._timing.get(key)
+        self._timing[key] = v if old is None else old + (v - old) * alpha
+
+    def _mark_feed(self, pts_ms: int) -> None:
+        """记录送入原生解码的显示时刻，用于算「送检→取到检测结果」的实际延迟。"""
+        key = int(pts_ms)
+        if len(self._feed_wall) > 480:
+            for k in sorted(self._feed_wall)[:240]:
+                self._feed_wall.pop(k, None)
+        self._feed_wall[key] = time.time()
+
+    def timing_info(self) -> dict:
+        """整条检测链路的各段耗时（从上到下：解码→缩放→推理→后处理→跟踪→推送）。"""
+        fast = {}
+        if self._fast is not None:
+            try:
+                fast = self._fast.stats() or {}
+            except Exception:
+                fast = {}
+        t = self._timing
+
+        def _v(key: str):
+            x = float(t.get(key) or 0.0)
+            return round(x, 2) if x > 0 else None
+
+        stages = []
+        infer = None
+        if fast.get("inferred"):
+            rga = float(fast.get("rga_ms") or 0.0)
+            infer = (float(fast.get("setio_ms") or 0.0) + float(fast.get("run_ms") or 0.0)
+                     + float(fast.get("get_ms") or 0.0))
+            post = float(fast.get("post_ms") or 0.0)
+            engine = float(t.get("engine_ms") or 0.0)
+            # 送检→取到结果 的实测延迟包含解码排队+各 C++ 段；减去已知段得到解码/排队
+            dec = max(0.0, engine - (rga + infer + post)) if engine > 0 else 0.0
+            stages.append({"from": "码流送检", "to": "解码出帧",
+                           "ms": round(dec, 2) if engine > 0 else None,
+                           "note": "含解码与排队"})
+            stages.append({"from": "解码出帧", "to": "RGA 缩放", "ms": round(rga, 2)})
+            stages.append({"from": "模型输入就绪", "to": "AI 推理完成", "ms": round(infer, 2)})
+            stages.append({"from": "推理输出", "to": "检测框后处理", "ms": round(post, 2)})
+        else:
+            det_ms = float(getattr(self._detector, "last_infer_ms", 0.0) or 0.0)
+            stages.append({"from": "检测帧", "to": "AI 推理",
+                           "ms": round(det_ms, 2) if det_ms > 0 else None})
+        py_track = ((t.get("py_prep_ms") or 0.0) + (t.get("py_track_ms") or 0.0)
+                    + (t.get("py_snap_ms") or 0.0))
+        stages.append({"from": "检测框", "to": "跟踪/快照",
+                       "ms": round(py_track, 2) if py_track > 0 else None})
+        stages.append({"from": "跟踪快照", "to": "坐标推送", "ms": _v("py_push_ms")})
+        total = _v("lag_ms")
+        return {
+            "available": bool(total is not None or fast.get("inferred")),
+            "mode": "native" if fast.get("inferred") else "py",
+            "stages": stages,
+            "total_ms": total,
+            "engine_ms": _v("engine_ms"),
+            "infer_ms": round(infer, 2) if infer is not None else None,
+        }
 
     def _fast_snapshot(self, wait_ms: int = 40, min_ts: float = 0.0):
         """从原生引擎同步抓一帧原始解码图及其码流时间戳（秒）。
@@ -1794,9 +1866,11 @@ class RelayPipeline(threading.Thread):
                         payload = head + payload
                 eng = self._fast
                 if eng is not None:
+                    pts_ms = int(round(ts * 1000.0))
                     try:
-                        if eng.push_frame(payload, int(round(ts * 1000.0)), key) == 0:
+                        if eng.push_frame(payload, pts_ms, key) == 0:
                             self._stat_frames += 1
+                            self._mark_feed(pts_ms)
                     except Exception:
                         pass
                     continue
@@ -1907,9 +1981,11 @@ class RelayPipeline(threading.Thread):
                         payload = self._annexb_head + payload
                 eng = self._fast
                 if eng is not None:
+                    pts_ms = int(round(ts * 1000.0))
                     try:
-                        if eng.push_frame(payload, int(round(ts * 1000.0)), key) == 0:
+                        if eng.push_frame(payload, pts_ms, key) == 0:
                             self._stat_frames += 1
+                            self._mark_feed(pts_ms)
                     except Exception:
                         pass
                     continue
@@ -2027,6 +2103,7 @@ class RelayPipeline(threading.Thread):
             frame = None
             det_w = det_h = 0
             cost_ms = 0.0
+            feed_t_cur = 0.0
             if fast is not None:
                 # 原生零拷贝管线（MPP 解码→RGA→RKNN 双缓冲→C++ 后处理）直接取结果
                 get_res = None
@@ -2048,6 +2125,9 @@ class RelayPipeline(threading.Thread):
                 boxes = get_res.boxes
                 det_w = int(get_res.src_w or self._fast_w)
                 det_h = int(get_res.src_h or self._fast_h)
+                feed_t_cur = self._feed_wall.pop(int(get_res.pts_ms), 0.0) or 0.0
+                if feed_t_cur:
+                    self._ema_timing("engine_ms", (time.time() - feed_t_cur) * 1000.0)
             else:
                 with self._cond:
                     if self._latest is None:
@@ -2068,6 +2148,8 @@ class RelayPipeline(threading.Thread):
                 self._detect_busy = True
             self._tracker = tracker
 
+            t_prep = time.perf_counter()
+            frame_ok = False
             try:
                 t0 = time.perf_counter()
                 self._detect_stage = "detect"
@@ -2113,6 +2195,7 @@ class RelayPipeline(threading.Thread):
                 for det in detections:
                     x, y, w, h = det["bbox"]
                     det["bbox"] = [x * scale_x, y * scale_y, w * scale_x, h * scale_y]
+                self._ema_timing("py_prep_ms", (time.perf_counter() - t_prep) * 1000.0)
 
                 now = time.time()
                 t0 = time.perf_counter()
@@ -2132,6 +2215,7 @@ class RelayPipeline(threading.Thread):
                     self._ocr_next = now + self._ocr_gap
                     self._queue_ocr(tracker, ts)
                 _timer_detect.add("跟踪+排队", time.perf_counter() - t0)
+                self._ema_timing("py_track_ms", (time.perf_counter() - t0) * 1000.0)
 
                 # 真实窗口帧率：窗口内完成检测的帧数 / 窗口真实时长，
                 # 不再用 1/dt EWMA（结果脉冲式到达会把瞬时帧率放大到上百）
@@ -2147,10 +2231,12 @@ class RelayPipeline(threading.Thread):
                 # 用被检测帧的时间戳，前端按帧对齐时不会整体滞后一个检测周期
                 state.update_frame(None, None, targets, fps, self._src_w, self._src_h, ts=ts)
                 _timer_detect.add("快照推送", time.perf_counter() - t0)
+                self._ema_timing("py_snap_ms", (time.perf_counter() - t0) * 1000.0)
                 state.set_status(fps=round(fps, 1), detect_fps=round(fps, 1),
                                  elapsed=round(now - self._start_ts, 1))
                 self._stat_det_loops += 1
                 self._detect_stage = "done"
+                frame_ok = True
             except Exception as exc:
                 # 检测线程不能因单帧异常退出（否则后面全是 0 FPS），记录后继续下一帧
                 self._stat_det_err += 1
@@ -2164,7 +2250,16 @@ class RelayPipeline(threading.Thread):
                     self._cond.notify_all()
             # 检测完立刻按当前播放进度推一次，不用等下一帧码流
             try:
+                t_push = time.perf_counter()
                 self.predict_and_push()
+                if frame_ok:
+                    self._ema_timing("py_push_ms", (time.perf_counter() - t_push) * 1000.0)
+                    # 端到端延迟：码流送检 → 坐标推送完成（含解码/推理/跟踪）；
+                    # 原生路径用送检时间戳实算，非原生退回码流时间戳近似
+                    if feed_t_cur:
+                        self._ema_timing("lag_ms", (time.time() - feed_t_cur) * 1000.0)
+                    else:
+                        self._ema_timing("lag_ms", (time.time() - ts) * 1000.0)
             except Exception as exc:
                 if self._stat_det_err <= 3:
                     log.warning("检测结果推送异常: %s", exc)
