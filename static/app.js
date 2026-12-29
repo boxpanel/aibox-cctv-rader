@@ -215,6 +215,15 @@ function watchVideoFrames() {
         presentedAt = performance.now();
       }
     }
+    if (meta && typeof meta.mediaTime === "number" && meta.mediaTime > 0) {
+      if (lastPresentedMediaTime > 0 && meta.mediaTime > lastPresentedMediaTime) {
+        const fd = meta.mediaTime - lastPresentedMediaTime;
+        if (fd > 0.004 && fd < 0.08) {
+          presentedFrameDt = presentedFrameDt ? presentedFrameDt * 0.7 + fd * 0.3 : fd;
+        }
+      }
+      lastPresentedMediaTime = meta.mediaTime;
+    }
     videoOn = true;
     videoEl.classList.add("on");
     $("#feed").classList.remove("on");
@@ -300,6 +309,8 @@ function stopH264() {
   presentedAt = 0;
   mediaOrigin = 0;
   mediaOriginSet = false;
+  presentedFrameDt = 0;
+  lastPresentedMediaTime = 0;
 }
 
 function isKeyChunk(data, format) {
@@ -540,6 +551,11 @@ let presentedAt = 0;       // 上次更新 presentedTs 的本地时刻（perform
 let mediaOrigin = 0;       // 播放时间轴与码流时间的固定偏移（取观测最小值）
 let mediaOriginSet = false;
 let lastMediaTime = 0;
+// 实测上屏帧间隔与上一次计入间隔的 mediaTime：叠框在 rAF 里画、和视频一起在下一拍
+// 合成上屏，presentedTs 还是上一帧；用实测帧间隔提前一帧取坐标抵消整体 1 帧滞后
+let presentedFrameDt = 0;
+let lastPresentedMediaTime = 0;
+const DISPLAY_LEAD_FRAMES = 1.0;
 // 播放器还没显示这一帧：每帧间隔约 1/fps，取半个间隔做亚帧补偿，
 // 否则框会对齐到「上一帧」，整体比画面落后 0~2 帧
 const FRAME_HALF = 0.008;
@@ -747,7 +763,8 @@ function pickRelayPair(tsSec) {
   return { prev, next, alpha };
 }
 
-// 显示层轻量低通：按时间常数平滑框/车牌坐标，压住残留的逐帧抖动（增加约 1 帧视觉滞后）
+// 显示层轻量低通：按时间常数平滑框/车牌坐标，压住残留的逐帧抖动。
+// 低通对匀速目标有 速度×TAU 的稳态滞后，取坐标时把这部分提前量补回来（见 overlayLoop）
 const DISPLAY_SMOOTH = true;
 const DISPLAY_SMOOTH_TAU = 0.028;
 const DISPLAY_SMOOTH_MAX_GAP = 0.25;
@@ -822,10 +839,15 @@ function overlayLoop() {
   if (directActive || cameraActive) {
     wantTs = Date.now() / 1000 + clockOffset - syncLatency / 1000;
   } else if (relayActive) {
-    // 播放时钟版本：服务端已经按码流进度把坐标外推好了，前端一律按
-    // 「正在上屏的那一帧」取坐标，不早取也不额外加余量，否则框会整体偏前半帧。
+    // 播放时钟版本：服务端已经按码流进度把坐标外推好了，前端按
+    // 「即将上屏的那一帧」取坐标：rAF 绘制与下一次合成之间画面会前进一帧，
+    // presentedTs 仍是上一帧，按实测帧间隔提前一帧；显示低通对运动目标另有
+    // 速度×TAU 的稳态滞后，一并提前补回，框才不会整体落在车后面。
     const disp = relayClock ? displayTs() : relayFrameTs;
-    wantTs = relayClock ? disp : (disp ? disp - FRAME_HALF : 0);
+    const lead = presentedFrameDt > 0.004 && presentedFrameDt < 0.05 ? presentedFrameDt : 1 / 60;
+    const smoothLead = DISPLAY_SMOOTH ? DISPLAY_SMOOTH_TAU : 0;
+    wantTs = relayClock ? (disp + lead * DISPLAY_LEAD_FRAMES + smoothLead)
+      : (disp ? disp - FRAME_HALF : 0);
   } else {
     syncServerDet();
     // 还没拿到服务端换算结果时不清空画布：画面上服务端已经画好框了，
