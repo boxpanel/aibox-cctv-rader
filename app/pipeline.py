@@ -15,8 +15,10 @@ from __future__ import annotations
 import logging
 import os
 import queue
+import statistics
 import threading
 import time
+from collections import deque
 from pathlib import Path
 
 import cv2
@@ -486,6 +488,7 @@ class Pipeline(threading.Thread):
         self._h264_failed = False
         # 流程耗时统计（/api/status.pipeline_timing）
         self._timing: dict[str, float] = {}
+        self._timing_win: dict[str, deque] = {}
         # 检测视频源参数（/api/status.det_source）
         self._detector = None
         self._src_fps = 30.0
@@ -499,6 +502,30 @@ class Pipeline(threading.Thread):
             return
         old = self._timing.get(key)
         self._timing[key] = v if old is None else old + (v - old) * alpha
+        dq = self._timing_win.get(key)
+        if dq is None:
+            dq = deque(maxlen=120)
+            self._timing_win[key] = dq
+        dq.append(v)
+
+    def _win_stat(self, key: str):
+        """滑动窗口的均值 / p95 / 抖动(标准差)，无样本返回 None。"""
+        dq = self._timing_win.get(key)
+        if not dq:
+            return None
+        vs = list(dq)
+        mean = sum(vs) / len(vs)
+        sv = sorted(vs)
+        p95 = sv[min(len(sv) - 1, int(len(sv) * 0.95))]
+        std = statistics.pstdev(vs) if len(vs) > 1 else 0.0
+        return round(mean, 2), round(p95, 2), round(std, 2)
+
+    def _stat_fields(self, key: str) -> dict:
+        ws = self._win_stat(key)
+        if ws is None:
+            return {"ms": None, "p95": None, "jitter": None}
+        mean, p95, jit = ws
+        return {"ms": mean, "p95": p95, "jitter": jit}
 
     def det_source_info(self) -> dict:
         det = self._detector
@@ -517,18 +544,18 @@ class Pipeline(threading.Thread):
 
     def timing_info(self) -> dict:
         """检测/跟踪各段耗时（非中继模式；原生中继在 relay.py 提供更细的引擎分段）。"""
-        t = self._timing
-        _v = lambda k: round(float(t[k]), 2) if float(t.get(k) or 0.0) > 0 else None
         stages = [
-            {"from": "检测帧", "to": "AI 推理", "ms": _v("infer_ms")},
-            {"from": "推理输出", "to": "跟踪/快照", "ms": _v("track_ms")},
+            {"from": "检测帧", "to": "AI 推理", **self._stat_fields("infer_ms")},
+            {"from": "推理输出", "to": "跟踪/快照", **self._stat_fields("track_ms")},
         ]
-        total = _v("lag_ms")
+        total_s = self._stat_fields("lag_ms")
         return {
-            "available": total is not None,
+            "available": total_s["ms"] is not None,
             "mode": "py",
             "stages": stages,
-            "total_ms": total,
+            "total_ms": total_s["ms"],
+            "total_p95": total_s["p95"],
+            "total_jitter": total_s["jitter"],
         }
 
     def stop(self):

@@ -271,14 +271,10 @@ class FastDet:
         return bytes(buf), int(pts.value)
 
     def stats(self) -> dict:
+        # 耗时字段是引擎「累计平均」，调用方会按累计计数差分还原每帧样本，
+        # 这里不能提前四舍五入（乘上累计帧数后误差会被放大），保留原始精度
         if self._py is not None:
-            d = dict(self._py.stats())
-            for k in ("rga_ms", "get_ms", "post_ms", "setio_ms", "wait_free_ms"):
-                if k in d:
-                    d[k] = round(float(d[k]), 3)
-            if "run_ms" in d:
-                d["run_ms"] = round(float(d["run_ms"]), 2)
-            return d
+            return dict(self._py.stats())
         h = self._handle
         if not h:
             return {}
@@ -290,10 +286,10 @@ class FastDet:
             "no_frame": int(st.no_frame), "no_free": int(st.no_free),
             "rga_fail": int(st.rga_fail), "feed_err": int(st.feed_err),
             "busy_banks": int(st.busy_banks),
-            "rga_ms": round(float(st.rga_ms), 3), "run_ms": round(float(st.run_ms), 2),
-            "get_ms": round(float(st.get_ms), 3), "post_ms": round(float(st.post_ms), 3),
-            "setio_ms": round(float(st.setio_ms), 3),
-            "wait_free_ms": round(float(st.wait_free_ms), 3),
+            "rga_ms": float(st.rga_ms), "run_ms": float(st.run_ms),
+            "get_ms": float(st.get_ms), "post_ms": float(st.post_ms),
+            "setio_ms": float(st.setio_ms),
+            "wait_free_ms": float(st.wait_free_ms),
             "last_count": int(st.last_count),
             "in_w": int(st.in_w), "in_h": int(st.in_h), "out_type": int(st.out_type),
             "out_c": int(st.out_c), "out_n": int(st.out_n),

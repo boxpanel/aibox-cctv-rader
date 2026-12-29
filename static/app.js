@@ -1600,7 +1600,12 @@ function renderPipelineTiming(pt) {
   }
   const maxMs = Math.max(1, ...stages.map((s) =>
     (s && typeof s.ms === "number" && isFinite(s.ms) ? s.ms : 0)));
-  const fmt = (v) => (typeof v === "number" && isFinite(v) ? v.toFixed(v >= 100 ? 0 : 1) : "--") + " ms";
+  const num = (v) => (typeof v === "number" && isFinite(v) ? v : null);
+  const fmt = (v) => (num(v) !== null ? v.toFixed(v >= 100 ? 0 : 1) : "--") + " ms";
+  const subLine = (p95, jit) => {
+    const p = num(p95), j = num(jit);
+    return `p95 <b>${fmt(p)}</b> · 抖动 <b>${j !== null ? "±" + fmt(j) : "--"}</b>`;
+  };
   const html = stages.map((s) => {
     const has = s && typeof s.ms === "number" && isFinite(s.ms);
     const w = has ? Math.max(3, Math.min(100, (s.ms / maxMs) * 100)) : 0;
@@ -1611,6 +1616,7 @@ function renderPipelineTiming(pt) {
         <span class="flow-ms${slow}">${has ? fmt(s.ms) : "--"}</span>
       </div>
       <div class="flow-bar"><i style="width:${w.toFixed(1)}%"></i></div>
+      <div class="flow-sub">${subLine(s.p95, s.jitter)}</div>
       ${s.note ? `<div class="flow-note">${escapeHtml(s.note)}</div>` : ""}
     </div>`;
   }).join("");
@@ -1619,10 +1625,12 @@ function renderPipelineTiming(pt) {
     lastFlowHtml = html;
   }
   if (totalEl) {
-    const total = pt && typeof pt.total_ms === "number" && isFinite(pt.total_ms) ? pt.total_ms : null;
+    const total = num(pt && pt.total_ms);
     totalEl.hidden = total === null;
     const msEl = $("#flowTotalMs");
     if (msEl && total !== null) msEl.textContent = fmt(total);
+    const subEl = $("#flowTotalSub");
+    if (subEl && total !== null) subEl.innerHTML = subLine(pt.total_p95, pt.total_jitter);
   }
 }
 

@@ -15,8 +15,10 @@ import json
 import logging
 import os
 import queue
+import statistics
 import threading
 import time
+from collections import deque
 from fractions import Fraction
 from pathlib import Path
 
@@ -376,6 +378,10 @@ class RelayPipeline(threading.Thread):
         # 以及 Python 侧各阶段耗时 EMA，供前端卡片栏显示整条链路
         self._feed_wall: dict[int, float] = {}
         self._timing: dict[str, float] = {}
+        # 流程耗时的滑动窗口（最近 120 帧），用于计算 p95 与抖动
+        self._timing_win: dict[str, deque] = {}
+        # 原生引擎 C++ 各段累计统计的上次快照，用于差分还原每帧样本
+        self._cpp_prev: dict[str, tuple[int, float]] = {}
 
     # ---------- 生命周期 ----------
     def stop(self):
@@ -630,6 +636,13 @@ class RelayPipeline(threading.Thread):
         return info
 
     # ---------- 流程耗时统计（前端卡片栏） ----------
+    def _push_win(self, key: str, v: float) -> None:
+        dq = self._timing_win.get(key)
+        if dq is None:
+            dq = deque(maxlen=120)
+            self._timing_win[key] = dq
+        dq.append(float(v))
+
     def _ema_timing(self, key: str, ms: float, alpha: float = 0.2) -> None:
         try:
             v = float(ms)
@@ -639,6 +652,46 @@ class RelayPipeline(threading.Thread):
             return
         old = self._timing.get(key)
         self._timing[key] = v if old is None else old + (v - old) * alpha
+        self._push_win(key, v)
+
+    def _sample_cpp_stats(self, st: dict) -> None:
+        """把原生引擎「累计平均耗时」差分成每帧样本，纳入 p95/抖动窗口。"""
+        if not st:
+            return
+        groups = (
+            ("frames", ("rga_ms", "wait_free_ms")),
+            ("inferred", ("setio_ms", "run_ms", "get_ms", "post_ms")),
+        )
+        for cnt_key, names in groups:
+            cnt = int(st.get(cnt_key) or 0)
+            vals = {}
+            for name in names:
+                avg = float(st.get(name) or 0.0)
+                prev = self._cpp_prev.get(name)
+                self._cpp_prev[name] = (cnt, avg)
+                if prev is not None and cnt > prev[0]:
+                    dc = cnt - prev[0]
+                    if 1 <= dc <= 20:
+                        d = (cnt * avg - prev[0] * prev[1]) / dc
+                        if 0.0 <= d <= 5000.0:
+                            vals[name] = d
+                            self._push_win(name, d)
+            if cnt_key == "inferred" and all(
+                    k in vals for k in ("setio_ms", "run_ms", "get_ms")):
+                self._push_win("infer_ms",
+                               vals["setio_ms"] + vals["run_ms"] + vals["get_ms"])
+
+    def _win_stat(self, key: str):
+        """滑动窗口的均值 / p95 / 抖动(标准差)，无样本返回 None。"""
+        dq = self._timing_win.get(key)
+        if not dq:
+            return None
+        vs = list(dq)
+        mean = sum(vs) / len(vs)
+        sv = sorted(vs)
+        p95 = sv[min(len(sv) - 1, int(len(sv) * 0.95))]
+        std = statistics.pstdev(vs) if len(vs) > 1 else 0.0
+        return round(mean, 2), round(p95, 2), round(std, 2)
 
     def _mark_feed(self, pts_ms: int) -> None:
         """记录送入原生解码的显示时刻，用于算「送检→取到检测结果」的实际延迟。"""
@@ -670,8 +723,23 @@ class RelayPipeline(threading.Thread):
             "stream": "detect" if self._dual_active else "main",
         }
 
+    @staticmethod
+    def _stat_fields(ws) -> dict:
+        if ws is None:
+            return {"ms": None, "p95": None, "jitter": None}
+        mean, p95, jit = ws
+        return {"ms": mean, "p95": p95, "jitter": jit}
+
+    def _stat_or_fallback(self, key: str, fallback=None) -> dict:
+        ws = self._win_stat(key)
+        if ws is not None:
+            return self._stat_fields(ws)
+        if fallback is not None and float(fallback) > 0:
+            return {"ms": round(float(fallback), 2), "p95": None, "jitter": None}
+        return {"ms": None, "p95": None, "jitter": None}
+
     def timing_info(self) -> dict:
-        """整条检测链路的各段耗时（从上到下：解码→缩放→推理→后处理→跟踪→推送）。"""
+        """整条检测链路的各段耗时（含滑动窗口 p95 / 抖动）。"""
         fast = {}
         if self._fast is not None:
             try:
@@ -679,37 +747,54 @@ class RelayPipeline(threading.Thread):
             except Exception:
                 fast = {}
         t = self._timing
-
-        def _v(key: str):
-            x = float(t.get(key) or 0.0)
-            return round(x, 2) if x > 0 else None
-
         stages = []
-        infer = None
         if fast.get("inferred"):
-            rga = float(fast.get("rga_ms") or 0.0)
-            infer = (float(fast.get("setio_ms") or 0.0) + float(fast.get("run_ms") or 0.0)
-                     + float(fast.get("get_ms") or 0.0))
-            post = float(fast.get("post_ms") or 0.0)
-            engine = float(t.get("engine_ms") or 0.0)
-            # 送检→取到结果 的实测延迟包含解码排队+各 C++ 段；减去已知段得到解码/排队
-            dec = max(0.0, engine - (rga + infer + post)) if engine > 0 else 0.0
-            stages.append({"from": "码流送检", "to": "解码出帧",
-                           "ms": round(dec, 2) if engine > 0 else None,
-                           "note": "含解码与排队"})
-            stages.append({"from": "解码出帧", "to": "RGA 缩放", "ms": round(rga, 2)})
-            stages.append({"from": "模型输入就绪", "to": "AI 推理完成", "ms": round(infer, 2)})
-            stages.append({"from": "推理输出", "to": "检测框后处理", "ms": round(post, 2)})
+            rga_fb = float(fast.get("rga_ms") or 0.0)
+            infer_fb = (float(fast.get("setio_ms") or 0.0) + float(fast.get("run_ms") or 0.0)
+                        + float(fast.get("get_ms") or 0.0))
+            post_fb = float(fast.get("post_ms") or 0.0)
+            # 送检→解码出帧：引擎实测耗时减去 C++ 已知各段（含解码预读/排队）
+            eng = self._win_stat("engine_ms")
+            rga_s = self._stat_or_fallback("rga_ms", rga_fb)
+            infer_s = self._stat_or_fallback("infer_ms", infer_fb)
+            post_s = self._stat_or_fallback("post_ms", post_fb)
+            if eng is not None:
+                em, ep, ej = eng
+                rv = rga_s["ms"] or rga_fb
+                iv = infer_s["ms"] or infer_fb
+                pv = post_s["ms"] or post_fb
+                dec_s = {
+                    "ms": round(max(0.0, em - (rv + iv + pv)), 2),
+                    "p95": round(max(0.0, ep - (rv + iv + pv)), 2),
+                    "jitter": round(ej, 2),
+                }
+                eng_s = {"ms": round(em, 2), "p95": round(ep, 2), "jitter": round(ej, 2)}
+            else:
+                dec_s = self._stat_or_fallback("engine_ms")
+                eng_s = dec_s
+            stages.append({"from": "码流送检", "to": "解码出帧", "note": "含解码与排队", **dec_s})
+            stages.append({"from": "解码出帧", "to": "RGA 缩放", **rga_s})
+            stages.append({"from": "模型输入就绪", "to": "AI 推理完成", **infer_s})
+            stages.append({"from": "推理输出", "to": "检测框后处理", **post_s})
         else:
             det_ms = float(getattr(self._detector, "last_infer_ms", 0.0) or 0.0)
             stages.append({"from": "检测帧", "to": "AI 推理",
-                           "ms": round(det_ms, 2) if det_ms > 0 else None})
-        py_track = ((t.get("py_prep_ms") or 0.0) + (t.get("py_track_ms") or 0.0)
-                    + (t.get("py_snap_ms") or 0.0))
-        stages.append({"from": "检测框", "to": "跟踪/快照",
-                       "ms": round(py_track, 2) if py_track > 0 else None})
-        stages.append({"from": "跟踪快照", "to": "坐标推送", "ms": _v("py_push_ms")})
-        total = _v("lag_ms")
+                           **self._stat_or_fallback("infer_ms", det_ms)})
+            infer_s = self._stat_or_fallback("infer_ms", det_ms)
+            eng_s = infer_s
+        # 检测框→跟踪/快照：优先用整段实测样本，旧样本缺失时退回分段和
+        track_s = self._win_stat("py_track_snap_ms")
+        if track_s is None:
+            py_track = (t.get("py_prep_ms") or 0.0) + (t.get("py_track_ms") or 0.0) \
+                + (t.get("py_snap_ms") or 0.0)
+            stages.append({"from": "检测框", "to": "跟踪/快照",
+                           **self._stat_or_fallback("py_track_snap_ms", py_track)})
+        else:
+            stages.append({"from": "检测框", "to": "跟踪/快照", **self._stat_fields(track_s)})
+        stages.append({"from": "跟踪快照", "to": "坐标推送",
+                       **self._stat_or_fallback("py_push_ms")})
+        total_s = self._stat_or_fallback("lag_ms")
+        total = total_s["ms"]
         stream_lag = None
         if self._stream_ts > 0 and self._last_detect_ts > 0:
             stream_lag = round(max(0.0, self._stream_ts - self._last_detect_ts) * 1000.0, 1)
@@ -718,8 +803,11 @@ class RelayPipeline(threading.Thread):
             "mode": "native" if fast.get("inferred") else "py",
             "stages": stages,
             "total_ms": total,
-            "engine_ms": _v("engine_ms"),
-            "infer_ms": round(infer, 2) if infer is not None else None,
+            "total_p95": total_s["p95"],
+            "total_jitter": total_s["jitter"],
+            "engine_ms": (eng_s or {}).get("ms"),
+            "engine_p95": (eng_s or {}).get("p95"),
+            "infer_ms": (infer_s or {}).get("ms"),
             "stream_lag_ms": stream_lag,
         }
 
@@ -2219,6 +2307,7 @@ class RelayPipeline(threading.Thread):
                 if fast is not None:
                     # C++ 后处理已经完成阈值粗筛/反量化/NMS，这里只做项目级过滤与弱检出归类
                     st = fast.stats()
+                    self._sample_cpp_stats(st)
                     cost_ms = float(st.get("run_ms") or 0.0) + float(st.get("post_ms") or 0.0)
                     preds = [(int(b.cls_id), float(b.score), (b.x1, b.y1, b.x2, b.y2))
                              for b in boxes]
@@ -2296,6 +2385,7 @@ class RelayPipeline(threading.Thread):
                 state.update_frame(None, None, targets, fps, self._src_w, self._src_h, ts=ts)
                 _timer_detect.add("快照推送", time.perf_counter() - t0)
                 self._ema_timing("py_snap_ms", (time.perf_counter() - t0) * 1000.0)
+                self._ema_timing("py_track_snap_ms", (time.perf_counter() - t_prep) * 1000.0)
                 state.set_status(fps=round(fps, 1), detect_fps=round(fps, 1),
                                  elapsed=round(now - self._start_ts, 1))
                 self._stat_det_loops += 1

@@ -216,16 +216,20 @@ button.ghost:disabled { opacity: 0.35; cursor: not-allowed; }
 .flow-ms.slow { color: var(--amber); }
 .flow-bar { height: 3px; border-radius: 2px; background: #182430; overflow: hidden; }
 .flow-bar i { display: block; height: 100%; min-width: 2px; background: linear-gradient(90deg, #1d9b74, var(--accent)); border-radius: 2px; }
+.flow-sub { font-size: 9.5px; color: #6b7d8f; font-family: var(--mono); }
+.flow-sub b { font-weight: 500; color: #93a7b9; }
 .flow-note { font-size: 9.5px; color: #5c6c7c; margin-top: -1px; }
 .flow-total {
-  display: flex; justify-content: space-between; align-items: center;
+  display: flex; flex-direction: column; gap: 2px;
   margin-top: 6px; padding: 7px 9px;
   border-radius: 8px;
   background: rgba(0, 214, 143, 0.08);
   border: 1px solid rgba(0, 214, 143, 0.25);
   font-size: 11px; color: var(--muted);
 }
+.flow-total-main { display: flex; justify-content: space-between; align-items: center; }
 .flow-total b { font-family: var(--mono); font-size: 14px; color: var(--accent); }
+.flow-total .flow-sub b { font-size: 9.5px; color: #b9c8d6; }
 .flow-empty { font-size: 11px; color: var(--muted); padding: 4px 0; }
 .stat.clickable {
   cursor: pointer;
