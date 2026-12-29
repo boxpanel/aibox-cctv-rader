@@ -100,6 +100,14 @@ class RockchipFastDetBackend(IDetectorBackend):
         res = self._engine.wait(int(timeout_ms))
         if res is None:
             return None
+        # 结果队列可能积压（Python 检测循环比推理慢时）：丢掉队列里的旧帧，
+        # 只处理最新一帧。逐帧消费旧结果会让检测内容时间越来越落后画面，
+        # 外推上限也追不回来，表现为框整体偏移/滞后。
+        while True:
+            nxt = self._engine.wait(0)
+            if nxt is None:
+                break
+            res = nxt
         pts_ms, boxes = res
         out = []
         for cid, score, x1, y1, x2, y2 in boxes:

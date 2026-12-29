@@ -683,6 +683,9 @@ class RelayPipeline(threading.Thread):
                        "ms": round(py_track, 2) if py_track > 0 else None})
         stages.append({"from": "跟踪快照", "to": "坐标推送", "ms": _v("py_push_ms")})
         total = _v("lag_ms")
+        stream_lag = None
+        if self._stream_ts > 0 and self._last_detect_ts > 0:
+            stream_lag = round(max(0.0, self._stream_ts - self._last_detect_ts) * 1000.0, 1)
         return {
             "available": bool(total is not None or fast.get("inferred")),
             "mode": "native" if fast.get("inferred") else "py",
@@ -690,6 +693,7 @@ class RelayPipeline(threading.Thread):
             "total_ms": total,
             "engine_ms": _v("engine_ms"),
             "infer_ms": round(infer, 2) if infer is not None else None,
+            "stream_lag_ms": stream_lag,
         }
 
     def _fast_snapshot(self, wait_ms: int = 40, min_ts: float = 0.0):
