@@ -340,6 +340,9 @@ class RelayPipeline(threading.Thread):
         self._prev_push_ts = 0.0
         # 解复用线程刚发出的包时间戳：检测结果要外推到这里，前端才不用再补一大段
         self._stream_ts = 0.0
+        # 最近一次推送坐标的墙钟时刻：检测线程每帧都会推，解复用线程的定期推送
+        # 在检测正常时不再重复执行，避免 12Hz 的全轨迹快照额外抢 GIL
+        self._last_push_at = 0.0
         # PTS → 挂钟时间轴的换算基准 (pts_base_sec, t_base)。B 帧流按 PTS 给帧
         # 打显示时间戳，解复用线程写、解码线程读，见 _relay_loop / _decode_loop。
         self._pts_origin: tuple[float, float] | None = None
@@ -1000,7 +1003,9 @@ class RelayPipeline(threading.Thread):
             near = getattr(eng, "get_snapshot_near", None)
             if near is not None:
                 want_ms = int(round(float(min_ts) * 1000.0)) if min_ts > 0 else -1
-                snap = near(want_ms, 120 if min_ts > 0 else 0)
+                # OCR 任务在队列里可能晚几百毫秒才裁图，容差放宽到缓存窗口量级，
+                # 尽量取回检测同一时刻的画面，而不是被迫用未来帧
+                snap = near(want_ms, 1000 if min_ts > 0 else 0)
                 if snap is not None:
                     data, pts = snap
                     snap_ts = float(pts) / 1000.0
@@ -1876,7 +1881,7 @@ class RelayPipeline(threading.Thread):
                 self._stat_demux += 1
                 # 外推推送不需要每包都算（60 次/秒的 Python 快照在板端白占 CPU），
                 # 约 12 次/秒；检测完成时还会再推一次
-                if self._stat_demux % 5 == 0:
+                if self._stat_demux % 5 == 0 and time.time() - self._last_push_at > 0.06:
                     self.predict_and_push()
 
                 next_at += budget
@@ -2673,6 +2678,7 @@ class RelayPipeline(threading.Thread):
                     at.record_push(len(targets), n_ghost, push_lag_ms)
             except Exception:
                 pass
+            self._last_push_at = time.time()
         except Exception as exc:
             log.debug("外推推送失败: %s", exc)
 

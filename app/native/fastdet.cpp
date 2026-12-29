@@ -891,11 +891,13 @@ public:
         snap_req.store(false);
         snap_ready = false;
 
-        // 解码帧环形缓存：按 128MB 预算分配，1080p 约 40 帧（0.66s），4K 约 10 帧
+        // 解码帧环形缓存：按 256MB 预算分配，1080p 约 80 帧（1.3s），4K 约 20 帧。
+        // OCR 队列排到后面的任务可能晚几百毫秒才裁图，缓存窗口要盖住这段延迟，
+        // 才能仍取回检测那一刻的画面（板端内存余量充足，用内存换内存对齐精度）。
         {
             size_t frame_bytes = (size_t)cfg.src_w * (size_t)cfg.src_h * 3 / 2;
-            const size_t budget = (size_t)128 * 1024 * 1024;
-            ring_slots = (int)std::max<size_t>(4, std::min<size_t>(40, budget / std::max<size_t>(frame_bytes, 1)));
+            const size_t budget = (size_t)256 * 1024 * 1024;
+            ring_slots = (int)std::max<size_t>(4, std::min<size_t>(80, budget / std::max<size_t>(frame_bytes, 1)));
             ring_mem.assign((size_t)ring_slots, nullptr);
             ring_pts.assign((size_t)ring_slots, 0);
             for (int i = 0; i < ring_slots; i++) {

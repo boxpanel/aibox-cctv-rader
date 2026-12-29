@@ -57,6 +57,15 @@ try:
 except Exception:
     pass
 
+# 密集车流下每秒生成大量目标快照/字典对象，默认 GC 阈值（700/10/10）几秒就触发一次
+# 全代回收，板端单次停顿可达 20~50ms（表现为「跟踪/快照」耗时的 p95 抖动尖峰）。
+# 板端内存余量充足，放宽阈值用少量内存换更少的回收停顿；仍保留分代回收避免循环引用累积。
+try:
+    import gc
+    gc.set_threshold(12000, 40, 40)
+except Exception:
+    pass
+
 BASE_DIR = Path(__file__).resolve().parent.parent
 UPLOAD_DIR = BASE_DIR / "uploads"
 UPLOAD_DIR.mkdir(exist_ok=True)
