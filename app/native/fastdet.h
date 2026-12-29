@@ -87,6 +87,12 @@ int fastdet_request_snapshot(void* h);
 int fastdet_get_snapshot(void* h, uint8_t* dst, int capacity,
                          int* out_w, int* out_h, int64_t* out_pts_ms);
 
+/* 从帧环形缓存取最接近 want_pts_ms 的一帧（want_pts_ms<0 取最新帧），
+ * 距离超过 max_dist_ms 返回 0；一般无需先 request_snapshot。 */
+int fastdet_get_snapshot_near(void* h, int64_t want_pts_ms, int64_t max_dist_ms,
+                              uint8_t* dst, int capacity,
+                              int* out_w, int* out_h, int64_t* out_pts_ms);
+
 #ifdef __cplusplus
 }
 #endif

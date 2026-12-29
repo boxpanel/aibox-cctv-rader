@@ -728,6 +728,15 @@ public:
     int64_t snap_pts = 0;
     std::vector<uint8_t> model_buf;
 
+    // 解码帧内存环形缓存（NV12，约 128MB 预算）：每帧 RGA 顺带拷一份，OCR 按检测帧
+    // 时间戳取最接近的一帧裁图（不再只能等未来帧+按速度外推），运动估计取最新帧也
+    // 不用等按需快照。板端内存充足，用内存换掉等待与位置外推误差。
+    std::vector<rknn_tensor_mem*> ring_mem;
+    std::vector<int64_t> ring_pts;
+    int ring_slots = 0;
+    int ring_head = 0;
+    std::mutex ring_mu;
+
     int inW = 0, inH = 0, outC = 0, outN = 0;
     int rga_sx = 0, rga_sy = 0, rga_sw = 0, rga_sh = 0;
     int rga_dx = 0, rga_dy = 0, rga_dw = 0, rga_dh = 0;
@@ -882,6 +891,23 @@ public:
         snap_req.store(false);
         snap_ready = false;
 
+        // 解码帧环形缓存：按 128MB 预算分配，1080p 约 40 帧（0.66s），4K 约 10 帧
+        {
+            size_t frame_bytes = (size_t)cfg.src_w * (size_t)cfg.src_h * 3 / 2;
+            const size_t budget = (size_t)128 * 1024 * 1024;
+            ring_slots = (int)std::max<size_t>(4, std::min<size_t>(40, budget / std::max<size_t>(frame_bytes, 1)));
+            ring_mem.assign((size_t)ring_slots, nullptr);
+            ring_pts.assign((size_t)ring_slots, 0);
+            for (int i = 0; i < ring_slots; i++) {
+                ring_mem[i] = rknn_create_mem(cores[0]->ctx, (uint32_t)frame_bytes);
+                if (ring_mem[i] == nullptr) {
+                    err = "rknn_create_mem(帧环形缓存) 失败";
+                    return false;
+                }
+            }
+            ring_head = 0;
+        }
+
         if (!mpp.init(err)) return false;
 
         stopping = false;
@@ -1022,7 +1048,6 @@ public:
                                     rga_sx, rga_sy, rga_sw, rga_sh,
                                     cores[ci]->in_mem[bank]->fd, inW, inH,
                                     rga_dx, rga_dy, rga_dw, rga_dh);
-            double t_rga1 = now_ms();
             if (!ok) a_rgafail.fetch_add(1, std::memory_order_relaxed);
             if (ok && snap_req.exchange(false)) {
                 std::lock_guard<std::mutex> lk(snap_mu);
@@ -1031,11 +1056,24 @@ public:
                     snap_ready = true;
                 }
             }
+            // 顺带把当前解码帧存入内存环形缓存（RGA 拷贝约 1ms）：之后 OCR 可按检测
+            // 时间戳直接取回同一帧，运动估计也能立即拿到最新帧
+            if (ok && ring_slots > 0) {
+                std::lock_guard<std::mutex> rlk(ring_mu);
+                int slot = ring_head;
+                if (ring_mem[slot] &&
+                    rga_copy_nv12(fd, fw, fh, hs, vs,
+                                  ring_mem[slot]->fd, cfg.src_w, cfg.src_h)) {
+                    ring_pts[slot] = pts;
+                    ring_head = (slot + 1) % ring_slots;
+                }
+            }
+            double t_rga2 = now_ms();
             mpp_frame_deinit(&frame);
             {
                 std::lock_guard<std::mutex> lk(smu);
                 st_frames++;
-                t_rga += t_rga1 - t_rga0;
+                t_rga += t_rga2 - t_rga0;
                 t_waitfree += r0 - w0;
             }
             {
@@ -1169,6 +1207,40 @@ public:
         return 1;
     }
 
+    int get_snapshot_near(int64_t want_pts, int64_t max_dist_ms, uint8_t* dst,
+                          size_t cap, int* out_w, int* out_h, int64_t* out_pts) {
+        if (cores.empty() || ring_slots <= 0) return 0;
+        std::lock_guard<std::mutex> lk(ring_mu);
+        int slot = -1;
+        int64_t best = 0;
+        if (want_pts < 0) {
+            // 取最新一帧
+            for (int k = 1; k <= ring_slots; k++) {
+                int i = (ring_head + ring_slots - k) % ring_slots;
+                if (ring_pts[i] > 0) { slot = i; best = ring_pts[i]; break; }
+            }
+        } else {
+            int64_t limit = max_dist_ms > 0 ? max_dist_ms : 120;
+            int64_t best_dist = limit + 1;
+            for (int i = 0; i < ring_slots; i++) {
+                if (ring_pts[i] <= 0) continue;
+                int64_t d = ring_pts[i] >= want_pts ? ring_pts[i] - want_pts
+                                                    : want_pts - ring_pts[i];
+                if (d < best_dist) { best_dist = d; slot = i; best = ring_pts[i]; }
+            }
+        }
+        if (slot < 0) return 0;
+        int w = cfg.src_w, hh = cfg.src_h;
+        int need = w * hh * 3 / 2;
+        if (out_w) *out_w = w;
+        if (out_h) *out_h = hh;
+        if (out_pts) *out_pts = best;
+        if (!dst || cap < (size_t)need) return -1;
+        rknn_mem_sync(cores[0]->ctx, ring_mem[slot], RKNN_MEMORY_SYNC_FROM_DEVICE);
+        memcpy(dst, ring_mem[slot]->virt_addr, (size_t)need);
+        return 1;
+    }
+
     void stop() override {
         {
             std::lock_guard<std::mutex> lk(mu);
@@ -1191,6 +1263,14 @@ public:
             }
             snap_mem = nullptr;
         }
+        for (auto* m : ring_mem) {
+            if (m && !cores.empty() && cores[0]->ctx) {
+                rknn_destroy_mem(cores[0]->ctx, m);
+            }
+        }
+        ring_mem.clear();
+        ring_pts.clear();
+        ring_slots = 0;
         for (auto& cp : cores) {
             if (!cp) continue;
             for (int b = 0; b < 2; b++) {
@@ -1306,6 +1386,15 @@ int fastdet_get_snapshot(void* h, uint8_t* dst, int capacity,
     if (!h) return 0;
     return ((RockchipNpuBackend*)h)->get_snapshot(dst, (size_t)std::max(0, capacity),
                                                   out_w, out_h, out_pts_ms);
+}
+
+int fastdet_get_snapshot_near(void* h, int64_t want_pts_ms, int64_t max_dist_ms,
+                              uint8_t* dst, int capacity,
+                              int* out_w, int* out_h, int64_t* out_pts_ms) {
+    if (!h) return 0;
+    return ((RockchipNpuBackend*)h)->get_snapshot_near(
+        want_pts_ms, max_dist_ms, dst, (size_t)std::max(0, capacity),
+        out_w, out_h, out_pts_ms);
 }
 
 }  // extern "C"

@@ -485,7 +485,8 @@ def status():
                     k: round(float(v), 2)
                     for k, v in (getattr(p, "_timing", {}) or {}).items()
                     if k in ("py_prep_ms", "trk_upd_ms", "radar_ms", "ocrq_ms",
-                             "py_track_ms", "py_snap_ms", "py_push_ms", "lag_ms")
+                             "ocr_dt_ms", "py_track_ms", "py_snap_ms", "py_push_ms",
+                             "lag_ms")
                 },
                 "far_err": getattr(p, "_stat_far_err", 0),
                 "far_err_msg": getattr(p, "_stat_far_err_msg", ""),

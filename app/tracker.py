@@ -315,8 +315,20 @@ class Track:
         self._last_innov = None
         # 自动校准用：上一次输出中心与滤波速度，计算逐帧输出残差（抖动）
         self._q_prev = None
+        # 预测框缓存 (ts, bbox)：同帧多处查询复用，更新检测/参数时置空
+        self._pred_cache = None
 
     def predict_bbox(self, ts: float) -> list[float]:
+        # 同一时刻的预测框在跟踪匹配/查重/快照/外推推送里会被反复问多次（密集车流
+        # 下每帧上百次）。缓存最近一次结果，把重复的 KF 外推 + 光流查询/相机补偿省掉。
+        c = self._pred_cache
+        if c is not None and c[0] == ts:
+            return c[1]
+        res = self._predict_bbox(ts)
+        self._pred_cache = (ts, res)
+        return res
+
+    def _predict_bbox(self, ts: float) -> list[float]:
         dt = ts - self._kf_t
         if dt <= 1e-6:
             return self.bbox
@@ -383,6 +395,7 @@ class Track:
         返回 False 表示本次检测被门控判为离群/串号框，未更新滤波（调用方
         不能拿它续命轨迹，否则轨迹会被错误检测一路拖着走）。
         """
+        self._pred_cache = None
         nw = max(float(det_bbox[2]), 1.0)
         nh = max(float(det_bbox[3]), 1.0)
         nx = float(det_bbox[0]) + nw * 0.5
@@ -637,6 +650,7 @@ class Tracker:
                 for axis in (t._kf_cx, t._kf_cy):
                     axis.q = KF_Q_POS
                     axis.r = rpos
+                t._pred_cache = None
             except Exception:
                 continue
 
@@ -648,6 +662,25 @@ class Tracker:
             "hide_n": self._q_hide_n, "new_n": self._q_new_n,
             "veh_n": self._q_veh_n,
         }
+
+    def prefetch_flow(self, ts: float) -> None:
+        """把当前活动/近期轨迹到 ts 的光流速度一次性批量算好并缓存。
+
+        密集车流下外推推送每帧要问几十条轨迹，逐条做 LK 会重建图像金字塔，
+        批量一次算完（结果存内存缓存），后续 predict_bbox 直接命中。
+        """
+        m = self.motion
+        if not FLOW_ENABLED or m is None:
+            return
+        items = []
+        for t in self.tracks.values():
+            if t.cls not in VEHICLE_CLASSES:
+                continue
+            if not t.active and ts - t.detect_ts > 2.0:
+                continue
+            items.append((t.bbox, t.detect_ts))
+        if items:
+            m.prefetch(items, ts)
 
     def _collect_quality(self, track, ts: float) -> None:
         """记录一次检测更新的质量样本（滞后 / 输出抖动），开销按每条轨迹 O(1)。"""
@@ -773,6 +806,12 @@ class Tracker:
         for _t in self.tracks.values():
             _t._motion = motion
             _t._cam_now = cam_now
+        # 匹配阶段每条轨迹都会按 ts 预测位置；先把光流批量算好，避免逐条重建金字塔
+        if FLOW_ENABLED and motion is not None:
+            try:
+                self.prefetch_flow(ts)
+            except Exception:
+                pass
         if self._last_ts > 0:
             fdt = ts - self._last_ts
             if 0.0 < fdt < 0.5:

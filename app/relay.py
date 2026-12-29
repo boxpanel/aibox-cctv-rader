@@ -995,6 +995,22 @@ class RelayPipeline(threading.Thread):
         if eng is None or av is None:
             return None, None
         try:
+            # 优先从原生引擎的解码帧内存环形缓存取最接近目标时刻的帧：不用等下一帧
+            # RGA 快照，OCR 也能拿到与检测同一时刻的画面（车辆框不外推，车牌更贴）
+            near = getattr(eng, "get_snapshot_near", None)
+            if near is not None:
+                want_ms = int(round(float(min_ts) * 1000.0)) if min_ts > 0 else -1
+                snap = near(want_ms, 120 if min_ts > 0 else 0)
+                if snap is not None:
+                    data, pts = snap
+                    snap_ts = float(pts) / 1000.0
+                    if min_ts <= 0 or snap_ts >= min_ts - 0.15:
+                        w, h = self._fast_w, self._fast_h
+                        nv12 = np.frombuffer(data, dtype=np.uint8).reshape(h * 3 // 2, w)
+                        return av.VideoFrame.from_ndarray(nv12, format="nv12"), snap_ts
+        except Exception:
+            pass
+        try:
             deadline = time.time() + max(0, int(wait_ms)) / 1000.0
             with self._snap_lock:
                 while not self.stop_event.is_set():
@@ -1031,6 +1047,20 @@ class RelayPipeline(threading.Thread):
             w, h = int(self._fast_w or 0), int(self._fast_h or 0)
             if w <= 0 or h <= 0:
                 return None, 0.0
+            # 优先从解码帧环形缓存直接取最新帧，立即返回，不和 OCR 抢按需快照
+            try:
+                near = getattr(eng, "get_snapshot_near", None)
+                snap = near(-1, 0) if near is not None else None
+                if snap is not None:
+                    data, pts = snap
+                    if len(data) >= w * h:
+                        # NV12 的 Y 平面就是完整灰度图，直接切片缩放，省去色彩转换
+                        y = np.frombuffer(data, dtype=np.uint8, count=w * h).reshape(h, w)
+                        small = cv2.resize(y, (MOTION_W, MOTION_H),
+                                           interpolation=cv2.INTER_AREA)
+                        return small, float(pts) / 1000.0
+            except Exception:
+                pass
             deadline = time.time() + 0.04
             try:
                 with self._snap_lock:
@@ -2622,6 +2652,11 @@ class RelayPipeline(threading.Thread):
         # 会留下一个飞出去的幽灵框。正常检测周期下这个上限够覆盖整段滞后。
         target = min(target, last + PUSH_EXTRAP_MAX_SEC)
         try:
+            # 活动轨迹外推前先批量算光流（一次 LK 喂全部目标），避免推送线程逐条重建金字塔
+            try:
+                tracker.prefetch_flow(target)
+            except Exception:
+                pass
             targets = Pipeline._snapshot(tracker, target, active_only=True,
                                          max_extrap=PUSH_EXTRAP_MAX_SEC)
             # 断档目标不下发：框要么被外推停在错误位置，要么恢复检测时瞬移回来
@@ -2716,7 +2751,12 @@ class RelayPipeline(threading.Thread):
                         snap_ts2 = shared_fast["snap_ts"]
                         dt = 0.0
                         if snap_ts2 and det_ts > 0:
-                            dt = max(0.0, min(0.3, float(snap_ts2) - det_ts))
+                            _raw_dt = float(snap_ts2) - det_ts
+                            dt = max(0.0, min(0.3, _raw_dt))
+                            try:
+                                self._ema_timing("ocr_dt_ms", abs(_raw_dt) * 1000.0)
+                            except Exception:
+                                pass
                         bb = [ref_bbox[0] + vel[0] * dt, ref_bbox[1] + vel[1] * dt,
                               ref_bbox[2], ref_bbox[3]]
                         hint = None

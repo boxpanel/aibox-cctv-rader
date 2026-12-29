@@ -158,6 +158,26 @@ public:
         return out;
     }
 
+    py::object get_snapshot_near(int64_t want_pts_ms, int64_t max_dist_ms) {
+        if (!handle_) return py::none();
+        int need = src_w_ * src_h_ * 3 / 2;
+        std::vector<uint8_t> buf((size_t)need);
+        int w = 0, h = 0;
+        int64_t pts = 0;
+        int rc;
+        {
+            py::gil_scoped_release rel;
+            rc = fastdet_get_snapshot_near(handle_, want_pts_ms, max_dist_ms,
+                                           buf.data(), need, &w, &h, &pts);
+        }
+        if (rc != 1) return py::none();
+        py::bytes data((const char*)buf.data(), buf.size());
+        py::tuple out(2);
+        out[0] = data;
+        out[1] = pts;
+        return out;
+    }
+
     const std::string& profile() const { return profile_; }
     void stop() {
         if (handle_) {
@@ -195,6 +215,8 @@ PYBIND11_MODULE(rk_fast_det, m) {
         .def("stats", &DetectorBackend::stats)
         .def("request_snapshot", &DetectorBackend::request_snapshot)
         .def("get_snapshot", &DetectorBackend::get_snapshot)
+        .def("get_snapshot_near", &DetectorBackend::get_snapshot_near,
+             py::arg("want_pts_ms"), py::arg("max_dist_ms") = 120)
         .def("stop", &DetectorBackend::stop)
         .def("close", &DetectorBackend::close)
         .def_property_readonly("profile", &DetectorBackend::profile);

@@ -131,6 +131,12 @@ class RockchipFastDetBackend(IDetectorBackend):
     def get_snapshot(self):
         return self._engine.get_snapshot()
 
+    def get_snapshot_near(self, want_pts_ms: int, max_dist_ms: int = 120):
+        fn = getattr(self._engine, "get_snapshot_near", None)
+        if fn is None:
+            return None
+        return fn(int(want_pts_ms), int(max_dist_ms))
+
     def close(self) -> None:
         try:
             self._engine.close()

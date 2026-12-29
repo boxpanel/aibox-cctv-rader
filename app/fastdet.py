@@ -159,6 +159,14 @@ def _load_lib():
             ctypes.POINTER(ctypes.c_int64),
         ]
         lib.fastdet_get_snapshot.restype = ctypes.c_int
+        if hasattr(lib, "fastdet_get_snapshot_near"):
+            lib.fastdet_get_snapshot_near.argtypes = [
+                ctypes.c_void_p, ctypes.c_int64, ctypes.c_int64,
+                ctypes.POINTER(ctypes.c_uint8), ctypes.c_int,
+                ctypes.POINTER(ctypes.c_int), ctypes.POINTER(ctypes.c_int),
+                ctypes.POINTER(ctypes.c_int64),
+            ]
+            lib.fastdet_get_snapshot_near.restype = ctypes.c_int
         _LIB = lib
         return lib
 
@@ -266,6 +274,31 @@ class FastDet:
         pts = ctypes.c_int64(0)
         rc = self._lib.fastdet_get_snapshot(h, buf, need, ctypes.byref(w),
                                             ctypes.byref(hh), ctypes.byref(pts))
+        if rc != 1:
+            return None
+        return bytes(buf), int(pts.value)
+
+    def get_snapshot_near(self, want_pts_ms: int, max_dist_ms: int = 120):
+        """从解码帧内存环形缓存取最接近 want_pts_ms 的一帧（want_pts_ms<0 取最新）。"""
+        if self._py is not None:
+            fn = getattr(self._py, "get_snapshot_near", None)
+            if fn is None:
+                return None
+            res = fn(int(want_pts_ms), int(max_dist_ms))
+            if res is None:
+                return None
+            return bytes(res[0]), int(res[1])
+        h = self._handle
+        if not h or not hasattr(self._lib, "fastdet_get_snapshot_near"):
+            return None
+        need = self.src_w * self.src_h * 3 // 2
+        buf = (ctypes.c_uint8 * need)()
+        w = ctypes.c_int(0)
+        hh = ctypes.c_int(0)
+        pts = ctypes.c_int64(0)
+        rc = self._lib.fastdet_get_snapshot_near(
+            h, int(want_pts_ms), int(max_dist_ms), buf, need,
+            ctypes.byref(w), ctypes.byref(hh), ctypes.byref(pts))
         if rc != 1:
             return None
         return bytes(buf), int(pts.value)
