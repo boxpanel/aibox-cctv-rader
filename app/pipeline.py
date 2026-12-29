@@ -40,6 +40,7 @@ IMAGE_EXT = {".jpg", ".jpeg", ".png", ".bmp", ".webp"}
 
 PLATE_GOOD_CONF = 0.6  # 合法车牌达到该置信度后不再重复识别
 PLATE_UPLOAD_CONF = 0.9  # 识别置信度低于该值的车牌结果作为难例上传云端
+PLATE_VOTES_MAX = 7  # 每条轨迹保留的最近合法读牌次数，用于多帧投票
 
 _detector: Detector | None = None
 _detector_lock = threading.Lock()
@@ -160,9 +161,10 @@ def _set_plate_bbox(track, bbox, ref_bbox=None, quad=None, rel_info=None) -> Non
         # 黄框不会一次跳半个车身，也不会因为限幅卡在旧位置
         track.plate_rel_target = rel
         track.plate_quad_rel_target = quad_rel
-    # 记下定位时车辆框宽度：车身框缩放超过阈值后车辆视角已变，
+    # 记下定位时车辆框尺寸：车身框缩放/宽高比变化超过阈值后车辆视角已变，
     # 归一化位置不再准确，需要重新定位（见 tracker.plate_stale）
     track.plate_ref_w = float(vw)
+    track.plate_ref_h = float(vh)
     # 立即按当前车辆框投影，避免结果落地瞬间还在旧位置
     project_plate(track)
 
@@ -233,18 +235,43 @@ def apply_plate_result(track, result, ref_bbox=None) -> None:
         return
     conf = float(result.get("conf") or 0.0)
     valid = bool(result.get("valid"))
+    norm = "".join(str(text).split()).upper()
     old_valid = bool(track.plate_valid)
     old_conf = float(track.plate_conf or 0.0)
-    better = (valid and not old_valid) or (
-        valid == old_valid and (track.plate is None or conf > old_conf + 0.02)
-    )
-    if not better:
-        return
-    track.plate = text
-    track.plate_conf = conf
-    track.plate_valid = valid
     jpeg = result.get("image") or b""
-    if jpeg:
+    if not valid:
+        # 非法结果只用于尚未有合法结果时占位，且置信度需更高
+        if old_valid or (track.plate is not None and conf <= old_conf + 0.02):
+            return
+        track.plate = text
+        track.plate_conf = conf
+        track.plate_valid = False
+        if jpeg:
+            track.plate_jpeg = jpeg
+            state.set_plate_image(track.id, jpeg)
+        return
+    # 合法结果做轨迹级多帧投票：最近若干次有效读牌按置信度求和，分高者胜，
+    # 平局取出现次数多者。单帧误读会被后续一致读数票数压下去，避免文字反复跳变。
+    votes = getattr(track, "plate_votes", None)
+    if votes is None:
+        votes = []
+        track.plate_votes = votes
+    votes.append((norm, conf, text))
+    if len(votes) > PLATE_VOTES_MAX:
+        del votes[:-PLATE_VOTES_MAX]
+    agg: dict = {}
+    for v_norm, v_conf, v_raw in votes:
+        s, cnt, raw = agg.get(v_norm, (0.0, 0, v_raw))
+        agg[v_norm] = (s + v_conf, cnt + 1, v_raw)
+    best_norm, (_score, _cnt, best_raw) = max(
+        agg.items(), key=lambda kv: (kv[1][0], kv[1][1]))
+    best_conf = max(v_conf for v_norm, v_conf, _ in votes if v_norm == best_norm)
+    if track.plate_valid and track.plate == best_raw and best_conf <= old_conf + 0.02:
+        return
+    track.plate = best_raw
+    track.plate_conf = best_conf
+    track.plate_valid = True
+    if jpeg and (best_norm == norm or track.plate_jpeg is None):
         track.plate_jpeg = jpeg
         state.set_plate_image(track.id, jpeg)
 
@@ -263,8 +290,15 @@ class PlateWorker(threading.Thread):
         # 不传则沿用原逻辑在当前线程直接上报
         self._sample_sink = sample_sink
 
+    def backlog(self) -> int:
+        """待处理 OCR 任务数（用于背压：队列积压时不再继续收新任务，避免堆过期裁图）。"""
+        try:
+            return int(self._queue.qsize())
+        except Exception:
+            return 0
+
     def submit(self, track, crop, offset, hint=None, coord_scale: float = 1.0,
-               ref_bbox=None) -> None:
+               ref_bbox=None, prepare=None) -> None:
         """提交一帧车辆裁图给 OCR。
 
         coord_scale = 显示坐标 / 裁图帧坐标（检测帧来自低分辨率流时 > 1）：
@@ -302,7 +336,8 @@ class PlateWorker(threading.Thread):
             else:
                 hint_crop = [float(v) / scale for v in hint]
         try:
-            self._queue.put_nowait((track, crop, offset, hint_crop, ref_bbox, hint_rel, scale))
+            self._queue.put_nowait(
+                (track, crop, offset, hint_crop, ref_bbox, hint_rel, scale, prepare))
         except queue.Full:
             with self._lock:
                 self._pending.discard(track.id)
@@ -315,7 +350,8 @@ class PlateWorker(threading.Thread):
     def run(self):
         while not self._stop.is_set():
             try:
-                track, crop, offset, hint, ref_bbox, hint_rel, scale = self._queue.get(timeout=0.5)
+                track, crop, offset, hint, ref_bbox, hint_rel, scale, prepare = \
+                    self._queue.get(timeout=0.5)
             except queue.Empty:
                 continue
             try:
@@ -323,6 +359,15 @@ class PlateWorker(threading.Thread):
                 # 文字已经够好但车身框尺寸变了很多（hint=None，车牌位置可能漂移）时，
                 # 仍要做一次重新定位来刷新黄框位置
                 if need_text or hint is None:
+                    # 4K 主码流帧的下载/裁图推迟到 OCR 线程执行（reformat 4K 约 40~50ms），
+                    # 不占用检测线程；裁图失败则跳过本次识别
+                    if prepare is not None and crop is None:
+                        try:
+                            crop, offset = prepare()
+                        except Exception:
+                            crop, offset = None, (0, 0)
+                        if crop is None or getattr(crop, "size", 0) == 0:
+                            continue
                     prev_plate = track.plate
                     t0 = time.perf_counter()
                     result = read_plate_crop(crop, offset, hint=hint)

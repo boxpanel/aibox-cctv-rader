@@ -444,6 +444,13 @@ def status():
                 "det_loops": getattr(p, "_stat_det_loops", 0),
                 "far_err": getattr(p, "_stat_far_err", 0),
                 "far_err_msg": getattr(p, "_stat_far_err_msg", ""),
+                "ocr4k": {
+                    "active": bool(getattr(p, "_ocr4k_active", False)),
+                    "hits": getattr(p, "_ocr4k_hits", 0),
+                    "misses": getattr(p, "_ocr4k_misses", 0),
+                    "decoded": getattr(p, "_ocr4k_decoded", 0),
+                    "dropped": getattr(p, "_ocr4k_dropped", 0),
+                },
                 "fast": p.fast_info() if hasattr(p, "fast_info") else {},
                 "decode_thread": bool(p._decode_thread and p._decode_thread.is_alive()),
                 "detect_thread": bool(p._detect_thread and p._detect_thread.is_alive()),

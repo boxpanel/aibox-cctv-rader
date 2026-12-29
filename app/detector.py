@@ -27,6 +27,30 @@ log = logging.getLogger(__name__)
 
 ROOT = Path(__file__).resolve().parent.parent
 # 检测权重默认路径（云端下发的新权重也写到这里，热替换后继续使用该路径）
+def _meta_input_hw(meta: dict, fallback: int = 640) -> tuple[int, int]:
+    """读取模型输入尺寸 (h, w)，兼容方形 imgsz 与矩形 input/input_h/input_w。"""
+    inp = meta.get("input")
+    if isinstance(inp, (list, tuple)) and len(inp) == 4:
+        try:
+            h, w = int(inp[2]), int(inp[3])
+            if h > 0 and w > 0:
+                return h, w
+        except (TypeError, ValueError):
+            pass
+    im = meta.get("imgsz")
+    if isinstance(im, (list, tuple)) and len(im) == 2:
+        try:
+            return int(im[0]), int(im[1])
+        except (TypeError, ValueError):
+            pass
+    h = int(meta.get("input_h") or 0)
+    w = int(meta.get("input_w") or 0)
+    if h > 0 and w > 0:
+        return h, w
+    v = int(im or fallback)
+    return v, v
+
+
 DET_WEIGHTS = ROOT / "yolo26s.pt"
 # RK3568/RK3588 边缘模型（tools/rknn/export_rk3568.py 导出 ONNX，convert_rk3568.py 转 RKNN）
 RKNN_DIR = ROOT / "models" / "rknn"
@@ -155,6 +179,7 @@ class Detector:
         self.device = "cpu"
         self.half = False
         self.imgsz = 640
+        self.input_hw = (640, 640)  # 边缘模型输入 (h, w)：支持 16:9 矩形输入
         self.device_label = "CPU"
         if self._init_edge():
             try:
@@ -194,7 +219,8 @@ class Detector:
         self._edge_kind = kind
         self._edge_names = names
         self._edge_num_classes = int(meta.get("num_classes") or max(DEFAULT_COCO_CLASSES, len(names)))
-        self.imgsz = int(meta.get("imgsz") or 640)
+        self.input_hw = _meta_input_hw(meta, 640)
+        self.imgsz = max(self.input_hw)
         self.model_path = Path(runner.path)
         self.weight_sha = _file_sha256(self.model_path)[:12]
         self.device = "npu" if kind == "rknn" else "cpu"
@@ -203,8 +229,9 @@ class Detector:
             self.device_label = "NPU · " + (soc.upper() if soc else "RK3568")
         else:
             self.device_label = "ONNX · CPU"
-        log.info("整车检测模型: %s（sha %s，%s，imgsz=%d）",
-                 self.model_path.name, self.weight_sha, self.device_label, self.imgsz)
+        log.info("整车检测模型: %s（sha %s，%s，input=%dx%d）",
+                 self.model_path.name, self.weight_sha, self.device_label,
+                 self.input_hw[1], self.input_hw[0])
         return True
 
     def _warmup_edge(self):
@@ -213,7 +240,7 @@ class Detector:
         预热失败说明该模型在当前 NPU 运行时上跑不起来（如输入布局不对/模型不兼容），
         直接抛错让上层走失败/回滚流程，不要带着坏模型继续初始化。
         """
-        blank = np.zeros((self.imgsz, self.imgsz, 3), dtype=np.uint8)
+        blank = np.zeros((self.input_hw[0], self.input_hw[1], 3), dtype=np.uint8)
         try:
             with self._infer_lock:
                 t0 = time.perf_counter()
@@ -235,11 +262,12 @@ class Detector:
             raise RuntimeError(self.last_error) from exc
 
     def _selftest_runner(self, runner, kind: str, num_classes: int,
-                         names: dict, imgsz: int | None = None) -> tuple[bool, int, dict]:
+                         names: dict, input_hw: tuple[int, int] | None = None
+                         ) -> tuple[bool, int, dict]:
         """用内置参考图验证模型是否真能检出目标（加载成功 ≠ 能检出）。
 
         服务端 INT8 量化可能把输出置信度压成 0：不报错、预热通过，但每帧 0 个框。
-        imgsz 为新模型输入尺寸（热更新时 self.imgsz 尚未切过去，必须用新尺寸自检）。
+        input_hw 为新模型输入尺寸 (h, w)（热更新时 self.input_hw 尚未切过去，必须用新尺寸自检）。
         返回 (是否检出参考图中的目标, 校正后的类别数, 类别名)；参考图缺失时不拦截。
         """
         try:
@@ -247,7 +275,7 @@ class Detector:
             im = cv2.imread(str(SELFTEST_IMAGE))
             if im is None:
                 return True, num_classes, names
-            lb, ratio, pad = letterbox(im, int(imgsz or self.imgsz))
+            lb, ratio, pad = letterbox(im, input_hw or self.input_hw)
             outs = runner.infer(yolo_input(lb, kind))
             if not outs:
                 return False, num_classes, names
@@ -288,13 +316,14 @@ class Detector:
             meta = load_meta(META_PATH)
             names = meta.get("names") or self._edge_names
             num_classes = int(meta.get("num_classes") or self._edge_num_classes)
-            imgsz = int(meta.get("imgsz") or self.imgsz)
-            blank = np.zeros((imgsz, imgsz, 3), dtype=np.uint8)
+            input_hw = _meta_input_hw(meta, self.imgsz)
+            imgsz = max(input_hw)
+            blank = np.zeros((input_hw[0], input_hw[1], 3), dtype=np.uint8)
             out = runner.infer(yolo_input(blank, kind))
             if out:
                 num_classes, names = _resolve_head_meta(out[0], num_classes, names)
             hit, num_classes, names = self._selftest_runner(
-                runner, kind, num_classes, names, imgsz=imgsz)
+                runner, kind, num_classes, names, input_hw=input_hw)
             if not hit:
                 log.warning("ONNX 检测模型自检也未通过，放弃回退")
                 try:
@@ -308,6 +337,7 @@ class Detector:
             self._edge_names = names
             self._edge_num_classes = num_classes
             self.imgsz = imgsz
+            self.input_hw = input_hw
             self.model_path = ONNX_WEIGHTS
             self.weight_sha = _file_sha256(ONNX_WEIGHTS)[:12]
             self.device = "cpu"
@@ -347,6 +377,7 @@ class Detector:
                 self.imgsz = saved
         except Exception:
             pass
+        self.input_hw = (self.imgsz, self.imgsz)
         if self.device != "cpu":
             self.device_label = f"GPU · {torch.cuda.get_device_name(0)}"
         else:
@@ -458,15 +489,16 @@ class Detector:
             meta = load_meta(META_PATH)
             names = meta.get("names") or self._edge_names
             num_classes = int(meta.get("num_classes") or max(DEFAULT_COCO_CLASSES, len(names)))
-            imgsz = int(meta.get("imgsz") or self.imgsz)
-            blank = np.zeros((imgsz, imgsz, 3), dtype=np.uint8)
+            input_hw = _meta_input_hw(meta, self.imgsz)
+            imgsz = max(input_hw)
+            blank = np.zeros((input_hw[0], input_hw[1], 3), dtype=np.uint8)
             t0 = time.perf_counter()
             out = runner.infer(yolo_input(blank, kind))
             cost = (time.perf_counter() - t0) * 1000
             if out:
                 num_classes, names = _resolve_head_meta(out[0], num_classes, names)
             hit, num_classes, names = self._selftest_runner(
-                runner, kind, num_classes, names, imgsz=imgsz)
+                runner, kind, num_classes, names, input_hw=input_hw)
             if not hit:
                 raise RuntimeError("新检测模型自检未通过：参考图中的车辆未检出（疑似模型量化/导出异常）")
         except Exception as exc:
@@ -485,6 +517,7 @@ class Detector:
             self._edge_names = names
             self._edge_num_classes = num_classes
             self.imgsz = imgsz
+            self.input_hw = input_hw
             self.model_path = path
             self.weight_sha = _file_sha256(path)[:12]
             # 之前可能因模型异常回退到 ONNX（device_label 是 ONNX），热更新成功后要恢复设备标识
@@ -558,7 +591,7 @@ class Detector:
         """RKNN/ONNX 边缘推理：letterbox → 推理 → 解码/NMS，输出格式与原 PyTorch 路径一致。"""
         h, w = frame.shape[:2]
         min_conf = max(0.05, conf * WEAK_CONF_RATIO)
-        lb, ratio, pad = letterbox(frame, self.imgsz)
+        lb, ratio, pad = letterbox(frame, self.input_hw)
         inp = yolo_input(lb, self._edge_kind)
         with self._infer_lock:
             t0 = time.perf_counter()

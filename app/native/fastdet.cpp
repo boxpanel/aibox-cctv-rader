@@ -992,7 +992,12 @@ public:
                     }
                     return false;
                 };
-                cv.wait_for(lk, std::chrono::milliseconds(50),
+                // 只等极短时间（2ms）就拿帧：推理饱和时若像以前那样等 50ms，解码器
+                // 输出会被阻塞，MPP 输入队列随之打满、Python 侧 feed 卡住，低清检测流
+                // 内容时间会持续落后实时（实测 60fps 输入 vs ~57fps 推理，5 分钟落后
+                // 4.5 秒），与 4K 主码流时间轴对不上。这里改成要么立刻有 bank、要么
+                // 直接丢这一帧，让 VPU 始终实时消费码流，只牺牲约 5% 的推理帧。
+                cv.wait_for(lk, std::chrono::milliseconds(2),
                             [&]() { return stopping || any_free(); });
                 if (stopping) { mpp_frame_deinit(&frame); break; }
                 for (int k = 0; k < ncores; k++) {

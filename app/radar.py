@@ -938,7 +938,8 @@ class RadarManager:
             for name in ("plate", "plate_conf", "plate_valid", "plate_bbox",
                          "plate_rel", "plate_quad_rel", "plate_quad", "plate_jpeg",
                          "plate_rel_target", "plate_quad_rel_target", "plate_rel_t",
-                         "plate_ref_w", "ocr_attempts", "ocr_last"):
+                         "plate_ref_w", "plate_ref_h", "plate_votes",
+                         "ocr_attempts", "ocr_last"):
                 if hasattr(other, name):
                     setattr(tr, name, copy.deepcopy(getattr(other, name)))
             try:

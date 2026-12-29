@@ -6,6 +6,11 @@ import math
 from collections import deque
 
 from .detector import CN_NAMES
+from .motion import (
+    CMC_DEADBAND, CMC_ENABLED, CMC_GAIN, CMC_MAX_CORR_RATIO,
+    FLOW_BLEND, FLOW_ENABLED, FLOW_MAX_CORR_RATIO, FLOW_MAX_GAP, FLOW_MIN_GAP,
+    FLOW_TRUST_RATIO,
+)
 
 VEHICLE_CLASSES = {"car", "motorcycle", "bus", "truck", "bicycle"}
 STALE_SEC = 12.0  # 失活轨迹保留时长：够画面里短暂遮挡后重连，又不至于无限堆积
@@ -44,7 +49,7 @@ KF_MAX_DT = 0.20      # 距上次更新超过该时长：旧速度不可信，�
 KF_SIZE_MEDIAN = 3  # 宽高观测做 3 帧中值滤波：抑制单帧尺寸突跳/交替抖动
 KF_GATE_RATIO = 0.5   # 观测偏离预测超过 框尺寸×该比例 视为偶发离群框/串号，跳过本次更新
 SIZE_EXTRAP_RATIO = 0.06  # 宽高外推最多变化当前尺寸的该比例（抑制尺寸速度噪声把框拉变形）
-PLATE_REL_RATE = 0.5  # 车牌相对位置向新定位平滑移动的最大速度（车身归一化比例/秒）
+PLATE_REL_RATE = 1.2  # 车牌相对位置向新定位平滑移动的最大速度（车身归一化比例/秒）
 CONFIRM_MIN_SPAN = 0.08  # 车辆建轨确认至少跨过的时长（秒），过滤 2~3 帧就消失的误检闪框
 CONFIRM_SIGN_MIN_SPAN = 0.22  # 红绿灯/路牌等非车辆类别需要更久的连续命中才算真目标
 NONVEH_HIDE_SEC = 0.30  # 非车辆目标丢失后保留时长：云朵/护栏偶发误检不长时间挂在天空
@@ -77,18 +82,28 @@ def containment(a, b) -> float:
     return inter / smaller if smaller > 0 else 0.0
 
 
-# 车辆框相对上次定位车牌时的宽度变化超过这个比例，就重新定位一次车牌：
+# 车辆框相对上次定位车牌时的宽度/宽高比变化超过阈值，就重新定位一次车牌：
 # 车辆驶近/驶远时视角会从正后方变成斜后方，车牌在车身框里的相对位置会变，
-# 一直用旧的归一化位置会让黄框飘到车顶/车尾外。
-PLATE_STALE_RATIO = 0.2
+# 一直用旧的归一化位置会让黄框飘到车顶/车尾外。只用宽度判断的话，车辆转弯/
+# 横向移动导致宽高比明显变化（宽度几乎不变）时不会触发重定位，黄框会停在旧位置。
+PLATE_STALE_RATIO = 0.2       # 宽度变化阈值
+PLATE_STALE_ASPECT = 0.12     # 宽高比变化阈值（车辆转弯/侧身时优先触发）
 
 
 def plate_stale(track) -> bool:
-    """判断车牌位置是否因车辆框缩放而漂移，需要重新定位。"""
+    """判断车牌位置是否因车辆框缩放/视角变化而漂移，需要重新定位。"""
     ref_w = getattr(track, "plate_ref_w", 0.0)
     if ref_w <= 0 or not (getattr(track, "plate_bbox", None) or getattr(track, "plate_quad_rel", None)):
         return False
-    return abs(track.bbox[2] - ref_w) / ref_w > PLATE_STALE_RATIO
+    w, h = track.bbox[2], track.bbox[3]
+    if abs(w - ref_w) / ref_w > PLATE_STALE_RATIO:
+        return True
+    ref_h = getattr(track, "plate_ref_h", 0.0)
+    if ref_h > 0 and h > 0:
+        ar_ratio = (w / h) / (ref_w / ref_h)
+        if abs(ar_ratio - 1.0) > PLATE_STALE_ASPECT:
+            return True
+    return False
 
 
 def _step_toward(old, new, max_step):
@@ -232,10 +247,13 @@ class Track:
         self.plate_rel_target = None
         self.plate_quad_rel_target = None
         self.plate_rel_t = 0.0
+        # 轨迹级 OCR 多帧投票：最近若干次合法读牌 (归一化号码, 置信度, 原文)
+        self.plate_votes = []
         self.plate_jpeg = None
         # 定位到当前车牌位置时的车辆框宽度：车身缩放超过 PLATE_STALE_RATIO
         # 后需要重新定位车牌，避免归一化位置随视角变化越飘越远
         self.plate_ref_w = 0.0
+        self.plate_ref_h = 0.0
         self.ocr_attempts = 0
         self.ocr_last = 0.0
         self.active = True
@@ -274,17 +292,63 @@ class Track:
         self.ground_x = None
         self.ground_y = None
         self.ground_ts = 0.0
+        # 运动估计（CMC/光流补帧）与相机速度：由 Tracker 每帧刷新
+        self._motion = None
+        self._cam_now = [0.0, 0.0]
+        self._cam_at_det = [0.0, 0.0]
 
     def predict_bbox(self, ts: float) -> list[float]:
         dt = ts - self._kf_t
-        if dt <= 1e-6 or (self._kf_cx.vel == 0.0 and self._kf_cy.vel == 0.0):
+        if dt <= 1e-6:
             return self.bbox
         dt = min(dt, 1.2)  # 轨迹丢失后限制外推时长，避免框飞走
+        w0, h0 = self._kf_w.pos, self._kf_h.pos
+        # 检测断档（>50ms）时优先用稀疏光流测量车辆从检测帧到目标帧的实际位移，
+        # 比匀速外推更贴近车辆加减速/转弯；光流失效再退回卡尔曼外推
+        gap = ts - self.detect_ts
+        motion = self._motion
+        if FLOW_ENABLED and motion is not None and FLOW_MIN_GAP <= gap <= FLOW_MAX_GAP \
+                and self.cls in VEHICLE_CLASSES:
+            try:
+                sh = motion.local_shift(self.bbox, self.detect_ts, ts)
+            except Exception:
+                sh = None
+            if sh is not None:
+                # 光流位移与卡尔曼外推小幅融合：差异过大说明低分辨率光流被遮挡/
+                # 跟丢，弃用本次光流；修正幅度限制在框尺寸 6% 内，防止采样抖动
+                kdx = self._kf_cx.vel * dt
+                kdy = self._kf_cy.vel * dt
+                corr_x = sh[0] - kdx
+                corr_y = sh[1] - kdy
+                trust = max(w0, h0) * FLOW_TRUST_RATIO
+                if abs(corr_x) <= trust and abs(corr_y) <= trust:
+                    mx = max(w0, h0) * FLOW_MAX_CORR_RATIO
+                    corr_x = max(-mx, min(mx, corr_x))
+                    corr_y = max(-mx, min(mx, corr_y))
+                    cx = self._kf_cx.pos + kdx + FLOW_BLEND * corr_x
+                    cy = self._kf_cy.pos + kdy + FLOW_BLEND * corr_y
+                    return [cx - w0 * 0.5, cy - h0 * 0.5, max(w0, 1.0), max(h0, 1.0)]
         cx = self._kf_cx.pos + self._kf_cx.vel * dt
         cy = self._kf_cy.pos + self._kf_cy.vel * dt
+        # 相机运动补偿：卡尔曼速度反映的是上次检测时的画面速度，相机速度变化时
+        # 用当前与检测时的相机速度差补一段位移（匀速相机运动时差值为 0，不重复计数）
+        if CMC_ENABLED:
+            dvx = self._cam_now[0] - self._cam_at_det[0]
+            dvy = self._cam_now[1] - self._cam_at_det[1]
+            band = CMC_DEADBAND * max(self.px_scale, 1.0)
+            if abs(dvx) <= band:
+                dvx = 0.0
+            else:
+                dvx -= math.copysign(band, dvx)
+            if abs(dvy) <= band:
+                dvy = 0.0
+            else:
+                dvy -= math.copysign(band, dvy)
+            mx = max(w0, h0) * CMC_MAX_CORR_RATIO
+            cx += max(-mx, min(mx, CMC_GAIN * dvx * dt))
+            cy += max(-mx, min(mx, CMC_GAIN * dvy * dt))
         # 宽高同样按卡尔曼速度外推：近车驶来/远去时框尺寸变化很快，只外推中心
         # 会让框比车偏小/偏大；限幅在当前尺寸 ±6%，尺寸速度噪声不会把框拉变形
-        w0, h0 = self._kf_w.pos, self._kf_h.pos
         w = w0 + self._kf_w.vel * dt
         h = h0 + self._kf_h.vel * dt
         w = max(w0 * (1 - SIZE_EXTRAP_RATIO), min(w0 * (1 + SIZE_EXTRAP_RATIO), w))
@@ -496,6 +560,10 @@ class Tracker:
         # 检测帧间隔 EMA：失活窗口按它自适应，60fps 与 15fps 都不会让幽灵框滞留
         self._frame_dt = 1.0 / 60.0
         self._last_ts = 0.0
+        # 低频画面运动估计器（app.motion.MotionTracker），由中继管线注入；
+        # 为 None 时退化为纯卡尔曼外推，不影响离线测试
+        self.motion = None
+        self.cam_vel = [0.0, 0.0]
 
     def _px_scale(self) -> float:
         """源分辨率相对 1080p 的缩放，用于把框宽/外推阈值换算到统一基准。"""
@@ -583,6 +651,16 @@ class Tracker:
 
     def update(self, detections: list[dict], now: float, ts: float | None = None) -> list[Track]:
         ts = now if ts is None else ts
+        motion = self.motion
+        if motion is not None:
+            try:
+                self.cam_vel = motion.get_cam_vel()
+            except Exception:
+                pass
+        cam_now = self.cam_vel
+        for _t in self.tracks.values():
+            _t._motion = motion
+            _t._cam_now = cam_now
         if self._last_ts > 0:
             fdt = ts - self._last_ts
             if 0.0 < fdt < 0.5:
@@ -675,6 +753,9 @@ class Tracker:
             track.first_detect_ts = ts
             track.vel_ts = ts
             track._kf_t = ts
+            track._motion = motion
+            track._cam_now = cam_now
+            track._cam_at_det = list(cam_now)
             # 首帧就当作 1 次命中，连续匹配到 confirm_hits 帧才向外部“报到”
             track.confirmed = self.confirm_hits <= 1
             self.tracks[self._next_id] = track
@@ -684,9 +765,12 @@ class Tracker:
         accepted_pairs = []
         for tid, det in det_pairs:
             track = self.tracks[tid]
+            track._motion = motion
+            track._cam_now = cam_now
             # 两帧中心差分求速度（EMA 平滑），框跟随本次检测；离群检测不续命
             if not track.update_det(det["bbox"], ts):
                 continue
+            track._cam_at_det = list(cam_now)
             accepted_pairs.append((tid, det))
             # 检测框对应的码流时刻：匹配、外推、前端对齐全部以它为准
             track.detect_ts = ts
@@ -743,6 +827,7 @@ class Tracker:
                 if t.plate and not dup.plate:
                     dup.plate, dup.plate_conf, dup.plate_valid = t.plate, t.plate_conf, t.plate_valid
                     dup.plate_jpeg = t.plate_jpeg
+                    dup.plate_votes = list(t.plate_votes or [])
                 if (t.plate_quad_rel or t.plate_rel) and not (dup.plate_quad_rel or dup.plate_rel):
                     dup.plate_quad_rel = t.plate_quad_rel
                     dup.plate_rel = t.plate_rel
@@ -750,6 +835,7 @@ class Tracker:
                     dup.plate_rel_target = t.plate_rel_target
                     dup.plate_rel_t = t.plate_rel_t
                     dup.plate_ref_w = t.plate_ref_w
+                    dup.plate_ref_h = t.plate_ref_h
                     dup.plate_bbox = t.plate_bbox
                     dup.plate_quad = t.plate_quad
                     project_plate(dup)

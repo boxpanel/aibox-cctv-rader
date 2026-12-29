@@ -27,6 +27,10 @@ from .pipeline import (
     Pipeline, PlateWorker, PLATE_GOOD_CONF, PLATE_UPLOAD_CONF, get_detector, plate_hint,
 )
 from .tracker import EXTRAP_MAX_SEC, plate_stale
+from .motion import (
+    CMC_ENABLED, FLOW_ENABLED, MOTION_ENABLED, MOTION_SAMPLE_INTERVAL,
+    SAMPLE_W as MOTION_W, SAMPLE_H as MOTION_H, MotionTracker,
+)
 from . import cloud_sync
 from . import radar as radar_mod
 from .ocr import extract_region, warmup
@@ -196,6 +200,31 @@ def _ocr_retry_interval(track) -> float:
     return OCR_RETRY_SEC * factor
 
 
+class _FrameWait:
+    """等待一张内容时间接近 target_ts 的 4K 解码帧（4K 硬解有 ~0.3s 流水延迟）。"""
+
+    def __init__(self, target_ts: float):
+        self.target_ts = float(target_ts)
+        self.created = time.time()
+        self.frame_ts: float | None = None
+        self.frame = None
+        self.event = threading.Event()
+
+    def fulfill(self, fts: float, frame) -> None:
+        if self.frame is None:
+            self.frame_ts = float(fts)
+            self.frame = frame
+            self.event.set()
+
+    def cancel(self) -> None:
+        self.event.set()
+
+    def wait(self, timeout: float = 0.8):
+        if not self.event.wait(timeout):
+            return None, None
+        return self.frame, self.frame_ts
+
+
 class RelayPipeline(threading.Thread):
     def __init__(self, source: str, source_type: str, conf: float = 0.42,
                  quality: str = "auto"):
@@ -232,6 +261,23 @@ class RelayPipeline(threading.Thread):
         self._frame_lock = threading.Lock()
         self._last_frame = None
         self._detect_av = None
+        # 原生引擎快照串行化：OCR 抓图与低频运动估计共用同一路快照请求
+        self._snap_lock = threading.Lock()
+        self._motion = None
+        self._motion_thread: threading.Thread | None = None
+        # 4K 主码流连续硬解（仅用于 OCR 高清裁剪）：显示流透传不解码，
+        # 检测走低清双流时单独硬解主码流，给车牌 OCR 提供 4K ROI 裁图
+        self._ocr4k_active = False
+        self._ocr4k_q: queue.Queue = queue.Queue(maxsize=12)
+        self._ocr4k_need_key = True
+        self._ocr4k_lock = threading.Lock()
+        self._ocr4k_latest = None  # (ts, av.VideoFrame)
+        self._ocr4k_thread: threading.Thread | None = None
+        self._ocr4k_hits = 0
+        self._ocr4k_misses = 0
+        self._ocr4k_decoded = 0
+        self._ocr4k_dropped = 0
+        self._ocr4k_waiters: list[_FrameWait] = []
 
         self._decode_thread: threading.Thread | None = None
         self._detect_thread: threading.Thread | None = None
@@ -354,6 +400,10 @@ class RelayPipeline(threading.Thread):
             self._detect_thread = threading.Thread(
                 target=self._detect_loop, args=(detector,), daemon=True, name="relay-detect")
             self._detect_thread.start()
+            if self._ocr4k_active:
+                self._ocr4k_thread = threading.Thread(
+                    target=self._ocr4k_loop, daemon=True, name="ocr4k-decode")
+                self._ocr4k_thread.start()
 
             self._relay_loop(container, stream, mode)
             self._final_message = "视频分析完成"
@@ -365,7 +415,8 @@ class RelayPipeline(threading.Thread):
             self.stop_event.set()
             if self._plate is not None:
                 self._plate.stop()
-            for th in (self._decode_thread, self._detect_thread):
+            for th in (self._decode_thread, self._detect_thread, self._motion_thread,
+                       self._ocr4k_thread):
                 if th is not None and th.is_alive():
                     th.join(timeout=2)
             self._release_fastdet()
@@ -578,19 +629,20 @@ class RelayPipeline(threading.Thread):
             return None, None
         try:
             deadline = time.time() + max(0, int(wait_ms)) / 1000.0
-            while not self.stop_event.is_set():
-                snap = eng.get_snapshot()
-                if snap is not None:
-                    data, pts = snap
-                    snap_ts = float(pts) / 1000.0
-                    if min_ts <= 0 or snap_ts >= min_ts - 0.15:
-                        w, h = self._fast_w, self._fast_h
-                        nv12 = np.frombuffer(data, dtype=np.uint8).reshape(h * 3 // 2, w)
-                        return av.VideoFrame.from_ndarray(nv12, format="nv12"), snap_ts
-                if time.time() >= deadline:
-                    return None, None
-                eng.request_snapshot()
-                time.sleep(0.002)
+            with self._snap_lock:
+                while not self.stop_event.is_set():
+                    snap = eng.get_snapshot()
+                    if snap is not None:
+                        data, pts = snap
+                        snap_ts = float(pts) / 1000.0
+                        if min_ts <= 0 or snap_ts >= min_ts - 0.15:
+                            w, h = self._fast_w, self._fast_h
+                            nv12 = np.frombuffer(data, dtype=np.uint8).reshape(h * 3 // 2, w)
+                            return av.VideoFrame.from_ndarray(nv12, format="nv12"), snap_ts
+                    if time.time() >= deadline:
+                        return None, None
+                    eng.request_snapshot()
+                    time.sleep(0.002)
             return None, None
         except Exception as exc:
             log.debug("原生帧快照失败: %s", exc)
@@ -604,6 +656,62 @@ class RelayPipeline(threading.Thread):
         """
         frame, _ts = self._fast_snapshot(wait_ms)
         return frame
+
+    def _motion_gray(self):
+        """抓一帧降采样灰度图（MOTION_W x MOTION_H）及码流时间戳，供运动估计使用。"""
+        eng = self._fast
+        if eng is not None:
+            w, h = int(self._fast_w or 0), int(self._fast_h or 0)
+            if w <= 0 or h <= 0:
+                return None, 0.0
+            deadline = time.time() + 0.04
+            try:
+                with self._snap_lock:
+                    while not self.stop_event.is_set() and time.time() < deadline:
+                        snap = eng.get_snapshot()
+                        if snap is None:
+                            eng.request_snapshot()
+                            time.sleep(0.002)
+                            continue
+                        data, pts = snap
+                        if len(data) < w * h:
+                            break
+                        # NV12 的 Y 平面就是完整灰度图，直接切片缩放，省去色彩转换
+                        y = np.frombuffer(data, dtype=np.uint8, count=w * h).reshape(h, w)
+                        small = cv2.resize(y, (MOTION_W, MOTION_H),
+                                           interpolation=cv2.INTER_AREA)
+                        return small, float(pts) / 1000.0
+            except Exception as exc:
+                log.debug("运动估计抓帧失败: %s", exc)
+            return None, 0.0
+        with self._frame_lock:
+            vf = self._last_frame
+        if vf is None:
+            return None, 0.0
+        try:
+            arr = vf.to_ndarray(format="gray")
+            small = cv2.resize(arr, (MOTION_W, MOTION_H), interpolation=cv2.INTER_AREA)
+            ts = self._stream_ts if self._stream_ts > 0 else time.time()
+            return small, ts
+        except Exception:
+            return None, 0.0
+
+    def _motion_loop(self, motion):
+        """低频采样灰度帧喂给运动估计器（约 15Hz），不阻塞检测/播放热路径。"""
+        next_at = time.time()
+        while not self.stop_event.is_set():
+            gray, ts = self._motion_gray()
+            if gray is not None:
+                try:
+                    motion.push_frame(ts, gray)
+                except Exception:
+                    log.debug("运动估计更新失败", exc_info=True)
+            next_at += MOTION_SAMPLE_INTERVAL
+            wait = next_at - time.time()
+            if wait > 0:
+                time.sleep(wait)
+            else:
+                next_at = time.time()
 
     def _report_frame_bgr(self, ts: float):
         """取一帧原分辨率 BGR 图用于难例样本上传（避免把模型输入小图当标注样本）。
@@ -1225,6 +1333,28 @@ class RelayPipeline(threading.Thread):
         else:
             self._det_url = ""
             self._dual_active = False
+        # 双流检测时主码流若明显更高清，单独持续硬解主码流给车牌 OCR 裁 ROI（4K 裁剪）
+        self._ocr4k_active = False
+        self._ocr4k_latest = None
+        self._ocr4k_hits = self._ocr4k_misses = 0
+        self._ocr4k_decoded = self._ocr4k_dropped = 0
+        with self._ocr4k_lock:
+            for w in self._ocr4k_waiters:
+                w.cancel()
+            self._ocr4k_waiters = []
+        if self._dual_active and self._src_h > det_h * 1.2:
+            try:
+                from . import hwdecode as _hwdec
+                dec = {"av1": "av1_rkmpp", "vp9": "vp9_rkmpp",
+                       "h264": "h264_rkmpp", "hevc": "hevc_rkmpp"}.get(name, "")
+                self._ocr4k_active = bool(
+                    dec and dec in av.codecs_available and _hwdec.available()
+                    and self._src_w and self._src_h)
+            except Exception:
+                self._ocr4k_active = False
+        if self._ocr4k_active:
+            log.info("主码流高清裁剪解码已启用：%s %dx%d（OCR 裁 4K ROI）",
+                     name, self._src_w, self._src_h)
         fps = float(stream.average_rate) if stream.average_rate else 30.0
         self._fps = fps if 5 <= fps <= 61 else 30.0
         self._cfg = {
@@ -1323,6 +1453,8 @@ class RelayPipeline(threading.Thread):
                 state.push_h264(ts, data, key, self._cfg)
                 if not self._dual_active:
                     self._feed_decoder(key, data, ts, mode, pts_sec)
+                elif self._ocr4k_active:
+                    self._feed_ocr4k(key, data, ts, mode, pts_sec)
                 self._stat_demux += 1
                 # 外推推送不需要每包都算（60 次/秒的 Python 快照在板端白占 CPU），
                 # 约 12 次/秒；检测完成时还会再推一次
@@ -1373,6 +1505,160 @@ class RelayPipeline(threading.Thread):
                 self._packets.get_nowait()
             except queue.Empty:
                 return
+
+    # ---------- 主码流 4K 连续硬解（供 OCR 裁高清 ROI） ----------
+    def _request_4k_frame(self, target_ts: float) -> _FrameWait:
+        """登记「需要一张内容时间≈target_ts 的 4K 帧」，由 4K 解码线程解到后交付。
+
+        4K 硬解链路（重排 + 硬件流水）比解复用晚 ~0.3s：直接拿最新解出的帧会错开
+        0.3~0.4s，快车车牌被裁偏；这里按检测帧时间戳等对应 4K 帧，误差 ≤1 帧。
+        """
+        w = _FrameWait(target_ts)
+        with self._ocr4k_lock:
+            latest = self._ocr4k_latest
+            # 4K 解码已经跑过目标时刻（检测帧过旧）：历史帧已被覆盖，无法再取
+            if latest is not None and float(latest[0]) > float(target_ts) + 0.08:
+                w.cancel()
+            else:
+                self._ocr4k_waiters.append(w)
+        return w
+
+    def _feed_ocr4k(self, key: bool, data: bytes, ts: float, mode: str,
+                    pts_sec: float | None = None):
+        if not self._ocr4k_active:
+            return
+        q = self._ocr4k_q
+        if self._ocr4k_need_key and not key:
+            return
+        if key:
+            while True:
+                try:
+                    q.get_nowait()
+                except queue.Empty:
+                    break
+        try:
+            q.put_nowait((key, data, ts, mode, pts_sec))
+            self._ocr4k_need_key = False
+        except queue.Full:
+            # 解码暂时跟不上：丢到下一个关键帧再续，避免 stale 包积压
+            self._ocr4k_dropped += 1
+            self._ocr4k_need_key = True
+            while True:
+                try:
+                    q.get_nowait()
+                except queue.Empty:
+                    break
+
+    def _ocr4k_loop(self):
+        """持续硬解主码流（如 YouTube 4K AV1），保存最近一帧（留在硬件缓冲）供 OCR 裁剪。"""
+        from av.codec.hwaccel import HWAccel
+        codec_name = self._hi_codec
+        dec_name = {"av1": "av1_rkmpp", "vp9": "vp9_rkmpp",
+                    "h264": "h264_rkmpp", "hevc": "hevc_rkmpp"}.get(codec_name, "")
+        if not dec_name:
+            return
+        ctx = None
+        logged_first = False
+        log.info("主码流高清裁剪解码启动：%s %dx%d", codec_name, self._src_w, self._src_h)
+        while not self.stop_event.is_set():
+            if ctx is None:
+                try:
+                    hw = HWAccel("rkmpp", allow_software_fallback=False, is_hw_owned=True)
+                    ctx = av.CodecContext.create(dec_name, "r", hwaccel=hw)
+                    if codec_name in ("av1", "vp9") and self._hi_extradata:
+                        try:
+                            ctx.extradata = self._hi_extradata
+                        except Exception:
+                            pass
+                except Exception as exc:
+                    log.debug("4K 裁剪解码器创建失败: %s", exc)
+                    ctx = None
+                    self._ocr4k_need_key = True
+                    time.sleep(0.2)
+                    continue
+            try:
+                key, data, _ts, mode, pts_sec = self._ocr4k_q.get(timeout=0.2)
+            except queue.Empty:
+                continue
+            payload = data
+            if mode == "avcc":
+                payload = self._avcc_to_annexb(data)
+                if key and self._hi_head:
+                    payload = self._hi_head + payload
+            pkt = av.Packet(payload)
+            if pts_sec is not None:
+                try:
+                    pkt.pts = int(round(pts_sec * 1_000_000))
+                    pkt.time_base = Fraction(1, 1_000_000)
+                except Exception:
+                    pass
+            try:
+                frames = ctx.decode(pkt)
+            except Exception as exc:
+                log.debug("4K 裁剪解码异常，重建解码器: %s", exc)
+                try:
+                    ctx.close()
+                except Exception:
+                    pass
+                ctx = None
+                self._ocr4k_need_key = True
+                continue
+            if not frames:
+                continue
+            for fr in frames:
+                fts = None
+                try:
+                    origin = self._pts_origin
+                    if fr.pts is not None and origin is not None:
+                        fb = float(fr.pts * (fr.time_base or Fraction(1, 1_000_000)))
+                        fts = float(origin[1]) + (fb - float(origin[0]))
+                except Exception:
+                    fts = None
+                if fts is None:
+                    fts = float(_ts or time.time())
+                # 不在 _ocr4k_latest 里长期持有硬解帧（会占用 MPP 缓冲池拖慢 4K 解码）
+                to_fulfill = []
+                with self._ocr4k_lock:
+                    self._ocr4k_latest = (fts, None)
+                    if self._ocr4k_waiters:
+                        now_w = time.time()
+                        keep = []
+                        for w in self._ocr4k_waiters:
+                            if w.frame is not None:
+                                continue
+                            if fts >= w.target_ts - 0.025:
+                                to_fulfill.append(w)
+                            elif now_w - w.created > 2.0:
+                                w.cancel()
+                            else:
+                                keep.append(w)
+                        self._ocr4k_waiters = keep
+                if to_fulfill:
+                    # 立刻把硬解帧下载成 yuv420p（~25ms）并释放硬件缓冲：
+                    # 等待 OCR 线程裁图期间不再占住解码器缓冲池
+                    try:
+                        if getattr(fr.format, "name", "") == "yuv420p":
+                            cpu_fr = fr
+                        else:
+                            cpu_fr = fr.reformat(format="yuv420p")
+                    except Exception as exc:
+                        log.debug("4K 帧转 yuv420p 失败: %s", exc)
+                        cpu_fr = None
+                    for w in to_fulfill:
+                        if cpu_fr is None:
+                            w.cancel()
+                        else:
+                            w.fulfill(fts, cpu_fr)
+                self._ocr4k_decoded += 1
+                if not logged_first:
+                    logged_first = True
+                    log.info("主码流高清裁剪解码首帧：%dx%d frame_ts=%.2f pts=%s",
+                             fr.width, fr.height, fts, fr.pts)
+        if ctx is not None:
+            try:
+                ctx.close()
+            except Exception:
+                pass
 
     # ---------- 解码 ----------
     def _create_decoder(self, name: str = "", annexb_head: bytes = b""):
@@ -1710,6 +1996,22 @@ class RelayPipeline(threading.Thread):
         # 小目标过滤：远景十几像素宽的噪声目标不建轨（详见 tracker.update）
         tracker = Tracker(min_vehicle_w=TRACK_MIN_CAR_W * self._src_w / 1920,
                           frame_size=(self._src_w, self._src_h))
+        # 低频画面运动估计：相机运动补偿（CMC）+ 检测间隙光流补帧。
+        # 独立线程采样降采样灰度帧，检测热路径只读相机速度/按需查局部光流。
+        if MOTION_ENABLED and (CMC_ENABLED or FLOW_ENABLED) and self._motion is None:
+            try:
+                motion = MotionTracker(self._src_w or 1920, self._src_h or 1080)
+                tracker.motion = motion
+                self._motion = motion
+                self._motion_thread = threading.Thread(
+                    target=self._motion_loop, args=(motion,),
+                    daemon=True, name="camera-motion")
+                self._motion_thread.start()
+                log.info("运动估计已启用（CMC + 检测间隙光流补帧，采样 %.0fms）",
+                         MOTION_SAMPLE_INTERVAL * 1000)
+            except Exception as exc:
+                log.warning("运动估计初始化失败，回退纯卡尔曼外推: %s", exc)
+                self._motion = None
         # 模拟雷达（同协议）跟随画面车辆：活动车辆轨迹 + 检测器弱检出车辆
         radar_mod.manager.set_live_provider(
             radar_mod.make_track_provider(tracker, lambda: detector.last_weak))
@@ -1919,32 +2221,82 @@ class RelayPipeline(threading.Thread):
             return
         # 优先近车（车身大、车牌更可能读得出），减少无效 OCR 占用 NPU
         pending.sort(key=lambda t: t.bbox[2], reverse=True)
+        # 4K 裁剪：OCR 队列已有积压时不再取新帧，避免拖着一批过期高帧存图
+        if self._ocr4k_active and self._plate is not None and self._plate.backlog() >= 4:
+            return
+        vf = None
         snap_ts = None
-        if self._fast is not None:
-            vf, snap_ts = self._fast_snapshot(40, min_ts=ts)
-        else:
-            with self._frame_lock:
-                vf = None
-                if self._detect_av is not None and self._detect_av[0] == ts:
-                    vf = self._detect_av[1]
-                if vf is None:
-                    vf = self._last_frame
-        if vf is None:
+        use_4k_frame = False
+        req4k = None
+        if self._ocr4k_active and self._ocr4k_decoded > 0:
+            # 4K 硬解有 ~0.3s 流水延迟：不在检测线程里等，只登记目标时刻，
+            # 由 OCR 线程在裁图前等待 4K 解码线程解出对应的那一帧
+            req4k = self._request_4k_frame(float(ts))
+            use_4k_frame = True
+            snap_ts = float(ts)
+        if not use_4k_frame:
+            if self._fast is not None:
+                vf, snap_ts = self._fast_snapshot(40, min_ts=ts)
+            else:
+                with self._frame_lock:
+                    vf = None
+                    if self._detect_av is not None and self._detect_av[0] == ts:
+                        vf = self._detect_av[1]
+                    if vf is None:
+                        vf = self._last_frame
+        if vf is None and not use_4k_frame:
             return
         # 硬解帧（is_hw_owned）留在设备内存、没有可读的 planes：先下载转成 yuv420p，
-        # 后续按 ROI 平面切片裁剪，避免每次 OCR 都整帧转 BGR
-        try:
-            fmt_name = vf.format.name
-        except Exception:
-            fmt_name = ""
-        if fmt_name != "yuv420p":
+        # 后续按 ROI 平面切片裁剪，避免每次 OCR 都整帧转 BGR。
+        # 4K 主码流帧不在这里下载（reformat 约 50ms 会阻塞检测线程），推迟到 OCR 线程按需裁图
+        if not use_4k_frame:
             try:
-                vf = vf.reformat(format="yuv420p")
-            except Exception as exc:
-                log.debug("原始帧转 yuv420p 失败: %s", exc)
+                fmt_name = vf.format.name
+            except Exception:
+                fmt_name = ""
+            if fmt_name != "yuv420p":
+                try:
+                    vf = vf.reformat(format="yuv420p")
+                except Exception as exc:
+                    log.debug("原始帧转 yuv420p 失败: %s", exc)
         t_all = time.perf_counter()
         full = None
-        use_roi = getattr(getattr(vf, "format", None), "name", "") == "yuv420p"
+        use_roi = (not use_4k_frame) and \
+            getattr(getattr(vf, "format", None), "name", "") == "yuv420p"
+        shared4k = {"tried": False, "yuv": None}
+
+        def _prepare_4k(bbox_frame):
+            """在 OCR 线程里等 4K 主码流帧、下载成 yuv420p 并裁出车辆区域（同批次共用一次转换）。"""
+            def _prepare():
+                if not shared4k["tried"]:
+                    shared4k["tried"] = True
+                    frame4k, frame_ts = (req4k.wait(1.2) if req4k is not None
+                                         else (None, None))
+                    if frame4k is None:
+                        self._ocr4k_misses += 1
+                        log.debug("4K 帧等待超时（target=%.2f），跳过本次 OCR", float(ts))
+                    else:
+                        self._ocr4k_hits += 1
+                        shared4k["yuv"] = frame4k
+                        if not getattr(self, "_ocr4k_hit_logged", False):
+                            self._ocr4k_hit_logged = True
+                            log.info("OCR 使用 4K 主码流裁剪：frame_ts=%.2f det_ts=%.2f",
+                                     frame_ts, float(ts))
+                yuv = shared4k["yuv"]
+                if yuv is None:
+                    return None, (0, 0)
+                try:
+                    crop, off = _crop_roi_yuv420p(yuv, bbox_frame)
+                except Exception:
+                    crop, off = None, (0, 0)
+                if crop is None:
+                    try:
+                        full_img = yuv.to_ndarray(format="bgr24")
+                        crop, off = extract_region(full_img, bbox_frame)
+                    except Exception:
+                        return None, (0, 0)
+                return crop, off
+            return _prepare
         # 帧可能来自低分辨率检测流（如 1080p）：整车框在显示坐标（如 4K）里，
         # 裁图前要按帧/显示比例换算，OCR 结果坐标再按该比例换算回显示坐标
         coord_scale = 1.0
@@ -1981,6 +2333,15 @@ class RelayPipeline(threading.Thread):
             if coord_scale != 1.0:
                 x, y, w, h = bbox
                 bbox = [x / coord_scale, y / coord_scale, w / coord_scale, h / coord_scale]
+            if use_4k_frame:
+                self._plate.submit(track, None, (0, 0), hint, coord_scale=coord_scale,
+                                   ref_bbox=ref_bbox, prepare=_prepare_4k(bbox))
+                _timer_ocr.add("裁ROI", time.perf_counter() - t0)
+                track.ocr_last = now
+                count += 1
+                if count >= self._ocr_batch:
+                    break
+                continue
             if use_roi:
                 try:
                     crop, offset = _crop_roi_yuv420p(vf, bbox)
