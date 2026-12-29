@@ -200,17 +200,30 @@ function watchVideoFrames() {
     }
     lastVideoTs = Date.now();
     if (meta && typeof meta.mediaTime === "number" && relayFrameTs) {
-      // relayFrameTs 是「刚送进播放管线」的帧，真正上屏还要排队几十到几百毫秒。
-      // 行车画面整体在动，这个时间差就是整幅画面的错位量。
-      // mediaTime 是正在显示那一帧的时间；两者差值取最小（队列最空的时刻）
-      // 作为固定原点，避免把排队时间当成画面时间。
+      // relayFrameTs 是「刚送进播放管线」的帧，真正上屏还要排队若干帧；
+      // mediaTime 是正在显示那一帧的时间戳。现代浏览器（VideoFrame 时间戳被
+      // MediaStreamTrackGenerator/视频元素保留）里 mediaTime 与码流时间同轴，
+      // 直接用它才是上屏帧的真实码流时刻。
+      // 以前统一用 d=relayFrameTs-mediaTime 的最小值当原点：它把播放管线固有的
+      // 最小排队延迟（实测非 0，常为 1~3 帧）算进了上屏时间，presentedTs 整体提前
+      // 几十~上百毫秒；行车画面里框就按更晚位置画（近车框偏大、整体偏移）。
+      // 只有媒体轴和码流轴起点明显不同（个别浏览器 mediaTime 从 0 开始）时才回退
+      // 到「最小差值」估计原点。
       const d = relayFrameTs - meta.mediaTime;
-      if (!mediaOriginSet || d < mediaOrigin) {
-        mediaOrigin = d;
+      const sameEpoch = Math.abs(meta.mediaTime - relayFrameTs) < 60;
+      let ts;
+      if (sameEpoch) {
+        mediaOrigin = 0;
         mediaOriginSet = true;
+        ts = meta.mediaTime;
+      } else {
+        if (!mediaOriginSet || d < mediaOrigin) {
+          mediaOrigin = d;
+          mediaOriginSet = true;
+        }
+        ts = meta.mediaTime + mediaOrigin;
       }
-      const ts = meta.mediaTime + mediaOrigin;
-      if (ts > 0 && ts <= relayFrameTs + 0.001) {
+      if (ts > 0 && ts <= relayFrameTs + 0.05) {
         presentedTs = ts;
         presentedAt = performance.now();
       }
