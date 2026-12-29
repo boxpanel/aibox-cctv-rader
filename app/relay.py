@@ -291,6 +291,7 @@ class RelayPipeline(threading.Thread):
         self._plate = None
         self._ocr_next = 0.0
         self._detect_busy = False
+        self._cur_fps = 0.0
 
         # 检测难例样本后台上报：4K 关键帧抓图 / 重检 / 上传都在独立线程里做，
         # 检测热路径只把最新一帧的检测结果放进邮箱，不等待抓图，保证检测帧率
@@ -1279,10 +1280,9 @@ class RelayPipeline(threading.Thread):
     def _adapt_ocr_gap(self) -> None:
         """按实测负载微调 OCR 间隔：算力吃紧时少让 OCR 抢 NPU，空闲时再放开。
 
-        只对轻量化档位（单核 NPU / 小内存设备）生效；高档位设备 OCR 本来就不占多少资源。
+        轻量化档位阈值更宽（允许到 8s）；高档位主要在 OCR 把检测帧率拉低
+        （低于源帧率目标）或 NPU 持续高负载时放宽，空闲后回到基础间隔。
         """
-        if not self._light_ocr:
-            return
         try:
             from . import sysmon
             u = sysmon.snapshot() or {}
@@ -1290,20 +1290,42 @@ class RelayPipeline(threading.Thread):
             return
         cpu, npu = u.get("cpu"), u.get("npu")
         cur, base = float(self._ocr_gap), float(self._ocr_gap_base)
-        busy = (isinstance(cpu, (int, float)) and cpu >= 85) or (
-            isinstance(npu, (int, float)) and npu >= 85)
-        idle = (cpu is None or (isinstance(cpu, (int, float)) and cpu <= 55)) and (
-            npu is None or (isinstance(npu, (int, float)) and npu <= 55))
-        if busy:
-            nxt = min(8.0, max(cur * 1.5, cur + 0.5))
-        elif idle:
-            nxt = max(base, cur * 0.8)
+        cpu_num = cpu if isinstance(cpu, (int, float)) else None
+        npu_num = npu if isinstance(npu, (int, float)) else None
+        if self._light_ocr:
+            busy = (cpu_num is not None and cpu_num >= 85) or (
+                npu_num is not None and npu_num >= 85)
+            idle = (cpu_num is None or cpu_num <= 55) and (
+                npu_num is None or npu_num <= 55)
+            if busy:
+                nxt = min(8.0, max(cur * 1.5, cur + 0.5))
+            elif idle:
+                nxt = max(base, cur * 0.8)
+            else:
+                return
         else:
-            return
+            # 高档位：目标检测帧率约为源帧率的 65%（60fps 源时 >39fps），
+            # 被 OCR 抢占掉到目标以下就逐步拉大 OCR 间隔，避免检测延迟越拖越大
+            src_fps = float(self._fps or 30.0)
+            fps_now = float(self._cur_fps or 0.0)
+            target = min(src_fps, 60.0) * 0.65
+            fps_low = fps_now > 0 and fps_now < target
+            busy = fps_low or (npu_num is not None and npu_num >= 90) or (
+                cpu_num is not None and cpu_num >= 90)
+            idle = (not fps_low and fps_now > 0 and fps_now >= target * 1.1
+                    and (npu_num is None or npu_num <= 70)
+                    and (cpu_num is None or cpu_num <= 70))
+            if busy:
+                nxt = min(3.0, max(cur * 1.3, cur + 0.25))
+            elif idle and cur > base:
+                nxt = max(base, cur * 0.85)
+            else:
+                return
         nxt = round(nxt, 2)
         if abs(nxt - cur) > 0.05:
             self._ocr_gap = nxt
-            log.info("自适应 OCR 间隔: %.2fs -> %.2fs（cpu=%s npu=%s）", cur, nxt, cpu, npu)
+            log.info("自适应 OCR 间隔: %.2fs -> %.2fs（cpu=%s npu=%s fps=%.1f）",
+                     cur, nxt, cpu, npu, self._cur_fps)
 
     def _want_lowres_detect(self) -> bool:
         """是否给检测单独开低分辨率流（由设备档位策略决定）。"""
@@ -2156,6 +2178,7 @@ class RelayPipeline(threading.Thread):
                 _timer_detect.add("等帧", time.perf_counter() - t_wait)
                 if get_res is None:
                     new_fps = fps_window.poll()
+                    self._cur_fps = new_fps
                     if new_fps != fps:
                         fps = new_fps
                         state.set_status(detect_fps=round(fps, 1), fps=round(fps, 1))
@@ -2172,6 +2195,7 @@ class RelayPipeline(threading.Thread):
                     if self._latest is None:
                         self._cond.wait(0.2)
                         new_fps = fps_window.poll()
+                        self._cur_fps = new_fps
                         if new_fps != fps:
                             fps = new_fps
                             state.set_status(detect_fps=round(fps, 1), fps=round(fps, 1))
@@ -2259,6 +2283,7 @@ class RelayPipeline(threading.Thread):
                 # 真实窗口帧率：窗口内完成检测的帧数 / 窗口真实时长，
                 # 不再用 1/dt EWMA（结果脉冲式到达会把瞬时帧率放大到上百）
                 fps = fps_window.tick()
+                self._cur_fps = fps
 
                 t0 = time.perf_counter()
                 # active_only：只留正在跟踪的目标。失活的老轨迹（age 到几秒、框凝固）

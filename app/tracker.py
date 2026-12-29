@@ -265,6 +265,8 @@ class Track:
         # 目标中心速度（像素/秒）：由卡尔曼滤波状态给出，供匹配/外推/前端插值使用
         self.vel = [0.0, 0.0]
         self.vel_ts = now
+        # 检测帧间隔（由 Tracker 每帧写入）：缺口重匹配时判断是否漏检
+        self.frame_dt = 1.0 / 30.0
         # 逐轴卡尔曼状态（中心/宽高）：平滑检测抖动、估计速度
         self._kf_t = now
         # 宽高原始观测的最近几帧，做中值滤波后再进卡尔曼，挡掉单帧尺寸突跳
@@ -408,6 +410,30 @@ class Track:
                              max(self._kf_w.pos, 1.0), max(self._kf_h.pos, 1.0)]
                 self.vel = [self._kf_cx.vel, self._kf_cy.vel]
                 return False
+            # 观测中心重更新（OC-SORT ORU 简化）：漏检 1 帧以上再匹配时，旧速度可能
+            # 已因加减速/转弯失效；用「上次观测→本次观测」的位移重建状态与速度，
+            # 避免预测旧速度把框拖偏（只在缺口超过约 1.8 个检测间隔且未超时触发）
+            gap_obs = ts - self.detect_ts if self.detect_ts > 0 else 0.0
+            if self.frames >= 2 and gap_obs > max(0.06, 1.8 * self.frame_dt) \
+                    and gap_obs <= KF_MAX_DT:
+                ox, oy, ow, oh = self.bbox
+                ocx, ocy = ox + ow * 0.5, oy + oh * 0.5
+                lim = SPEED_MAX * max(self.px_scale, 1.0)
+                vx = max(-lim, min(lim, (nx - ocx) / gap_obs))
+                vy = max(-lim, min(lim, (ny - ocy) / gap_obs))
+                vw = max(-lim, min(lim, (nw - ow) / gap_obs))
+                vh = max(-lim, min(lim, (nh - oh) / gap_obs))
+                self._kf_cx = AxisKF(nx, KF_Q_POS, KF_R_POS, KF_VEL_INIT)
+                self._kf_cy = AxisKF(ny, KF_Q_POS, KF_R_POS, KF_VEL_INIT)
+                self._kf_w = AxisKF(nw, KF_Q_SIZE, KF_R_SIZE, KF_SIZE_VEL_INIT)
+                self._kf_h = AxisKF(nh, KF_Q_SIZE, KF_R_SIZE, KF_SIZE_VEL_INIT)
+                self._kf_cx.vel, self._kf_cy.vel = vx, vy
+                self._kf_w.vel, self._kf_h.vel = vw, vh
+                self._kf_t = ts
+                self.vel = [vx, vy]
+                self.vel_ts = ts
+                self.bbox = [nx - nw * 0.5, ny - nh * 0.5, max(nw, 1.0), max(nh, 1.0)]
+                return True
             self._kf_cx.update(nx)
             self._kf_cy.update(ny)
             self._kf_w.update(nw)
@@ -752,6 +778,7 @@ class Tracker:
                 continue
             track = Track(self._next_id, det, now)
             track.px_scale = self._px_scale()
+            track.frame_dt = self._frame_dt
             track.detect_ts = ts
             track.first_detect_ts = ts
             track.vel_ts = ts
@@ -770,6 +797,7 @@ class Tracker:
             track = self.tracks[tid]
             track._motion = motion
             track._cam_now = cam_now
+            track.frame_dt = self._frame_dt
             # 两帧中心差分求速度（EMA 平滑），框跟随本次检测；离群检测不续命
             if not track.update_det(det["bbox"], ts):
                 continue
