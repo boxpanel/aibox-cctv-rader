@@ -1686,9 +1686,9 @@ function renderStatus(st) {
   if (dsW > 0 && dsH > 0) {
     detSrcText = `${dsW}×${dsH}`;
     if (dsFps > 0) detSrcText += `@${dsFps.toFixed(0)}fps`;
-    if (mW > 0 && mH > 0) detSrcText += ` → 输入 ${mW}×${mH}`;
   }
   setSysText("#mdlDetSrc", detSrcText);
+  setSysText("#mdlDetInput", mW > 0 && mH > 0 ? `${mW}×${mH}` : "--");
 
   // 当前系统：自动探测的 OS / 架构 / 平台 / 推理后端 / 加速器
   const sysBackendLabel = { rknn: "RKNN", onnx: "ONNXRuntime", torch: "PyTorch" };
