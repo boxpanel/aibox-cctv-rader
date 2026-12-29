@@ -632,6 +632,9 @@ function connectTargets() {
     try {
       const msg = JSON.parse(ev.data);
       relayClock = msg.clock === "relay";
+      // 暂停/卡顿期间保留暂停帧附近的快照：不追加新时间快照，否则 4 秒后暂停帧
+      // 对应的快照被裁剪掉，框会跳到旧/错位目标上。恢复播放后新快照会立即补齐。
+      if (isDisplayFrozen()) return;
       if (Array.isArray(msg.frames)) {
         // 播放时钟版本：一次可能带多条快照，按 ts 顺序入队，供按帧对上号
         for (const [ts, targets] of msg.frames) {
@@ -716,11 +719,19 @@ function pickAt(tsSec) {
   return null;
 }
 
-// 当前屏幕上正在显示那一帧的码流时间。rVFC 还没跑起来或画面卡住时退回
-// 「最近送进播放管线的帧」，保证任何情况下都有可用时间。
+// 当前屏幕上正在显示那一帧的码流时间。只要 rVFC 报过上屏帧，就始终以它为准：
+// 暂停/缓冲卡住时画面停在旧帧，框也必须停在同一帧的时间上——以前 500ms 后回退到
+// relayFrameTs（还在随码流前进）会让框按新帧预测、画在旧画面上，越靠近镜头的车
+// 偏移越大（截图里就是整组框提前/放大）；只有还没收到过任何上屏帧时才退回最新帧。
 function displayTs() {
-  if (presentedTs && performance.now() - presentedAt < 500) return presentedTs;
+  if (presentedTs) return presentedTs;
   return relayFrameTs;
+}
+
+// 画面是否冻结（暂停/播放结束/上屏回调长时间未更新说明在缓冲卡住）
+function isDisplayFrozen() {
+  return presentedTs > 0 && (videoEl.paused || videoEl.ended
+    || (presentedAt > 0 && performance.now() - presentedAt > 400));
 }
 
 // 中继播放时钟：快照 ts 就是它外推到的画面时刻（服务端按每个码流包外推后推送）。
@@ -840,6 +851,7 @@ function overlayLoop() {
   // 服务端画框（H.264 中继）模式下画面已经是服务端渲染帧，直接按这帧
   // 对应的检测时刻取快照，和画面上已画好的框完全重合。
   let wantTs;
+  let frozenNow = false;
   if (directActive || cameraActive) {
     wantTs = Date.now() / 1000 + clockOffset - syncLatency / 1000;
   } else if (relayActive) {
@@ -848,9 +860,12 @@ function overlayLoop() {
     // presentedTs 仍是上一帧，按实测帧间隔提前一帧；显示低通对运动目标另有
     // 速度×TAU 的稳态滞后，一并提前补回，框才不会整体落在车后面。
     const disp = relayClock ? displayTs() : relayFrameTs;
+    // 暂停/缓冲卡住：画面停在 presentedTs 那一帧，不能提前一帧或补平滑提前量，
+    // 否则框会按更晚时间的位置画在冻结画面上（近车偏大/偏移最明显）
+    frozenNow = isDisplayFrozen();
     const lead = presentedFrameDt > 0.004 && presentedFrameDt < 0.05 ? presentedFrameDt : 1 / 60;
     const smoothLead = DISPLAY_SMOOTH ? displaySmoothTau : 0;
-    wantTs = relayClock ? (disp + lead * DISPLAY_LEAD_FRAMES + smoothLead)
+    wantTs = relayClock ? (frozenNow ? disp : disp + lead * DISPLAY_LEAD_FRAMES + smoothLead)
       : (disp ? disp - FRAME_HALF : 0);
   } else {
     syncServerDet();
@@ -985,7 +1000,7 @@ function overlayLoop() {
     // 显示层质量采样（仅运动目标）：显示抖动 = 显示中心相对上一帧速度外推的残差；
     // 显示滞后 = 平滑输出相对「理想位置=raw 按速度回退 tau」的沿运动方向偏差。
     // 由 overlayLoop 汇总后周期上报给自动校准，用于评估 display_smooth_tau 的效果。
-    if (DISPLAY_SMOOTH && clockSnap) {
+    if (DISPLAY_SMOOTH && clockSnap && !frozenNow) {
       const vx = Array.isArray(t.vel) ? Number(t.vel[0]) || 0 : 0;
       const vy = Array.isArray(t.vel) ? Number(t.vel[1]) || 0 : 0;
       const sp = Math.hypot(vx, vy);
