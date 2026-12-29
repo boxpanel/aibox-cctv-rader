@@ -798,7 +798,10 @@ class Tracker:
         det_pairs = []
 
         active_ids = [tid for tid, t in self.tracks.items() if t.active]
-        lost_ids = [tid for tid, t in self.tracks.items() if not t.active]
+        # 失活轨迹参与重新匹配只保留最近 2 秒内丢失的：12 秒保留期里早就不在画面
+        # 附近的旧轨迹每帧都拿来和外框匹配，密集车流下会把跟踪拖慢十倍
+        lost_ids = [tid for tid, t in self.tracks.items()
+                    if not t.active and ts - t.detect_ts <= 2.0]
 
         # 1) 活跃轨迹 + 高分检测：IoU
         pairs, used_t, used_d = self._assign(active_ids, high, ts, self.iou_thr)

@@ -365,8 +365,16 @@ class PlateWorker(threading.Thread):
                     # 不占用检测线程；裁图失败则跳过本次识别
                     if prepare is not None and crop is None:
                         try:
-                            crop, offset = prepare()
+                            pres = prepare()
                         except Exception:
+                            pres = None
+                        if pres:
+                            if len(pres) >= 4:
+                                # 延迟裁图同时更新取图帧的车辆框与车牌提示（按快照时刻外推后）
+                                crop, offset, ref_bbox, hint = pres[0], pres[1], pres[2], pres[3]
+                            else:
+                                crop, offset = pres[0], pres[1]
+                        else:
                             crop, offset = None, (0, 0)
                         if crop is None or getattr(crop, "size", 0) == 0:
                             continue
@@ -990,14 +998,21 @@ class Pipeline(threading.Thread):
         # active_only：/ws/targets 只推正在跟踪的目标，旧轨迹不占带宽、也不会
         # 让前端拿一堆凝固的框去猜哪条该画。
         # max_extrap：外推上限，中继推送要跨过一个检测周期，比默认值大。
-        if max_extrap is None:
+        if active_only:
+            # 只序列化活动目标：to_dict 会做外推（含光流），把大量失活/陈旧轨迹
+            # 也算一遍会在密集车流里把快照推送拖到十几毫秒
+            if max_extrap is None:
+                tracks = [t.to_dict(now) for t in tracker.tracks.values()
+                          if t.confirmed and t.active]
+            else:
+                tracks = [t.to_dict(now, max_extrap) for t in tracker.tracks.values()
+                          if t.confirmed and t.active]
+        elif max_extrap is None:
             tracks = [t.to_dict(now) for t in tracker.tracks.values()
                       if t.confirmed and (t.active or now - t.last_seen < 1.5)]
         else:
             tracks = [t.to_dict(now, max_extrap) for t in tracker.tracks.values()
                       if t.confirmed and (t.active or now - t.last_seen < 1.5)]
-        if active_only:
-            tracks = [t for t in tracks if t["active"]]
         # 雷达辅助发现：雷达有、摄像头还没检出（或大车远处漏检）的目标投影成候选框
         try:
             used_rids = {t.radar_id for t in tracker.tracks.values()

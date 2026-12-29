@@ -384,6 +384,7 @@ class RelayPipeline(threading.Thread):
         self._timing_win: dict[str, deque] = {}
         # 原生引擎 C++ 各段累计统计的上次快照，用于差分还原每帧样本
         self._cpp_prev: dict[str, tuple[int, float]] = {}
+        self._dbg_tracks = 0
         # 自动校准：在线监测框贴合/滞后/抖动并自优化跟踪与显示平滑参数
         self._autotuner = AutoTuner(on_apply=self._apply_autotune)
         self._at_thread: threading.Thread | None = None
@@ -2524,12 +2525,17 @@ class RelayPipeline(threading.Thread):
 
                 now = time.time()
                 t0 = time.perf_counter()
+                t_upd = time.perf_counter()
                 tracker.update(detections, now, ts=ts)
+                self._ema_timing("trk_upd_ms", (time.perf_counter() - t_upd) * 1000.0)
+                self._dbg_tracks = len(tracker.tracks)
                 # 雷达目标按地面位置匹配到活动车辆轨迹，挂上雷达 ID/距离/速度
+                t_rad = time.perf_counter()
                 try:
                     radar_mod.manager.match_tracker(tracker, ts)
                 except Exception:
                     log.debug("雷达匹配失败", exc_info=True)
+                self._ema_timing("radar_ms", (time.perf_counter() - t_rad) * 1000.0)
                 # 按设备负载自适应调整 OCR 间隔（仅轻量化档位生效），避免 OCR 抢 NPU/CPU
                 if now - self._adapt_at >= 5.0:
                     self._adapt_at = now
@@ -2538,7 +2544,9 @@ class RelayPipeline(threading.Thread):
                 # 避免检测线程被 OCR 预处理拖慢而让框更滞后
                 if now >= self._ocr_next:
                     self._ocr_next = now + self._ocr_gap
+                    t_ocr = time.perf_counter()
                     self._queue_ocr(tracker, ts)
+                    self._ema_timing("ocrq_ms", (time.perf_counter() - t_ocr) * 1000.0)
                 _timer_detect.add("跟踪+排队", time.perf_counter() - t0)
                 self._ema_timing("py_track_ms", (time.perf_counter() - t0) * 1000.0)
 
@@ -2669,6 +2677,89 @@ class RelayPipeline(threading.Thread):
             req4k = self._request_4k_frame(float(ts))
             use_4k_frame = True
             snap_ts = float(ts)
+        # 原生引擎单流（本地文件 / RTSP / 1080p 源）路径：抓快照等帧 + 裁图都放到
+        # OCR 线程里做，检测线程只登记任务。以前在检测线程同步等 _fast_snapshot(40ms)
+        # 再裁图，每轮 OCR 都会卡住检测线程几十毫秒，密集车流下检测帧率骤降、外推
+        # 距离变长，框就会整体偏移/偏大
+        if not use_4k_frame and self._fast is not None:
+            t_all = time.perf_counter()
+            fast_w = int(self._fast_w or 0)
+            coord_scale = 1.0
+            if fast_w > 0 and self._src_w and fast_w != int(self._src_w):
+                coord_scale = float(self._src_w) / float(fast_w)
+            shared_fast = {"tried": False, "yuv": None, "snap_ts": None}
+            for track in pending:
+                ref_bbox = list(track.bbox)
+                vel = list(getattr(track, "vel", (0.0, 0.0)) or (0.0, 0.0))
+                det_ts = float(getattr(track, "detect_ts", 0.0) or 0.0)
+                stale = plate_stale(track)
+                hint0 = None if stale else plate_hint(track)
+
+                def _make_fast_prepare(ref_bbox=ref_bbox, vel=vel, det_ts=det_ts,
+                                       hint0=hint0, coord_scale=coord_scale):
+                    def _prepare():
+                        if not shared_fast["tried"]:
+                            shared_fast["tried"] = True
+                            vf2, snap_ts2 = self._fast_snapshot(90, min_ts=ts)
+                            shared_fast["snap_ts"] = snap_ts2
+                            if vf2 is not None:
+                                try:
+                                    fmt_name = getattr(vf2.format, "name", "")
+                                    if fmt_name != "yuv420p":
+                                        vf2 = vf2.reformat(format="yuv420p")
+                                    shared_fast["yuv"] = vf2
+                                except Exception:
+                                    shared_fast["yuv"] = None
+                        yuv = shared_fast["yuv"]
+                        if yuv is None:
+                            return None
+                        snap_ts2 = shared_fast["snap_ts"]
+                        dt = 0.0
+                        if snap_ts2 and det_ts > 0:
+                            dt = max(0.0, min(0.3, float(snap_ts2) - det_ts))
+                        bb = [ref_bbox[0] + vel[0] * dt, ref_bbox[1] + vel[1] * dt,
+                              ref_bbox[2], ref_bbox[3]]
+                        hint = None
+                        if hint0 is not None:
+                            hb0 = hint0.get("bbox") if isinstance(hint0, dict) else hint0
+                            hq0 = hint0.get("quad") if isinstance(hint0, dict) else None
+                            if hb0:
+                                hb2 = [hb0[0] + vel[0] * dt, hb0[1] + vel[1] * dt,
+                                       hb0[2], hb0[3]]
+                                if coord_scale != 1.0:
+                                    hb2 = [float(v) / coord_scale for v in hb2]
+                                hq2 = None
+                                if hq0:
+                                    hq2 = [[(float(p[0]) + vel[0] * dt) / coord_scale,
+                                            (float(p[1]) + vel[1] * dt) / coord_scale]
+                                           for p in hq0]
+                                hint = {"bbox": hb2, "quad": hq2} if hq2 else hb2
+                        bbox_frame = ([float(v) / coord_scale for v in bb]
+                                      if coord_scale != 1.0 else list(bb))
+                        try:
+                            crop, off = _crop_roi_yuv420p(yuv, bbox_frame)
+                        except Exception:
+                            crop, off = None, (0, 0)
+                        if crop is None:
+                            try:
+                                full_img = yuv.to_ndarray(format="bgr24")
+                                crop, off = extract_region(full_img, bbox_frame)
+                            except Exception:
+                                return None
+                        if crop is None:
+                            return None
+                        return crop, off, bb, hint
+                    return _prepare
+
+                self._plate.submit(track, None, (0, 0), hint0, coord_scale=coord_scale,
+                                   ref_bbox=ref_bbox, prepare=_make_fast_prepare())
+                track.ocr_last = now
+                count += 1
+                if count >= self._ocr_batch:
+                    break
+            if count:
+                _timer_ocr.add("排队总耗时", time.perf_counter() - t_all)
+            return
         if not use_4k_frame:
             if self._fast is not None:
                 vf, snap_ts = self._fast_snapshot(40, min_ts=ts)

@@ -480,6 +480,13 @@ def status():
                 "far_pass": getattr(p, "_stat_far_pass", 0),
                 "far_det": getattr(p, "_stat_far_det", 0),
                 "det_loops": getattr(p, "_stat_det_loops", 0),
+                "track_n": getattr(p, "_dbg_tracks", 0),
+                "py_timing": {
+                    k: round(float(v), 2)
+                    for k, v in (getattr(p, "_timing", {}) or {}).items()
+                    if k in ("py_prep_ms", "trk_upd_ms", "radar_ms", "ocrq_ms",
+                             "py_track_ms", "py_snap_ms", "py_push_ms", "lag_ms")
+                },
                 "far_err": getattr(p, "_stat_far_err", 0),
                 "far_err_msg": getattr(p, "_stat_far_err_msg", ""),
                 "ocr4k": {

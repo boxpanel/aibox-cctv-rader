@@ -807,7 +807,7 @@ class RadarManager:
         vehicles = [t for t in tracker.tracks.values()
                     if t.active and t.cls in VEHICLE_CLASSES]
         if calib is None:
-            for tr in tracker.tracks.values():
+            for tr in vehicles:
                 self._clear_binding(tr)
                 self._clear_ground(tr)
             return
@@ -827,14 +827,14 @@ class RadarManager:
                 tr.ground_ts = ts
 
         if mode == "off":
-            for tr in tracker.tracks.values():
+            for tr in vehicles:
                 self._clear_binding(tr)
             return
 
         targets = self.active_targets(ts, max_age=0.8)
 
         if not targets:
-            for tr in tracker.tracks.values():
+            for tr in vehicles:
                 if getattr(tr, "radar_id", None) and ts - tr.radar_match_ts > MATCH_TTL:
                     self._clear_binding(tr)
             return

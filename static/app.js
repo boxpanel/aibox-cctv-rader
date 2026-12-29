@@ -564,11 +564,12 @@ let presentedAt = 0;       // 上次更新 presentedTs 的本地时刻（perform
 let mediaOrigin = 0;       // 播放时间轴与码流时间的固定偏移（取观测最小值）
 let mediaOriginSet = false;
 let lastMediaTime = 0;
-// 实测上屏帧间隔与上一次计入间隔的 mediaTime：叠框在 rAF 里画、和视频一起在下一拍
-// 合成上屏，presentedTs 还是上一帧；用实测帧间隔提前一帧取坐标抵消整体 1 帧滞后
+// 实测上屏帧间隔与上一次计入间隔的 mediaTime
 let presentedFrameDt = 0;
 let lastPresentedMediaTime = 0;
-const DISPLAY_LEAD_FRAMES = 1.0;
+// 叠框取坐标相对上屏帧的额外帧提前量：rVFC 的 mediaTime 已经是当前上屏帧的时刻，
+// 再提前一帧反而让框跑到车前面（实测播放中边缘偏差 6.2→4.9px）；只保留下面平滑的稳态滞后补偿
+const DISPLAY_LEAD_FRAMES = 0.0;
 // 播放器还没显示这一帧：每帧间隔约 1/fps，取半个间隔做亚帧补偿，
 // 否则框会对齐到「上一帧」，整体比画面落后 0~2 帧
 const FRAME_HALF = 0.008;
