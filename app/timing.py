@@ -58,12 +58,21 @@ class SegmentTimer:
         self._lock = threading.Lock()
         self._sums: dict[str, float] = {}
         self._counts: dict[str, int] = {}
+        self._avg: dict[str, float] = {}
         self._last = time.perf_counter()
+
+    def snapshot(self) -> dict[str, float]:
+        """返回各段耗时的长期均值(ms)，供页面展示；无样本的段不返回。"""
+        with self._lock:
+            return {k: round(v * 1000.0, 2) for k, v in self._avg.items()}
 
     def add(self, name: str, dt: float) -> None:
         with self._lock:
             self._sums[name] = self._sums.get(name, 0.0) + dt
             self._counts[name] = self._counts.get(name, 0) + 1
+            # 长期均值单独维护：日志窗口每 interval 秒清零，不能用于页面展示
+            old = self._avg.get(name)
+            self._avg[name] = dt if old is None else old + (dt - old) * 0.1
             now = time.perf_counter()
             if now - self._last < self.interval:
                 return

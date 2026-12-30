@@ -219,6 +219,12 @@ button.ghost:disabled { opacity: 0.35; cursor: not-allowed; }
 .flow-sub { font-size: 9.5px; color: #6b7d8f; font-family: var(--mono); }
 .flow-sub b { font-weight: 500; color: #93a7b9; }
 .flow-note { font-size: 9.5px; color: #5c6c7c; margin-top: -1px; }
+/* 细分耗时：主链路卡片下方的分组标题与紧凑卡片 */
+.flow-group-title {
+  font-size: 10px; color: #6b7d8f; letter-spacing: 0.5px;
+  margin: 4px 0 -2px; padding-top: 4px; border-top: 1px dashed #22313f;
+}
+.flow-card.flow-detail { padding: 5px 9px; gap: 3px; background: rgba(22, 34, 46, 0.55); }
 .flow-total {
   display: flex; flex-direction: column; gap: 2px;
   margin-top: 6px; padding: 7px 9px;

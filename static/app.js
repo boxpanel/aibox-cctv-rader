@@ -1685,6 +1685,7 @@ function renderPipelineTiming(pt) {
   const totalEl = $("#flowTotal");
   if (!list) return;
   const stages = pt && Array.isArray(pt.stages) ? pt.stages : [];
+  const detailGroups = pt && Array.isArray(pt.detail_groups) ? pt.detail_groups : [];
   const hasAny = stages.some((s) => s && typeof s.ms === "number" && isFinite(s.ms));
   if (!stages.length || !hasAny) {
     if (lastFlowHtml !== "empty") {
@@ -1694,15 +1695,19 @@ function renderPipelineTiming(pt) {
     if (totalEl) totalEl.hidden = true;
     return;
   }
-  const maxMs = Math.max(1, ...stages.map((s) =>
-    (s && typeof s.ms === "number" && isFinite(s.ms) ? s.ms : 0)));
   const num = (v) => (typeof v === "number" && isFinite(v) ? v : null);
+  const allMs = stages.map((s) => (s && num(s.ms) !== null ? s.ms : 0));
+  detailGroups.forEach((g) => {
+    const items = g && Array.isArray(g.items) ? g.items : [];
+    items.forEach((it) => { if (it && num(it.ms) !== null) allMs.push(it.ms); });
+  });
+  const maxMs = Math.max(1, ...allMs);
   const fmt = (v) => (num(v) !== null ? v.toFixed(v >= 100 ? 0 : 1) : "--") + " ms";
   const subLine = (p95, jit) => {
     const p = num(p95), j = num(jit);
     return `p95 <b>${fmt(p)}</b> · 抖动 <b>${j !== null ? "±" + fmt(j) : "--"}</b>`;
   };
-  const html = stages.map((s) => {
+  const stageHtml = stages.map((s) => {
     const has = s && typeof s.ms === "number" && isFinite(s.ms);
     const w = has ? Math.max(3, Math.min(100, (s.ms / maxMs) * 100)) : 0;
     const slow = has && s.ms >= 20 ? " slow" : "";
@@ -1716,6 +1721,27 @@ function renderPipelineTiming(pt) {
       ${s.note ? `<div class="flow-note">${escapeHtml(s.note)}</div>` : ""}
     </div>`;
   }).join("");
+  const detailHtml = detailGroups.map((g) => {
+    const items = (g && Array.isArray(g.items) ? g.items : [])
+      .filter((it) => it && num(it.ms) !== null);
+    if (!items.length) return "";
+    const rows = items.map((it) => {
+      const w = Math.max(3, Math.min(100, (it.ms / maxMs) * 100));
+      const slow = it.ms >= 20 ? " slow" : "";
+      const hasSub = num(it.p95) !== null || num(it.jitter) !== null;
+      return `<div class="flow-card flow-detail">
+        <div class="flow-row">
+          <div class="flow-path"><span class="to">${escapeHtml(it.name || "")}</span></div>
+          <span class="flow-ms${slow}">${fmt(it.ms)}</span>
+        </div>
+        <div class="flow-bar"><i style="width:${w.toFixed(1)}%"></i></div>
+        ${hasSub ? `<div class="flow-sub">${subLine(it.p95, it.jitter)}</div>` : ""}
+        ${it.note ? `<div class="flow-note">${escapeHtml(it.note)}</div>` : ""}
+      </div>`;
+    }).join("");
+    return `<div class="flow-group-title">${escapeHtml(g.title || "细分耗时")}</div>${rows}`;
+  }).join("");
+  const html = stageHtml + detailHtml;
   if (html !== lastFlowHtml) {
     list.innerHTML = html;
     lastFlowHtml = html;

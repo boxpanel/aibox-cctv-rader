@@ -984,10 +984,62 @@ class RelayPipeline(threading.Thread):
         stream_lag = None
         if self._stream_ts > 0 and self._last_detect_ts > 0:
             stream_lag = round(max(0.0, self._stream_ts - self._last_detect_ts) * 1000.0, 1)
+        # 细分耗时：同样占用时间、但不在上面主链路卡片里逐项展示的项目
+        detail_groups = []
+        if fast.get("inferred"):
+            eng_items = []
+            for label, key, note, fb in (
+                ("等空闲缓冲", "wait_free_ms", "推理 bank 都在用，等上一帧释放",
+                 float(fast.get("wait_free_ms") or 0.0)),
+                ("推理绑定输入", "setio_ms", "rknn_set_io_mem / 输入就绪",
+                 float(fast.get("setio_ms") or 0.0)),
+                ("推理执行", "run_ms", "RKNN 双核 NPU", float(fast.get("run_ms") or 0.0)),
+                ("推理取输出", "get_ms", "等待推理输出", float(fast.get("get_ms") or 0.0)),
+            ):
+                d = self._stat_or_fallback(key, fb)
+                if d["ms"] is not None:
+                    eng_items.append({"name": label, "note": note, **d})
+            if eng_items:
+                detail_groups.append({"title": "C++ 引擎细分", "items": eng_items})
+        py_items = []
+        for label, key, note in (
+            ("检测结果整理", "py_prep_ms", "格式化/坐标换算"),
+            ("跟踪更新", "trk_upd_ms", "ByteTrack 关联+卡尔曼"),
+            ("雷达匹配", "radar_ms", "雷达目标挂到轨迹"),
+            ("跟踪段合计", "py_track_ms", "含跟踪+雷达+OCR 排队"),
+            ("快照生成", "py_snap_ms", "生成推送目标列表"),
+            ("OCR 排队", "ocrq_ms", "准备快照并投递后台 OCR"),
+            ("OCR 取帧时间差", "ocr_dt_ms", "OCR 取到帧与检测帧时间差（含排队）"),
+            ("引擎整段耗时", "engine_ms", "含解码/缩放/推理/排队"),
+        ):
+            d = self._stat_or_fallback(key)
+            if d["ms"] is not None:
+                py_items.append({"name": label, "note": note, **d})
+        if py_items:
+            detail_groups.append({"title": "Python 侧细分", "items": py_items})
+        diag_items = []
+        for timer in (_timer_detect, _timer_decode, _timer_ocr):
+            try:
+                snap = timer.snapshot()
+            except Exception:
+                snap = {}
+            for name, ms in snap.items():
+                diag_items.append({"name": f"{timer.tag}·{name}", "ms": ms,
+                                   "p95": None, "jitter": None})
+        if diag_items:
+            detail_groups.append({"title": "诊断分段（趋势均值）", "items": diag_items})
+        other_items = []
+        if stream_lag is not None:
+            other_items.append({"name": "码流滞后", "ms": stream_lag,
+                                "p95": None, "jitter": None,
+                                "note": "已发出码流领先最后一次检测的时长"})
+        if other_items:
+            detail_groups.append({"title": "其它", "items": other_items})
         return {
             "available": bool(total is not None or fast.get("inferred")),
             "mode": "native" if fast.get("inferred") else "py",
             "stages": stages,
+            "detail_groups": detail_groups,
             "total_ms": total,
             "total_p95": total_s["p95"],
             "total_jitter": total_s["jitter"],
