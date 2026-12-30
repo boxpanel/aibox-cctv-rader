@@ -46,6 +46,7 @@ struct BackendStats {
     int32_t state = 0;
     int32_t busy_banks = 0;    // 统计时刻被占用（就绪/推理中）的 bank 数
     double dec_ms = 0.0;       // 送包→MPP 解码出帧的平均耗时（含解码重排）
+    uint64_t dec_n = 0;        // 上述平均值的样本数（用于差分出逐帧样本）
 };
 
 class IDetectorBackend {

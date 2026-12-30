@@ -1208,6 +1208,7 @@ public:
             st.setio_ms = st_inferred ? t_setio / st_inferred : 0.0;
             st.last_count = last_count;
             st.dec_ms = n_dec ? t_dec / (double)n_dec : 0.0;
+            st.dec_n = n_dec;
         }
         st.dropped = dropped.load();
         st.in_w = inW;
@@ -1415,6 +1416,7 @@ int fastdet_stats(void* h, FastDetStats* st) {
     st->npu_cores = bs.npu_cores;
     st->busy_banks = bs.busy_banks;
     st->dec_ms = bs.dec_ms;
+    st->dec_n = bs.dec_n;
     return 0;
 }
 

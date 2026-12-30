@@ -838,6 +838,8 @@ class RelayPipeline(threading.Thread):
         groups = (
             ("frames", ("rga_ms", "wait_free_ms")),
             ("inferred", ("setio_ms", "run_ms", "get_ms", "post_ms")),
+            # 解码耗时（跳过热身的累计均值）按样本数差分出逐帧样本，供 p95/抖动
+            ("dec_n", ("dec_ms",)),
         )
         for cnt_key, names in groups:
             cnt = int(st.get(cnt_key) or 0)
@@ -930,29 +932,36 @@ class RelayPipeline(threading.Thread):
             infer_fb = (float(fast.get("setio_ms") or 0.0) + float(fast.get("run_ms") or 0.0)
                         + float(fast.get("get_ms") or 0.0))
             post_fb = float(fast.get("post_ms") or 0.0)
-            # 送检→解码出帧：引擎实测耗时减去 C++ 已知各段（含解码预读/排队）
+            # 送检→解码出帧：C++ 实测的 MPP 解码/重排耗时；与 engine_ms 的剩余差额
+            # 是结果排队/等 Python 来取的时间（Python 消费慢会直接体现在这一段）
             eng = self._win_stat("engine_ms")
             rga_s = self._stat_or_fallback("rga_ms", rga_fb)
             infer_s = self._stat_or_fallback("infer_ms", infer_fb)
             post_s = self._stat_or_fallback("post_ms", post_fb)
+            dec_fb = float(fast.get("dec_ms") or 0.0)
+            dec_s = self._stat_or_fallback("dec_ms", dec_fb)
             if eng is not None:
                 em, ep, ej = eng
+                dv = dec_s["ms"] or dec_fb
                 rv = rga_s["ms"] or rga_fb
                 iv = infer_s["ms"] or infer_fb
                 pv = post_s["ms"] or post_fb
-                dec_s = {
-                    "ms": round(max(0.0, em - (rv + iv + pv)), 2),
-                    "p95": round(max(0.0, ep - (rv + iv + pv)), 2),
+                wait_s = {
+                    "ms": round(max(0.0, em - (dv + rv + iv + pv)), 2),
+                    "p95": round(max(0.0, ep - (dv + rv + iv + pv)), 2),
                     "jitter": round(ej, 2),
                 }
                 eng_s = {"ms": round(em, 2), "p95": round(ep, 2), "jitter": round(ej, 2)}
             else:
-                dec_s = self._stat_or_fallback("engine_ms")
-                eng_s = dec_s
-            stages.append({"from": "码流送检", "to": "解码出帧", "note": "含解码与排队", **dec_s})
+                wait_s = {"ms": None, "p95": None, "jitter": None}
+                eng_s = self._stat_or_fallback("engine_ms")
+            stages.append({"from": "码流送检", "to": "解码出帧",
+                           "note": "MPP 解码/重排", **dec_s})
             stages.append({"from": "解码出帧", "to": "RGA 缩放", **rga_s})
             stages.append({"from": "模型输入就绪", "to": "AI 推理完成", **infer_s})
             stages.append({"from": "推理输出", "to": "检测框后处理", **post_s})
+            stages.append({"from": "后处理完成", "to": "Python 取帧",
+                           "note": "结果排队/消费等待", **wait_s})
         else:
             det_ms = float(getattr(self._detector, "last_infer_ms", 0.0) or 0.0)
             stages.append({"from": "检测帧", "to": "AI 推理",

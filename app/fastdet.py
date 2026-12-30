@@ -82,6 +82,7 @@ class _Stats(ctypes.Structure):
         ("npu_cores", ctypes.c_int32),
         ("busy_banks", ctypes.c_int32),
         ("dec_ms", ctypes.c_double),
+        ("dec_n", ctypes.c_uint64),
     ]
 
 
@@ -329,6 +330,7 @@ class FastDet:
             "out_c": int(st.out_c), "out_n": int(st.out_n),
             "npu_cores": int(st.npu_cores),
             "dec_ms": float(st.dec_ms),
+            "dec_n": int(st.dec_n),
         }
 
     def close(self):

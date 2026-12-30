@@ -60,6 +60,7 @@ typedef struct FastDetStats {
     int32_t npu_cores;    /* 实际启用的 NPU context 数 */
     int32_t busy_banks;   /* 统计时刻被占用（就绪/推理中）的 bank 数 */
     double dec_ms;        /* 送包→解码出帧平均耗时（含解码与 B 帧重排） */
+    uint64_t dec_n;       /* dec_ms 的样本数（差分算 p95/抖动用） */
 } FastDetStats;
 
 /* 创建引擎：加载 .rknn、分配两个 rknn 输入内存、启动解码+推理线程。
