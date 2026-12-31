@@ -7,6 +7,7 @@
 from __future__ import annotations
 
 import logging
+import os
 import re
 import threading
 import time
@@ -33,6 +34,17 @@ PLATE_CHINESE = set("京津沪渝冀豫云辽黑湘皖鲁新苏浙赣鄂桂甘�
 
 # 输入长边归一化尺寸：车牌字符太小读不出，太大又拖慢检测
 OCR_LONG_SIDE = 640
+
+
+def _generic_ocr_enabled() -> bool:
+    """通用 OCR（RapidOCR/EasyOCR，CPU）兜底开关：CCTV_OCR_GENERIC=0/off 关闭。
+
+    RapidOCR 在 CPU 上每次兜底要几百毫秒且会在 Python 层反复占用 GIL，多车并发时
+    会把检测线程的跟踪/快照拖慢、4K 检测帧率从 60 掉到 50 附近；专用车牌模型可用时
+    可按需关闭，或由调用方控制兜底频率。
+    """
+    return str(os.environ.get("CCTV_OCR_GENERIC", "1")).strip().lower() not in (
+        "0", "off", "false", "no")
 
 
 def _looks_like_plate(text: str) -> bool:
@@ -256,17 +268,45 @@ def _plate_crop_from_bbox(crop, bbox, offset):
     return crop[y1:y2, x1:x2].copy(), (ox + x1, oy + y1)
 
 
-def read_plate_crop(crop, offset, min_conf: float = 0.3, hint=None):
+def read_plate_crop(crop, offset, min_conf: float = 0.3, hint=None, locate_only: bool = False):
     """对车辆区域做车牌识别：先定位车牌，再识别文字。
 
     hint 为上一轮定位到的车牌框（整帧坐标）：先用它做一次单帧 CRNN 快速
     识别，通过就不再重跑车牌检测；否则走完整流程。
+    locate_only=True：只刷新车牌位置（已读好车牌，车身框缩放/视角变化时用），
+    只跑车牌检测不跑 CRNN，返回带 det_conf 的纯位置结果（text 为空）。
     车牌模型没读出高置信度有效号码时，用通用 OCR 兜底（优先在检测到的
     车牌小图上识别，再退回车辆下半区）；仍然读不出，就把检测到的车牌
     位置返回（前端可以先画出车牌框）。
     """
     if crop is None or crop.size == 0:
         return None
+
+    if locate_only:
+        t0 = time.perf_counter()
+        cands = []
+        try:
+            from . import plate as plate_mod
+            cands = plate_mod.locate_crop(crop, offset)
+        except Exception as exc:
+            log.warning("车牌位置刷新失败: %s", exc)
+        _timer.add("专用模型", time.perf_counter() - t0)
+        if not cands:
+            return None
+        best = cands[0]
+        _timer.add("入口总耗时", time.perf_counter() - t0)
+        return {
+            "text": "",
+            "ok": False,
+            "valid": False,
+            "conf": 0.0,
+            "det_conf": float(best.get("det_conf") or 0.0),
+            "bbox": [round(float(v), 1) for v in best["bbox"]],
+            "quad": best.get("quad"),
+            "image": b"",
+            "raw_image": b"",
+            "color": "",
+        }
 
     t0 = time.perf_counter()
     hint_bbox, hint_quad = hint, None
@@ -336,24 +376,25 @@ def read_plate_crop(crop, offset, min_conf: float = 0.3, hint=None):
     # 优先在车牌检测框裁出的小图上识别，字更大、背景更干净；否则退回车辆下半区。
     ocr_res = None
     t1 = time.perf_counter()
-    for r in results[:1]:
-        if not r.get("bbox"):
-            continue
-        sub = _plate_crop_from_bbox(crop, r["bbox"], offset)
-        if sub is None:
-            continue
-        ocr_res = _read_plate_crop_ocr(sub[0], sub[1], min_conf)
-    if ocr_res is None or not ocr_res.get("valid"):
-        y0 = int(crop.shape[0] * 0.45)
-        cand = _read_plate_crop_ocr(
-            crop[y0:, :], (offset[0], offset[1] + y0), min_conf
-        )
-        if cand and (
-            ocr_res is None
-            or (cand.get("valid"), cand["conf"]) > (ocr_res.get("valid"), ocr_res["conf"])
-        ):
-            ocr_res = cand
-    _timer.add("通用OCR", time.perf_counter() - t1)
+    if _generic_ocr_enabled():
+        for r in results[:1]:
+            if not r.get("bbox"):
+                continue
+            sub = _plate_crop_from_bbox(crop, r["bbox"], offset)
+            if sub is None:
+                continue
+            ocr_res = _read_plate_crop_ocr(sub[0], sub[1], min_conf)
+        if ocr_res is None or not ocr_res.get("valid"):
+            y0 = int(crop.shape[0] * 0.45)
+            cand = _read_plate_crop_ocr(
+                crop[y0:, :], (offset[0], offset[1] + y0), min_conf
+            )
+            if cand and (
+                ocr_res is None
+                or (cand.get("valid"), cand["conf"]) > (ocr_res.get("valid"), ocr_res["conf"])
+            ):
+                ocr_res = cand
+        _timer.add("通用OCR", time.perf_counter() - t1)
 
     ok_results = [r for r in results if r.get("ok")]
     if ok_results:

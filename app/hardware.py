@@ -4,11 +4,14 @@
 把本机硬件归一成 5 个标准 profile，并给出底层后端配置与资源策略：
 
     profile              触发条件                         检测流    模型输入     后端
-    gpu_ultra            独显且显存 >= 6GB                 4K 原生   1280x736    desktop_gpu
-    gpu_standard         独显 < 6GB / 核显 / CPU 兜底       1080p     640x384     desktop_gpu
-    npu_dual_highres     RK3576/RK3588 且内存 >= 8GB        1080p     640x384     rockchip_npu (多核)
-    npu_single_sniper    RK3568 + CCTV_SCENE=small_target  720p+4K   640x384     rockchip_npu (1核)
-    npu_single_balanced  RK3568 默认                        720p      320x192     rockchip_npu (1核)
+    gpu_ultra            独显且显存 >= 6GB                 4K 原生   960x960*    desktop_gpu
+    gpu_standard         独显 < 6GB / 核显 / CPU 兜底       1080p     960x544*    desktop_gpu
+    npu_dual_highres     RK3576/RK3588 且内存 >= 8GB        1080p     960x544     rockchip_npu (多核)
+    npu_single_sniper    RK3568 + CCTV_SCENE=small_target  720p+4K   960x544     rockchip_npu (1核)
+    npu_single_balanced  RK3568 默认                        720p      960x544     rockchip_npu (1核)
+
+表中模型输入是默认模型（YOLO26s）的占位值；* 桌面 PyTorch 按设备动态取 960/640
+方形输入，运行时 route()/policy() 会用实际加载检测器的尺寸覆盖该字段。
 
 环境变量覆盖：CCTV_PROFILE、CCTV_SCENE、CCTV_DETECT_STREAM、CCTV_DETECT_QUALITY、
 CCTV_OCR_EDGE_GAP、CCTV_CV2_THREADS。
@@ -40,37 +43,39 @@ _PROFILES: dict[str, dict] = {
     "gpu_ultra": {
         "backend": "desktop_gpu", "decode": "nvdec+cuda+npp+tensorrt",
         "detect_quality": "source", "dual_stream": False,
-        "model": "yolo11s", "input": [1280, 736], "target_fps": 60,
+        "model": "yolo26s", "input": [960, 960], "target_fps": 60,
         "light_ocr": False, "ocr_gap": 0.25, "ocr_batch": 2, "cv2_threads": 0,
     },
     "gpu_standard": {
         "backend": "desktop_gpu", "decode": "hwdec+ort/trt",
         "detect_quality": "1080p", "dual_stream": False,
-        "model": "yolo11n", "input": [640, 384], "target_fps": 60,
+        "model": "yolo26s", "input": [960, 544], "target_fps": 60,
         "light_ocr": False, "ocr_gap": 0.25, "ocr_batch": 2, "cv2_threads": 0,
     },
     "npu_dual_highres": {
         "backend": "rockchip_npu", "decode": "mpp+rga",
         "detect_quality": "1080p", "dual_stream": True,
-        "model": "yolo11n", "input": [640, 384], "target_fps": 60,
-        "light_ocr": False, "ocr_gap": 0.25, "ocr_batch": 3, "cv2_threads": 0,
+        "model": "yolo26s", "input": [960, 544], "target_fps": 60,
+        # OCR 与主检测共用两个 NPU 核：批量/间隔压小一点，避免连续 OCR 把检测推理
+        # 从 26ms 拖到 30ms+、帧率压在 50 附近（自适应间隔仍会按帧率再放宽）
+        "light_ocr": False, "ocr_gap": 1.0, "ocr_batch": 2, "cv2_threads": 0,
     },
     "npu_single_sniper": {
         "backend": "rockchip_npu", "decode": "mpp+rga",
         "detect_quality": "720p", "dual_stream": True, "sniper": True,
-        "model": "yolo11n", "input": [640, 384], "target_fps": 50,
+        "model": "yolo26s", "input": [960, 544], "target_fps": 50,
         "light_ocr": True, "ocr_gap": 2.0, "ocr_batch": 1, "cv2_threads": 1,
     },
     "npu_single_balanced": {
         "backend": "rockchip_npu", "decode": "mpp+rga",
         "detect_quality": "720p", "dual_stream": True, "sniper": False,
-        "model": "yolo11n", "input": [320, 192], "target_fps": 60,
+        "model": "yolo26s", "input": [960, 544], "target_fps": 60,
         "light_ocr": True, "ocr_gap": 2.0, "ocr_batch": 1, "cv2_threads": 1,
     },
     "cpu": {
         "backend": "cpu", "decode": "soft",
         "detect_quality": "", "dual_stream": False,
-        "model": "yolo11n", "input": [640, 640], "target_fps": 30,
+        "model": "yolo26s", "input": [640, 640], "target_fps": 30,
         "light_ocr": False, "ocr_gap": 1.0, "ocr_batch": 1, "cv2_threads": 0,
     },
 }
@@ -413,6 +418,39 @@ def tier_for(device: str = "") -> str:
     return _LEGACY_TIER.get(select_profile(device), "cpu")
 
 
+def _loaded_model_info() -> tuple[str, list[int] | None]:
+    """当前实际加载检测模型的名称与输入尺寸 [w, h]；未加载时返回空。
+
+    profile 表里的 model/input 只是默认占位：模型可被云端下发/页面切换替换，
+    这里优先从云端同步到的版本名解析模型族，解析不到再用权重文件名。
+    """
+    try:
+        from . import pipeline
+        det = getattr(pipeline, "_detector", None)
+        if det is None:
+            return "", None
+        name = ""
+        try:
+            from . import cloud_sync
+            ver = str(cloud_sync.status().get("det_model_version") or "")
+            m = re.search(r"(yolo\d+[a-z]?)", ver, re.I)
+            if m:
+                name = m.group(1)
+        except Exception:
+            pass
+        if not name:
+            stem = Path(str(getattr(det, "model_path", "") or "")).stem
+            parts = stem.split("_")
+            name = parts[0] if len(parts) >= 2 and parts[1].isdigit() else stem
+        hw = getattr(det, "input_hw", None) or ()
+        inp = None
+        if isinstance(hw, (tuple, list)) and len(hw) == 2:
+            inp = [int(hw[1]), int(hw[0])]
+        return name, inp
+    except Exception:
+        return "", None
+
+
 def route(device: str = "") -> dict:
     """返回当前 profile 的完整路由配置（能力探测 + 后端/解码/推理路径/模型输入）。"""
     name = select_profile(device)
@@ -470,6 +508,11 @@ def route(device: str = "") -> dict:
     prof["capabilities"] = sorted(caps)
     prof["onnx_providers"] = list(info.get("onnx_providers") or [])
     prof["hwdec"] = list(info.get("hwdec") or [])
+    mname, minp = _loaded_model_info()
+    if mname:
+        prof["model"] = mname
+    if minp:
+        prof["input"] = minp
     return prof
 
 
@@ -514,6 +557,12 @@ def policy(device: str = "") -> dict:
             pol["ocr_gap"] = float(env_gap)
         except ValueError:
             pass
+    try:
+        _mname, _minp = _loaded_model_info()
+        if _minp:
+            pol["model_input"] = _minp
+    except Exception:
+        pass
     try:
         # Web 页面选择的检测流参数（环境变量 CCTV_DETECT_QUALITY 优先级更高）
         from . import det_stream

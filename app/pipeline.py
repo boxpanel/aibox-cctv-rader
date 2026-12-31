@@ -359,8 +359,10 @@ class PlateWorker(threading.Thread):
             try:
                 need_text = not (track.plate_valid and track.plate_conf >= PLATE_GOOD_CONF)
                 # 文字已经够好但车身框尺寸变了很多（hint=None，车牌位置可能漂移）时，
-                # 仍要做一次重新定位来刷新黄框位置
+                # 仍要做一次重新定位来刷新黄框位置；此时只定位不识别（省 ~100ms 的
+                # CRNN 与预览编码，让运动中车辆的位置刷新更快、少抢 NPU）
                 if need_text or hint is None:
+                    locate_only = not need_text
                     # 4K 主码流帧的下载/裁图推迟到 OCR 线程执行（reformat 4K 约 40~50ms），
                     # 不占用检测线程；裁图失败则跳过本次识别
                     if prepare is not None and crop is None:
@@ -380,7 +382,10 @@ class PlateWorker(threading.Thread):
                             continue
                     prev_plate = track.plate
                     t0 = time.perf_counter()
-                    result = read_plate_crop(crop, offset, hint=hint)
+                    if locate_only:
+                        result = read_plate_crop(crop, offset, locate_only=True)
+                    else:
+                        result = read_plate_crop(crop, offset, hint=hint)
                     _timer_plate.add("识别", time.perf_counter() - t0)
                     track.ocr_attempts += 1
                     # 裁图帧可能是低分辨率检测流：把 OCR 结果坐标换算回显示坐标
@@ -405,6 +410,9 @@ class PlateWorker(threading.Thread):
                             rel = None
                         result["_rel"] = rel
                     apply_plate_result(track, result, ref_bbox)
+                    if locate_only:
+                        # 纯位置刷新不是新的读牌样本，不上报云端（省一次上报开销）
+                        continue
                     t0 = time.perf_counter()
                     if self._sample_sink is not None:
                         try:
@@ -1013,13 +1021,16 @@ class Pipeline(threading.Thread):
         else:
             tracks = [t.to_dict(now, max_extrap) for t in tracker.tracks.values()
                       if t.confirmed and (t.active or now - t.last_seen < 1.5)]
-        # 雷达辅助发现：雷达有、摄像头还没检出（或大车远处漏检）的目标投影成候选框
+        # 雷达辅助发现：雷达有、摄像头还没检出（或大车远处漏检）的目标投影成候选框；
+        # 雷达未启用/未标定时跳过整段（省掉每帧两次遍历全部轨迹与加锁）
         try:
-            used_rids = {t.radar_id for t in tracker.tracks.values()
-                         if t.active and getattr(t, "radar_id", None) is not None}
-            cap = 0.35 if max_extrap is None else min(max_extrap, 0.65)
-            tracks.extend(radar_mod.manager.extra_snapshot(
-                now, used_rids, tracker.frame_size, max_extrap=cap))
+            mgr = radar_mod.manager
+            if mgr.snapshot_enabled():
+                used_rids = {t.radar_id for t in tracker.tracks.values()
+                             if t.active and getattr(t, "radar_id", None) is not None}
+                cap = 0.35 if max_extrap is None else min(max_extrap, 0.65)
+                tracks.extend(mgr.extra_snapshot(
+                    now, used_rids, tracker.frame_size, max_extrap=cap))
         except Exception:
             log.debug("雷达候选目标生成失败", exc_info=True)
         tracks.sort(key=lambda t: (not t["active"], -t["last_seen"]))

@@ -1212,7 +1212,7 @@ def _sync_model(kind: str, local: Path, reload_fn, keys: tuple[str, str, str, st
                         old_meta = meta_path.read_bytes() if meta_path and meta_path.is_file() else None
                         ok = False
                         try:
-                            det_input._write_model_files(dest, meta_path, data, w)
+                            det_input._write_model_files(dest, meta_path, data, w, input_hw=(w, _h))
                             ok = bool(reload_fn(dest))
                             if not ok:
                                 raise RuntimeError("模型加载/预热未通过")
@@ -1426,7 +1426,11 @@ def update_model_now(kind: str | None = None) -> dict:
     for k, local, reload_fn, keys, target in _model_specs():
         if kind and k != kind:
             continue
-        _sync_model(k, local, reload_fn, keys, target)
+        try:
+            _sync_model(k, local, reload_fn, keys, target)
+        except Exception as exc:
+            # 云端不可达等网络错误不能拖死轮询线程，也不影响本地已有模型继续运行
+            log.warning("模型同步失败(%s): %s", k, exc)
     # 模型热更新结束后立即上报最新指纹，服务端可立刻看到新 sha
     report_model_status()
     return status()

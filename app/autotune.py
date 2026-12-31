@@ -5,6 +5,9 @@
 - lag_ms        检测框相对运动目标的滞后（卡尔曼新息沿运动方向投影 / 速度）
 - jitter_px     检测框中心相对匀速外推的高频残差（1080p 像素）
 - edge_px       框四边与图像梯度峰的偏差（抽样检测帧测量，1080p 像素）
+- fit_ms        外推后框相对图像真实边缘的沿运动时间误差（|dx·v|/|v|²，取窗口中位，
+                 1080p）：把轨迹框按快照帧时刻外推（Tracker.at）后与该帧图像比对，
+                 直接反映浏览器上看到的框（含卡尔曼外推/光流/插值）贴不贴车
 - ghost_ratio   推送目标中外推过久（age 超过阈值）的比例（幽灵框风险）
 - push_lag_ms   外推上限截断导致推送坐标落后主码流的毫秒数
 - flicker_pct   已确认车辆因漏检被隐藏的比例（每 100 次车辆检测更新发生几次）
@@ -20,6 +23,7 @@ from __future__ import annotations
 
 import logging
 import math
+import os
 import threading
 import time
 from collections import deque
@@ -46,7 +50,7 @@ PARAMS = {
         "label": "卡尔曼R(观测)",
     },
     "push_extrap_sec": {
-        "default": 0.15, "min": 0.06, "max": 0.25, "step": 0.02,
+        "default": 0.10, "min": 0.06, "max": 0.25, "step": 0.02,
         "label": "推送外推上限s",
     },
     "lost_hide_sec": {
@@ -66,6 +70,7 @@ WEIGHTS = {
     "lag_ms": (1.0, 25.0),          # 25ms 滞后 = 1
     "jitter_px": (1.0, 10.0),       # 10px@1080p 抖动 = 1
     "edge_px": (1.0, 8.0),          # 8px@1080p 框边偏差 = 1
+    "fit_ms": (1.0, 30.0),          # 30ms 外推后贴合时间误差 = 1
     "ghost_ratio": (1.0, 0.25),     # 25% 外推过久 = 1
     "push_lag_ms": (1.0, 25.0),     # 25ms 推送滞后 = 1
     "flicker_pct": (1.0, 3.0),      # 3% 漏检闪没 = 1
@@ -74,11 +79,14 @@ WEIGHTS = {
 }
 
 # 每个可调参数只比较它真正影响的指标：避免无关指标（车流密度波动大的边缘/闪没等）
-# 稀释对比灵敏度，A/B 判断更稳
+# 稀释对比灵敏度，A/B 判断更稳。
+# fit_ms（外推后的画面贴合）必须参与：之前 kf_q_pos/kf_r_pos 只看检测侧的
+# lag_ms/jitter_px，自动校准把 Q/R 从 2500/25 调到 2900/29 时服务端抖动略降，
+# 但外推/显示到画面上的时间误差反而从 27.6ms 变差到 58.2ms。
 PARAM_METRICS = {
-    "kf_q_pos": ("lag_ms", "jitter_px"),
-    "kf_r_pos": ("lag_ms", "jitter_px"),
-    "push_extrap_sec": ("push_lag_ms", "ghost_ratio"),
+    "kf_q_pos": ("lag_ms", "jitter_px", "fit_ms"),
+    "kf_r_pos": ("lag_ms", "jitter_px", "fit_ms"),
+    "push_extrap_sec": ("push_lag_ms", "ghost_ratio", "fit_ms"),
     "lost_hide_sec": ("flicker_pct", "ghost_ratio"),
     "display_smooth_tau": ("disp_lag_ms", "disp_jitter_px"),
 }
@@ -93,6 +101,7 @@ RELOCK_WINDOWS = 3       # 连续几个窗口恶化后重新校准
 MIN_WIN_SEC = 4.0        # 有效窗口的最短采样时长
 MIN_TRACK_N = 25         # 有效窗口最少轨迹样本数（样本太少比较噪声大，跳过该窗口）
 MIN_PUSH_N = 20          # 有效窗口最少推送次数
+FIT_MIN_N = 4            # 涉及框位置参数的试探窗口最少贴合样本数（fit_ms 取中位，太少不可信）
 
 
 def _clamp(value: float, lo: float, hi: float) -> float:
@@ -192,6 +201,15 @@ class AutoTuner:
         self._on_apply = on_apply
         self.enabled = bool(enabled)
         self.params = {k: float(v["default"]) for k, v in PARAMS.items()}
+        # 调试/AB 对比可用的初始参数覆盖（不改默认值，reset 后仍恢复默认）
+        for _key, _env in (("kf_q_pos", "CCTV_KF_Q"), ("kf_r_pos", "CCTV_KF_R")):
+            _raw = (os.environ.get(_env) or "").strip()
+            if _raw:
+                try:
+                    self.params[_key] = _clamp(float(_raw), PARAMS[_key]["min"],
+                                               PARAMS[_key]["max"])
+                except ValueError:
+                    pass
         self._state = "baseline" if self.enabled else "disabled"
         self._baseline_left = 1
         self._pass = 0
@@ -222,6 +240,7 @@ class AutoTuner:
             "hide_n": 0, "new_n": 0, "veh_n": 0, "sec": 0.0,
             "push_n": 0, "ghost_n": 0, "push_lag_sum": 0.0, "push_cnt": 0,
             "edge_sum": 0.0, "edge_n": 0,
+            "fit_vals": [],
             "disp_lag_sum": 0.0, "disp_jit_sum": 0.0, "disp_n": 0,
         }
 
@@ -271,6 +290,23 @@ class AutoTuner:
                     a["edge_sum"] += fv
                     a["edge_n"] += 1
 
+    def record_fit(self, errors_ms, now: float | None = None) -> None:
+        """记录外推后框相对图像边缘的时间误差样本（毫秒，取绝对值）。"""
+        now = time.time() if now is None else float(now)
+        with self._lock:
+            if not self._accept(now):
+                return
+            vals = self._acc["fit_vals"]
+            if len(vals) > 400:
+                return
+            for v in errors_ms or ():
+                try:
+                    fv = abs(float(v))
+                except Exception:
+                    continue
+                if math.isfinite(fv) and fv <= 400.0:
+                    vals.append(fv)
+
     def record_display(self, lag_ms: float, jitter_px: float, n: int = 1,
                        now: float | None = None) -> None:
         now = time.time() if now is None else float(now)
@@ -300,6 +336,12 @@ class AutoTuner:
             metrics["jitter_px"] = a["jit_sum"] / a["jit_n"]
         if a["edge_n"] > 0:
             metrics["edge_px"] = a["edge_sum"] / a["edge_n"]
+        fit_vals = sorted(v for v in a["fit_vals"] if math.isfinite(v))
+        if fit_vals:
+            # 取中位而非均值：边缘峰偶尔被邻车/运动模糊带偏，均值会被单个离群样本拉大
+            n_fit = len(fit_vals)
+            metrics["fit_ms"] = (fit_vals[n_fit // 2] if n_fit % 2
+                                 else 0.5 * (fit_vals[n_fit // 2 - 1] + fit_vals[n_fit // 2]))
         if a["push_n"] > 0:
             metrics["ghost_ratio"] = a["ghost_n"] / a["push_n"]
         if a["push_cnt"] > 0:
@@ -312,6 +354,7 @@ class AutoTuner:
             metrics["disp_lag_ms"] = a["disp_lag_sum"] / a["disp_n"]
         counts = {
             "lag_n": a["lag_n"], "jit_n": a["jit_n"], "edge_n": a["edge_n"],
+            "fit_n": len(a["fit_vals"]),
             "push_n": a["push_n"], "push_cnt": a["push_cnt"], "hide_n": a["hide_n"],
             "new_n": a["new_n"], "veh_n": a["veh_n"], "disp_n": a["disp_n"],
             "sec": round(a["sec"], 2),
@@ -388,6 +431,15 @@ class AutoTuner:
             if (self._state in ("cand", "back") and self._trial
                     and self._trial.get("param") == "display_smooth_tau"
                     and int(counts.get("disp_n") or 0) < 8):
+                return
+            # 涉及框位置的参数（KF Q/R、外推上限）必须看外推后的画面贴合，贴合样本
+            # 太少时中位误差不可靠，该窗口作废等待（原生引擎下 edge_expected=True，
+            # 与原有 edge_n 必测要求一致）
+            if (self._state in ("cand", "back") and self._trial
+                    and self.edge_expected
+                    and self._trial.get("param") in ("kf_q_pos", "kf_r_pos",
+                                                     "push_extrap_sec")
+                    and int(counts.get("fit_n") or 0) < FIT_MIN_N):
                 return
             cost_raw = self._cost(metrics)
             self._last_metrics = metrics

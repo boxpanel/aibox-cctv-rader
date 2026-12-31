@@ -747,6 +747,10 @@ class RadarManager:
             items = list(self._targets.values())
         return [t for t in items if now - t.ts <= max_age and t.ts - now <= 0.5]
 
+    def snapshot_enabled(self) -> bool:
+        """快照是否需要叠加雷达候选框（无锁快速判断，mode=off/无标定直接跳过）。"""
+        return self._mode != "off" and self._calib is not None
+
     def _calib_copy(self):
         with self._lock:
             return self._calib

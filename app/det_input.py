@@ -138,15 +138,19 @@ def current(detector) -> dict:
 
 
 def _parse_variant(source_version: str):
-    """解析 det-yolo11n-320.pt 这类源版本名 → (family, w, h)；非正方形/无法解析返回 None。"""
+    """解析 det-yolo26n-832.pt / det-yolo26n-ft1-544x960.pt 这类源版本名 → (family, w, h)。
+
+    尺寸段按「高x宽」声明（如 544x960 = 输入高 544、宽 960），与 meta.input=[1,3,H,W] 一致。
+    无法解析时返回 None。
+    """
     raw = str(source_version or "").strip()
-    m = re.match(r"^(det-[A-Za-z0-9_]+)-(\d+)(?:x(\d+))?(?:\.(?:pt|pth|onnx))?$", raw)
+    m = re.match(r"^(det-[A-Za-z0-9_][A-Za-z0-9_-]*?)-(\d+)(?:x(\d+))?(?:\.(?:pt|pth|onnx))?$", raw)
     if not m:
         return None
     family = m.group(1)
     w = int(m.group(2))
     h = int(m.group(3)) if m.group(3) else w
-    if w <= 0 or h <= 0 or w != h:
+    if w <= 0 or h <= 0:
         return None
     return family, w, h
 
@@ -327,7 +331,7 @@ def info(detector) -> dict:
                 for sv, fam, w, h in _probe_variants(target):
                     options.append({
                         "value": f"cloud:{sv}",
-                        "label": f"{w}×{h} · {fam.replace('det-', '').upper()}（{_size_hint(w)}）",
+                        "label": f"{w}×{h} · {fam.replace('det-', '').upper()}（{_size_hint(max(w, h))}）",
                         "imgsz": w,
                         "mode": "cloud",
                         "source_version": sv,
@@ -343,7 +347,9 @@ def info(detector) -> dict:
                 w = int(cur.get("imgsz") or 0)
                 cfg = _read_cfg()
                 fam = str(cfg.get("family") or "cloud").replace("det-", "").upper()
-                label = f"{w}×{w} · {fam}" if w else str(cur["source_version"])
+                parsed = _parse_variant(str(cur["source_version"]))
+                h = parsed[2] if parsed else w
+                label = f"{w}×{h} · {fam}" if w else str(cur["source_version"])
                 options.append({
                     "value": val,
                     "label": label,
@@ -402,28 +408,35 @@ def _download_variant(source_version: str, target: dict) -> tuple[bytes, str]:
     return data, filename
 
 
-def _write_model_files(dest: Path, meta_path: Path, data: bytes, imgsz: int) -> None:
+def _write_model_files(dest: Path, meta_path: Path, data: bytes, imgsz: int,
+                       input_hw: tuple[int, int] | None = None) -> None:
+    """落盘模型并按源版本名声明的输入尺寸（高x宽）同步 meta 的 input 字段。"""
     dest.parent.mkdir(parents=True, exist_ok=True)
     tmp = dest.with_name(dest.name + ".switch.tmp")
     tmp.write_bytes(data)
     os.replace(tmp, dest)
-    meta: dict = {}
+    cur: dict = {}
     try:
         if meta_path and meta_path.is_file():
             raw = json.loads(meta_path.read_text(encoding="utf-8") or "{}")
             if isinstance(raw, dict):
-                meta = raw
+                cur = raw
     except Exception:
-        meta = {}
-    meta.setdefault("task", "detect")
-    meta.setdefault("num_classes", 80)
-    if not meta.get("names"):
-        meta.setdefault("names", {})
-    meta["imgsz"] = int(imgsz)
+        cur = {}
+    cur.setdefault("task", "detect")
+    cur.setdefault("num_classes", 80)
+    if not cur.get("names"):
+        cur.setdefault("names", {})
+    if input_hw and input_hw[0] > 0 and input_hw[1] > 0:
+        ih, iw = int(input_hw[0]), int(input_hw[1])
+        cur["input"] = [1, 3, ih, iw]
+        cur["input_h"] = ih
+        cur["input_w"] = iw
+    cur["imgsz"] = int(imgsz)
     if meta_path:
         meta_path.parent.mkdir(parents=True, exist_ok=True)
         mt = meta_path.with_name(meta_path.name + ".switch.tmp")
-        mt.write_text(json.dumps(meta, ensure_ascii=False), encoding="utf-8")
+        mt.write_text(json.dumps(cur, ensure_ascii=False), encoding="utf-8")
         os.replace(mt, meta_path)
 
 
@@ -476,10 +489,11 @@ def ensure_pinned(local: Path | None = None) -> bool:
     if not sv:
         return False
     parsed = _parse_variant(sv)
-    imgsz = int(pin.get("imgsz") or (parsed[1] if parsed else 640))
+    imgsz = int(parsed[1]) if parsed else int(pin.get("imgsz") or 640)
+    input_hw = (parsed[1], parsed[2]) if parsed else None
     data, _filename = _download_variant(sv, target)
     meta_path = Path(str(target.get("meta") or "")) if target.get("meta") else Path("")
-    _write_model_files(dest, meta_path, data, imgsz)
+    _write_model_files(dest, meta_path, data, imgsz, input_hw=input_hw)
     log.info("已重新拉取固定的检测模型输入: %s（imgsz=%d）", sv, imgsz)
     # 运行时检测器如果已经加载，顺便热替换
     try:
@@ -540,7 +554,7 @@ def apply(detector, value: str) -> dict:
         parsed = _parse_variant(sv)
         if not parsed:
             raise ValueError(f"不支持的模型版本: {sv}")
-        fam, w, _h = parsed
+        fam, w, h = parsed
         if not edge_kind:
             raise ValueError("当前设备使用 PyTorch，请选择输入尺寸")
         from . import cloud_sync
@@ -557,7 +571,7 @@ def apply(detector, value: str) -> dict:
         old_dest = dest.read_bytes() if dest.is_file() else None
         old_meta = meta_path.read_bytes() if meta_path and meta_path.is_file() else None
         try:
-            _write_model_files(dest, meta_path, data, w)
+            _write_model_files(dest, meta_path, data, w, input_hw=(w, h))
             from . import pipeline
             det = pipeline.get_detector()
             if not det.reload_model(dest):

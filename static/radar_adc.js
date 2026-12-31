@@ -1,5 +1,5 @@
 /* ---------- 雷达 ADC 信号面板 ----------
- * 数据：GET /api/radar/adc —— 后端用当前雷达目标（距离/横向/速度）合成 FMCW 中频采样。
+ * 数据：GET /api/radar/adc —— 后端把当前雷达目标（距离/横向/速度）映射为频域复数 IQ 幅值快照。
  * 视图（单张 canvas，约 10Hz 刷新）：
  *   ① I 通道 ADC 时域波形（12bit 计数）
  *   ② 距离谱 Range FFT（dBFS，目标处竖线标注）
@@ -93,7 +93,7 @@
     const n = (d.targets || []).length;
     const m = d.meta;
     const p = m ? `${m.n_samples}点×${m.n_chirps} · ${m.fs_mhz}MHz` : "";
-    if (mode === "off") return "雷达未启用 · 背景噪声";
+    if (mode === "off") return "雷达未启用 · 空谱";
     const tag = mode === "sim" ? "模拟雷达" : `串口 ${d.port || "?"}`;
     return `${tag} · ${n} 目标 · ${p}`;
   }
@@ -114,7 +114,7 @@
   }
 
   function fetchAdc(now) {
-    // 雷达未启用时面板只是静态提示 + 1Hz 合成噪声：拉低到 1 秒一次，
+    // 雷达未启用时面板只是静态提示 + 空谱：拉低到 1 秒一次，
     // 否则会一直以 ~11 次/秒请求 + 30fps 重绘，白占观看端主线程（影响视频上屏帧率）
     const off = !ST.data || ST.data.mode === "off";
     if (ST.fetching || now - ST.lastFetch < (off ? 1.0 : 0.09)) return;

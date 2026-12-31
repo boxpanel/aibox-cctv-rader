@@ -69,7 +69,7 @@ def available() -> bool:
 
 def _core_mask(core_mask: str | None, env_name: str):
     from rknnlite.api import RKNNLite
-    name = (core_mask or os.environ.get(env_name, "")).strip()
+    name = (core_mask or (os.environ.get(env_name, "") if env_name else "")).strip()
     if name:
         attr = name.upper()
         if not attr.startswith("NPU_CORE_"):
@@ -84,7 +84,8 @@ def _core_mask(core_mask: str | None, env_name: str):
 class RknnRunner:
     """RKNNLite 薄封装：加载 .rknn、初始化 NPU 运行时、推理。"""
 
-    def __init__(self, model_path, core_mask: str | None = None, core_env: str = ""):
+    def __init__(self, model_path, core_mask: str | None = None, core_env: str = "",
+                 default_mask: str = ""):
         from rknnlite.api import RKNNLite
         self.path = str(model_path)
         try:
@@ -94,12 +95,14 @@ class RknnRunner:
         ret = self._rk.load_rknn(self.path)
         if ret != 0:
             raise RuntimeError(f"load_rknn 失败({ret}): {self.path}")
-        if core_mask is None and not core_env and is_single_core_npu():
+        env_val = (os.environ.get(core_env, "") if core_env else "").strip()
+        chosen = core_mask or env_val or default_mask
+        if not chosen and is_single_core_npu():
             # RK3566/RK3568 单核 NPU：不能用 RK3588 的三核掩码
             mask = "single"
             ret = self._rk.init_runtime()
         else:
-            mask = _core_mask(core_mask, core_env)
+            mask = _core_mask(chosen or None, "")
             ret = self._rk.init_runtime(core_mask=mask)
         if ret != 0:
             raise RuntimeError(f"init_runtime 失败({ret}): {self.path}")

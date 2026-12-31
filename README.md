@@ -112,6 +112,9 @@ start.bat
   - `models/twinlitenet.onnx`（车道线）、`models/realesr_general_x4v3.onnx`（超分，可选）
 - **瑞芯微开发板（RKNN / ONNX 后端）**：`models/rknn/` 下放置 `.rknn` / `.onnx` 及对应 `.meta.json`
   - `yolo26s_640_rk3568.rknn`、`plate_pose_640_rk3568.rknn`、`plate_rec_rk3568.rknn`
+  - 车辆检测 RKNN 同时兼容两种输出格式（自动识别，无需改配置）：
+    - 旧单输出模型（`output0 [1,4+K,N]`，模型自带 grid 解码 / Sigmoid / Concat）；
+    - **head6 六输出模型**（`box_p3/p4/p5 [1,4,H,W]` + `cls_p3/p4/p5 [1,K,H,W]` 原始卷积，剥离 Detect Head 尾部解码后做纯 INT8 量化）：NPU 端零 FP16 层，C++ 原生后端按原生 NC1HWC2 零拷贝读取、INT8 整数阈值粗筛后仅在 CPU 端解码命中的少量候选框（`fastdet.cpp` 的 `Head6View` / `run_head6`；Python 侧由 `edge_infer.decode_detect` 的 `_decode_head6` 兼容自检/远景路径）。截断导出与纯 INT8 转换脚本见云端 `/root/export_head6_onnx.py`、`/root/conv_head6_rknn.py`（尚未内置进云端 `convert_worker` 自动转换流程）。
   - 配置 `CLOUD_URL` / `.cctv_cloud` 后，客户端启动会自动按平台 / 格式向后端请求并拉取匹配模型（校验 sha256，热加载失败自动回滚）：
     - 启动约 10 秒后全量检查一次；本地缺模型文件时每 60 秒重试，云端出现匹配产物即自动下载
     - 之后每 5 分钟只检查 sha 点亮「升级」图标，每 1 小时自动下载并热更新

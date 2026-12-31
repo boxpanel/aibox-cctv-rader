@@ -17,6 +17,22 @@ from .motion import (
 )
 
 VEHICLE_CLASSES = {"car", "motorcycle", "bus", "truck", "bicycle"}
+
+
+def _load_fast_match():
+    """加载原生匹配扩展（rk_fast_det.so 的 tracker_* 函数）；缺失时回退 Python 实现。"""
+    try:
+        from .fastdet import _load_pybind
+        mod = _load_pybind()
+        if mod is not None and hasattr(mod, "tracker_assign") \
+                and hasattr(mod, "tracker_dup_mask") and hasattr(mod, "tracker_dup_matrix"):
+            return mod
+    except Exception:
+        pass
+    return None
+
+
+_FAST_MATCH = _load_fast_match()
 STALE_SEC = 12.0  # 失活轨迹保留时长：够画面里短暂遮挡后重连，又不至于无限堆积
 EXTRAP_MAX_SEC = 0.25  # 单次快照最多外推多久：漏检期间速度沿用旧值，推太久框会飞
 # 反向回推上限：显示流开了同步缓冲（CCTV_SYNC_BUFFER_MS）后，推送目标时刻
@@ -421,7 +437,8 @@ class Track:
         # 比匀速外推更贴近车辆加减速/转弯；光流失效再退回卡尔曼外推
         gap = ts - self.detect_ts
         motion = self._motion
-        if FLOW_ENABLED and motion is not None and FLOW_MIN_GAP <= gap <= FLOW_MAX_GAP \
+        if FLOW_ENABLED and motion is not None and self.active \
+                and FLOW_MIN_GAP <= gap <= FLOW_MAX_GAP \
                 and self.cls in VEHICLE_CLASSES:
             try:
                 sh = motion.local_shift(self.bbox, self.detect_ts, ts, tid=self.id)
@@ -763,7 +780,7 @@ class Track:
             "cls": self.cls,
             "label": self.label,
             "conf": self.conf,
-            "bbox": [round(v, 1) for v in bbox],
+            "bbox": bbox,  # at() 返回的四个值已经 round(..., 1)
             # 已经包含在 bbox 里，保留只为兼容旧前端；
             # 非车辆类不外推，速度也归零，避免前端按误检抖动再推一次
             "vel": [round(self.vel[0], 1), round(self.vel[1], 1)]
@@ -882,36 +899,31 @@ class Tracker:
         }
 
     def prefetch_flow(self, ts: float) -> None:
-        """把当前活动/近期轨迹到 ts 的光流速度一次性批量算好并缓存。
+        """把当前活动轨迹到 ts 的光流速度一次性批量算好并缓存。
 
         密集车流下外推推送每帧要问几十条轨迹，逐条做 LK 会重建图像金字塔，
         批量一次算完（结果存内存缓存），后续 predict_bbox 直接命中。
+        只给活动轨迹算光流：失活轨迹用于重匹配，用卡尔曼预测即可；此前把最近
+        LOST_MATCH_MAX 条失活轨迹也纳入，采样帧每更新一次（15Hz）就要同步跑一次
+        数百点的 LK（实测 20~40 条时单次 10~17ms），是「跟踪更新」p95 毛刺的主因。
         """
         m = self.motion
         if not FLOW_ENABLED or m is None:
             return
-        items = []
-        lost = []
-        for t in self.tracks.values():
-            if t.cls not in VEHICLE_CLASSES:
-                continue
-            if t.active:
-                items.append((t.bbox, t.detect_ts, t.id))
-            elif ts - t.detect_ts <= 2.0:
-                lost.append(t)
-        # 失活轨迹参与匹配只取最近丢失的 LOST_MATCH_MAX 条（见 update），
-        # 光流也只为这些轨迹预取：密集车流时 2 秒窗口内可能堆积上百条失活轨迹，
-        # 全给它们算 LK 会把跟踪更新拖到 8~12ms、检测帧率掉到 40 以下
-        if len(lost) > LOST_MATCH_MAX:
-            lost.sort(key=lambda t: t.detect_ts, reverse=True)
-            lost = lost[:LOST_MATCH_MAX]
-        for t in lost:
-            items.append((t.bbox, t.detect_ts, t.id))
+        items = [(t.bbox, t.detect_ts, t.id) for t in self.tracks.values()
+                 if t.active and t.cls in VEHICLE_CLASSES]
         if items:
             try:
-                m.prefetch(items, ts)
-            except TypeError:
-                m.prefetch([(b, t0) for b, t0, _tid in items], ts)
+                q = getattr(m, "queue_prefetch", None)
+                if q is not None:
+                    q(items, ts)
+                else:
+                    try:
+                        m.prefetch(items, ts)
+                    except TypeError:
+                        m.prefetch([(b, t0) for b, t0, _tid in items], ts)
+            except Exception:
+                pass
 
     def _collect_quality(self, track, ts: float) -> None:
         """记录一次检测更新的质量样本（滞后 / 输出抖动），开销按每条轨迹 O(1)。"""
@@ -1058,6 +1070,12 @@ class Tracker:
         n, m = len(dets), len(occupied)
         if n == 0 or m == 0:
             return [False] * n
+        ext = _FAST_MATCH
+        if ext is not None:
+            try:
+                return ext.tracker_dup_mask(dets, occupied, VEHICLE_CLASSES)
+            except Exception:
+                pass
         if n * m <= Tracker._SMALL_MAT_PAIRS:
             mask = []
             for d in dets:
@@ -1080,6 +1098,12 @@ class Tracker:
         密集车流下剩余检测 × 已占用框/活动轨迹几十到上百个时走 numpy 整表广播。
         """
         n, m = len(dets), len(occupied)
+        ext = _FAST_MATCH
+        if ext is not None:
+            try:
+                return ext.tracker_dup_matrix(dets, occupied, VEHICLE_CLASSES)
+            except Exception:
+                pass
         if n == 0 or m == 0:
             return [([False] * m) for _ in range(n)] if n * m <= Tracker._SMALL_MAT_PAIRS \
                 else np.zeros((n, m), dtype=bool)
@@ -1141,6 +1165,18 @@ class Tracker:
             return [], set(), set()
         tracks = [self.tracks[tid] for tid in tids]
         P = [track.predict_bbox(ts) for track in tracks]
+        ext = _FAST_MATCH
+        if ext is not None:
+            try:
+                pairs_idx, used_t2, used_d2 = ext.tracker_assign(
+                    list(tids), [t.cls for t in tracks], P,
+                    [t.detect_ts for t in tracks], list(dets),
+                    float(ts), float(thr), bool(by_distance), float(max_gap),
+                    VEHICLE_CLASSES)
+                return ([(tid, dets[i]) for tid, i in pairs_idx],
+                        set(used_t2), set(used_d2))
+            except Exception:
+                pass
         cands = []
         if nt * nd <= self._SMALL_MAT_PAIRS:
             # 实时车流典型规模（目标数少）：纯 Python 标量循环，避免每帧构造十几个
@@ -1279,7 +1315,9 @@ class Tracker:
                 pass
         cam_now = self.cam_vel
         for _t in self.tracks.values():
-            _t._motion = motion
+            # 失活轨迹只用于重匹配，预测走卡尔曼即可；不给它挂 motion，
+            # 避免匹配阶段 predict_bbox → local_shift 逐条同步触发 LK
+            _t._motion = motion if _t.active else None
             _t._cam_now = cam_now
         # 匹配阶段每条轨迹都会按 ts 预测位置；先把光流批量算好，避免逐条重建金字塔
         if FLOW_ENABLED and motion is not None:
@@ -1379,12 +1417,24 @@ class Tracker:
         leftovers.sort(key=lambda d: -float(d.get("conf") or 0.0))
         pool = occupied + active_boxes
         left_dup = self._dup_mask(leftovers, pool) if (leftovers and pool) else None
+        accepted_idx = None
+        ext = _FAST_MATCH
+        if ext is not None and leftovers and hasattr(ext, "tracker_leftover_accept"):
+            try:
+                ld = list(left_dup) if left_dup is not None else []
+                accepted_idx = set(ext.tracker_leftover_accept(leftovers, ld, VEHICLE_CLASSES))
+            except Exception:
+                accepted_idx = None
         accepted_boxes: list = []
         for idx, det in enumerate(leftovers):
-            if left_dup is not None and bool(left_dup[idx]):
-                continue
-            if accepted_boxes and any(self._is_duplicate(det, c, b) for c, b in accepted_boxes):
-                continue
+            if accepted_idx is not None:
+                if idx not in accepted_idx:
+                    continue
+            else:
+                if left_dup is not None and bool(left_dup[idx]):
+                    continue
+                if accepted_boxes and any(self._is_duplicate(det, c, b) for c, b in accepted_boxes):
+                    continue
             accepted_boxes.append((det.get("cls"), list(det["bbox"])))
             track = Track(self._next_id, det, now)
             track.px_scale = self._px_scale()

@@ -42,6 +42,10 @@ class DetectResult:
     boxes: list[DetectBox] = field(default_factory=list)
     backend: str = ""
     profile: str = ""
+    # 零拷贝结果视图（原生后端）：flat[i] = [x1,y1,x2,y2,score,cls,0,0]，前 flat_count 行有效；
+    # boxes 为空时由消费方直接读 flat，避免逐框构造 DetectBox / tuple
+    flat: Any = None
+    flat_count: int = 0
 
 
 class IDetectorBackend(ABC):
@@ -79,24 +83,44 @@ class RockchipFastDetBackend(IDetectorBackend):
     def __init__(self, model_path, src_w: int, src_h: int, conf: float,
                  crop: tuple[int, int, int, int] | None = None,
                  npu_cores: int = 1, profile: str = "npu_single_balanced",
-                 names: dict[int, str] | None = None):
+                 names: dict[int, str] | None = None, codec: str = "h264"):
         from .fastdet import FastDet
         from .edge_infer import DEFAULT_COCO_NAMES
         self.name = "rockchip_npu"
         self.profile = profile
+        self.codec = codec
         self._names = dict(names or DEFAULT_COCO_NAMES)
         self._engine = FastDet(model_path, src_w, src_h, conf, crop,
-                               npu_cores=npu_cores, profile=profile)
+                               npu_cores=npu_cores, profile=profile, codec=codec)
         self.src_w = int(src_w)
         self.src_h = int(src_h)
+        # 配置 C++ 结果整理表（类别名/保留集合/阈值/中文名/车辆限高/弱检出上限）
+        try:
+            from .detector import (CN_NAMES, KEEP_CLASSES, MAX_ASPECT, MAX_H_FRAC,
+                                   MIN_CONF, VEHICLE_CLASSES, WEAK_LIMIT)
+            self._fmt_ready = bool(self._engine.configure_format(
+                self._names, CN_NAMES, KEEP_CLASSES, MIN_CONF, MAX_ASPECT,
+                VEHICLE_CLASSES, MAX_H_FRAC, WEAK_LIMIT))
+        except Exception:
+            log.debug("C++ 检测结果整理初始化失败，回退 format_edge_preds", exc_info=True)
+            self._fmt_ready = False
 
     def push_frame(self, frame: Any, pts_ms: int = 0, key: bool = False) -> int:
-        """Rockchip 后端在 C++ 内完成硬解，frame 为 Annex-B H.264 访问单元字节串。"""
+        """Rockchip 后端在 C++ 内完成硬解，frame 为访问单元字节串（H.264 Annex-B / VP9 裸帧）。"""
         if isinstance(frame, (bytes, bytearray, memoryview)):
             return int(self._engine.feed(bytes(frame), int(pts_ms), bool(key)))
-        raise TypeError("RockchipFastDetBackend.push_frame 需要压缩码流 bytes（H.264 Annex-B）")
+        raise TypeError("RockchipFastDetBackend.push_frame 需要压缩码流 bytes")
 
     def get_latest_boxes(self, timeout_ms: int = 0) -> DetectResult | None:
+        flat = getattr(self._engine, "flat_boxes", None)
+        if flat is not None:
+            wr = self._engine.wait_flat(int(timeout_ms))
+            if wr is None:
+                return None
+            pts_ms, count = wr
+            return DetectResult(pts_ms=int(pts_ms), src_w=self.src_w, src_h=self.src_h,
+                                backend=self.name, profile=self.profile,
+                                flat=flat, flat_count=int(count))
         res = self._engine.wait(int(timeout_ms))
         if res is None:
             return None
@@ -118,6 +142,14 @@ class RockchipFastDetBackend(IDetectorBackend):
             ))
         return DetectResult(pts_ms=int(pts_ms), src_w=self.src_w, src_h=self.src_h,
                             boxes=out, backend=self.name, profile=self.profile)
+
+    def format_flat(self, w: int, h: int, conf: float):
+        if not getattr(self, "_fmt_ready", False):
+            return None
+        return self._engine.format_flat(w, h, conf)
+
+    def sample_stats(self):
+        return self._engine.sample_stats()
 
     def stats(self) -> dict:
         d = dict(self._engine.stats())

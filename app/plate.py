@@ -329,19 +329,33 @@ def _rec_input(x_bgr: np.ndarray, kind: str) -> np.ndarray:
     return np.ascontiguousarray(xf.transpose(2, 0, 1)[None])
 
 
+def _plate_core_kwargs() -> dict:
+    """车牌 OCR 与主检测共用 NPU 核：多核 NPU 上默认把车牌模型绑到单核（NPU_CORE_0），
+    避免 OCR 推理同时占用两个核、把主检测推理从 26ms 拖到 30ms+；
+    CCTV_PLATE_CORE 可覆盖（如 NPU_CORE_1 / NPU_CORE_0_1）。单核 NPU 不设。"""
+    try:
+        from .rknn_backend import is_single_core_npu
+        if is_single_core_npu():
+            return {}
+    except Exception:
+        return {}
+    return {"core_env": "CCTV_PLATE_CORE", "default_mask": "NPU_CORE_0"}
+
+
 def _init_edge() -> bool:
     """加载 RKNN/ONNX 车牌检测 + CRNN 识别，替代 PyTorch（RK3568 板端无 torch 也能跑）。"""
     global _edge_det, _edge_rec, _edge_det_kind, _edge_rec_kind
     global _edge_det_size, _edge_det_names, _edge_det_sha, _edge_rec_sha
     from .edge_infer import load_meta, open_runner, yolo_input
 
+    core_kw = _plate_core_kwargs()
     det_runner, det_kind = open_runner(
-        POSE_RKNN, POSE_ONNX, label="车牌检测", force_env="CCTV_PLATE_BACKEND"
+        POSE_RKNN, POSE_ONNX, label="车牌检测", force_env="CCTV_PLATE_BACKEND", **core_kw
     )
     if det_runner is None:
         return False
     rec_runner, rec_kind = open_runner(
-        REC_RKNN, REC_ONNX, label="车牌识别", force_env="CCTV_PLATE_BACKEND"
+        REC_RKNN, REC_ONNX, label="车牌识别", force_env="CCTV_PLATE_BACKEND", **core_kw
     )
     if rec_runner is None:
         try:
@@ -442,7 +456,7 @@ def _reload_edge_recognizer(path: Path) -> bool:
     runner = None
     try:
         from .edge_infer import open_runner_path
-        runner, kind = open_runner_path(path, label="车牌识别")
+        runner, kind = open_runner_path(path, label="车牌识别", **_plate_core_kwargs())
         runner.infer(_rec_input(np.zeros((REC_INPUT_H, REC_INPUT_W, 3), dtype=np.uint8), kind))
     except Exception as exc:
         _edge_last_error = f"识别模型加载/预热失败: {exc}"
@@ -487,7 +501,7 @@ def _reload_edge_detector(path: Path) -> bool:
     runner = None
     try:
         from .edge_infer import load_meta, open_runner_path, yolo_input
-        runner, kind = open_runner_path(path, label="车牌检测")
+        runner, kind = open_runner_path(path, label="车牌检测", **_plate_core_kwargs())
         meta = load_meta(POSE_META)
         names = meta.get("names") or _edge_det_names
         size = int(meta.get("imgsz") or _edge_det_size)
@@ -1053,6 +1067,68 @@ def recognize_plate_box(crop: np.ndarray, bbox, offset=(0, 0), quad=None):
         "image": preview,
         "raw_image": raw,
     }
+
+
+def locate_crop(crop: np.ndarray, offset=(0, 0), conf: float = DETECT_CONF,
+                imgsz: int = DETECT_SIZE):
+    """只定位车牌（不跑字符识别、不裁剪预览），用于已读好车牌后的位置刷新。
+
+    与 recognize_crop 相同的整车/分带检测流程，但省掉 CRNN 识别（~100ms）与
+    预览 JPEG 编码，返回按检测置信度降序的 [{bbox, quad, det_conf}]（整帧坐标）。
+    """
+    out: list[dict] = []
+    if _get() is None or crop is None or crop.size == 0:
+        return out
+    h, w = crop.shape[:2]
+    if w < MIN_PLATE_W or h < MIN_PLATE_H:
+        return out
+    min_conf = max(0.05, conf * WEAK_CONF_RATIO)
+
+    def scan(img, off, size):
+        hh, ww = img.shape[:2]
+        t0 = time.perf_counter()
+        try:
+            box_list, conf_list, cls_list, quads = _detect_boxes(img, min_conf, size)
+        except Exception as exc:
+            bump("det_error")
+            log.warning("车牌定位失败: %s", exc)
+            return
+        _timer.add("检测推理", time.perf_counter() - t0)
+        for i, (box, score, _cls) in enumerate(zip(box_list, conf_list, cls_list)):
+            if float(score) < conf:
+                continue
+            x1, y1, x2, y2 = (int(round(v)) for v in box)
+            x1, y1 = max(0, x1), max(0, y1)
+            x2, y2 = min(ww, x2), min(hh, y2)
+            bw, bh = x2 - x1, y2 - y1
+            if bw < MIN_PLATE_W or bh < MIN_PLATE_H:
+                continue
+            quad = None
+            if quads is not None:
+                q = quads[i]
+                quad = [[round(float(q[k][0]) + off[0], 1), round(float(q[k][1]) + off[1], 1)]
+                        for k in range(4)]
+            out.append({
+                "bbox": [x1 + off[0], y1 + off[1], bw, bh],
+                "quad": quad,
+                "det_conf": round(float(score), 3),
+            })
+
+    t_all = time.perf_counter()
+    scan(crop, offset, imgsz)
+    if not out and not _light_ocr():
+        for top, bottom in SCAN_BANDS:
+            y0, y1 = int(h * top), int(h * bottom)
+            if y1 - y0 < 40:
+                continue
+            scan(crop[y0:y1, :], (offset[0], offset[1] + y0), 640)
+            if out:
+                break
+    _timer.add("定位区域", time.perf_counter() - t_all)
+    out.sort(key=lambda r: -r["det_conf"])
+    _tls.located = bool(out)
+    _tls.decoded = False
+    return out
 
 
 def recognize_crop(crop: np.ndarray, offset=(0, 0), conf: float = DETECT_CONF):

@@ -1,5 +1,5 @@
 # -*- coding: utf-8 -*-
-"""雷达 ADC 信号合成：把雷达目标列表（距离 / 横向 / 速度）合成为 FMCW 中频采样。
+"""雷达频域 IQ 幅值快照：把雷达目标列表直接映射为距离-多普勒复数谱并缓存。
 
 雷达参数（77GHz 调频连续波，参数与目标列表自洽）：
   - 载频 fc=77GHz，调频斜率 S=6MHz/µs，采样率 fs=20MHz，每 chirp N=512 点；
@@ -7,19 +7,19 @@
   - 距离分辨率 ΔR≈0.98m，最大不模糊距离 250m；
   - 多普勒分辨率 ≈2.0m/s，最大不模糊速度 ±32.4m/s。
 
-每个目标按距离 R、径向速度 vr 生成点散射回波：
-    s[m,n] = Σ A·exp(j2π(fb·n/fs + fd·m·Tpri) + φ)
-    fb = 2·S·R/c    fd = 2·vr/λ
-再叠加复高斯噪声（σ=1）。输出：
-  - wave  : 第 0 个 chirp 实部（I 通道，12bit ADC 计数，int16）
-  - range : 多 chirp 平均的距离维 FFT 幅度（dBFS，-70..0 → uint8，N/2 bin）
-  - rd    : 距离-多普勒二维 FFT 幅度（多普勒 fftshift 后 M×N/2，uint8）
+不再合成假噪声、也不在请求时做 32×512 2D FFT：直接按目标距离/多普勒所在 bin
+把频域复数 IQ 幅值写入稀疏谱（rd_iq），缓存结果并在目标快照变化时重建。由它
+直接导出：
+  - wave  : 第 0 个 chirp 的目标回波实部（I 通道，12bit ADC 计数，int16，无噪声）
+  - range : 距离谱幅值（由 rd_iq 幅度累加得到，dBFS，-70..0 → uint8，N/2 bin）
+  - rd    : 距离-多普勒二维复数 IQ 幅值（多普勒 fftshift 后 M×N/2，uint8）
   - targets : 目标数值（距离 / 方位 / 径向速度 / 所在 bin / SNR）
 """
 from __future__ import annotations
 
 import base64
 import math
+import threading
 import time
 import zlib
 
@@ -51,11 +51,12 @@ ADC_FULL = 2048.0            # 12bit ADC 满量程
 FS_AMPL = ADC_FULL / WAVE_SCALE
 
 _T_FAST = np.arange(N_SAMPLES, dtype=np.float64) / FS
-_T_SLOW = np.arange(N_CHIRPS, dtype=np.float64) * T_PRI
-_WIN_R = np.hanning(N_SAMPLES)
-_WIN_D = np.hanning(N_CHIRPS)
+# 距离/多普勒 Hann 窗相干增益：FFT 单边峰值 ≈ 幅度 * N/4；多普勒维求和 ≈ * M/2
 _REF_RANGE = FS_AMPL * N_SAMPLES / 4.0
 _REF_RD = _REF_RANGE * (N_CHIRPS / 2.0)
+
+_CACHE_LOCK = threading.Lock()
+_CACHE: dict = {"key": None, "payload": None}
 
 
 def params() -> dict:
@@ -91,11 +92,39 @@ def _phase_of(key: str) -> float:
     return (zlib.crc32(key.encode("utf-8")) / 4294967295.0) * 2.0 * math.pi
 
 
-def synth_adc(status: dict, ts: float | None = None) -> dict:
-    """由雷达状态（status() 返回）+ 目标列表合成一帧 ADC 数据。"""
-    status = status or {}
+def _status_key(status: dict) -> tuple:
+    """按稳定的雷达状态/目标快照生成缓存键（忽略 age/ts 等每帧变化字段）。"""
     raw_targets = status.get("targets") or []
-    s = np.zeros((N_CHIRPS, N_SAMPLES), dtype=np.complex128)
+    items = []
+    for t in raw_targets:
+        try:
+            items.append((
+                str(t.get("id") or ""),
+                round(float(t.get("x", 0.0)), 2),
+                round(float(t.get("y", 0.0)), 2),
+                round(float(t.get("vx", 0.0)), 2),
+                round(float(t.get("vy", 0.0)), 2),
+                str(t.get("channel", "")),
+            ))
+        except (TypeError, ValueError):
+            continue
+    return (
+        str(status.get("mode", "off")),
+        str(status.get("port", "")),
+        str(status.get("error", "")),
+        tuple(items),
+    )
+
+
+def _to_u8(db: np.ndarray) -> np.ndarray:
+    return np.clip(np.rint((db - FLOOR_DB) / (-FLOOR_DB) * 255.0), 0, 255).astype(np.uint8)
+
+
+def _build(status: dict) -> dict:
+    """直接从目标生成距离-多普勒频域复数 IQ 幅值谱（无噪声、无 FFT）。"""
+    raw_targets = status.get("targets") or []
+    rd_iq = np.zeros((N_CHIRPS, N_RANGE), dtype=np.complex64)
+    wave_sig = np.zeros(N_SAMPLES, dtype=np.float64)
     tinfo = []
     for t in raw_targets:
         try:
@@ -117,8 +146,16 @@ def synth_adc(status: dict, ts: float | None = None) -> dict:
         phi = _phase_of(key)
         fb = 2.0 * SLOPE * r / C
         fd = 2.0 * vr / LAM
-        s += amp * np.exp(1j * (2.0 * math.pi * fb * _T_FAST[None, :]
-                                + 2.0 * math.pi * fd * _T_SLOW[:, None] + phi))
+        range_bin = int(round(fb / (FS / N_SAMPLES)))
+        doppler_bin = int(round(fd / (PRF / N_CHIRPS)))
+        if 0 <= range_bin < N_RANGE:
+            # 多普勒维 fftshift 后：行 0 = -VMAX，行 M/2 = 0
+            row = (doppler_bin + N_CHIRPS // 2) % N_CHIRPS
+            range_amp = amp * (N_SAMPLES / 4.0)
+            rd_amp = range_amp * (N_CHIRPS / 2.0)
+            rd_iq[row, range_bin] += np.complex64(rd_amp * complex(math.cos(phi), math.sin(phi)))
+        # 第 0 个 chirp 的目标回波实部（不再叠加假噪声）
+        wave_sig += amp * np.cos(2.0 * math.pi * fb * _T_FAST + phi)
         tinfo.append({
             "id": key,
             "range": round(r, 2),
@@ -128,42 +165,30 @@ def synth_adc(status: dict, ts: float | None = None) -> dict:
             "speed": round(vr, 2),
             "speed_kmh": round(vr * 3.6, 1),
             "channel": t.get("channel", ""),
-            "range_bin": int(round(fb / (FS / N_SAMPLES))),
-            "doppler_bin": int(round(fd / (PRF / N_CHIRPS))),
+            "range_bin": range_bin,
+            "doppler_bin": doppler_bin,
         })
 
-    # 噪声（复高斯，σ=1）
-    rng = np.random.default_rng()
-    s += (rng.standard_normal((N_CHIRPS, N_SAMPLES))
-          + 1j * rng.standard_normal((N_CHIRPS, N_SAMPLES))) / math.sqrt(2.0)
+    wav_i16 = np.clip(np.rint(wave_sig * WAVE_SCALE), -ADC_FULL, ADC_FULL - 1).astype("<i2")
 
-    # 时域波形：第 0 个 chirp 实部 → 12bit ADC 计数
-    wav = np.real(s[0]) * WAVE_SCALE
-    wav_i16 = np.clip(np.rint(wav), -ADC_FULL, ADC_FULL - 1).astype("<i2")
+    # 距离谱：由距离-多普勒复数谱的幅度按列求和 / (M/2)，等价于多 chirp 平均后的距离 FFT 幅度
+    rd_mag = np.abs(rd_iq)
+    range_mag = rd_mag.sum(axis=0) / (N_CHIRPS / 2.0)
+    range_db = 20.0 * np.log10(range_mag / _REF_RANGE + 1e-9)
+    range_u8 = _to_u8(range_db)
 
-    # 距离谱：多 chirp 平均幅度（Hann 窗）
-    xr = np.fft.fft(s * _WIN_R[None, :], axis=1)[:, :N_RANGE]
-    mag = np.abs(xr).mean(axis=0)
-    db = 20.0 * np.log10(mag / _REF_RANGE + 1e-9)
-    range_u8 = np.clip(np.rint((db - FLOOR_DB) / (-FLOOR_DB) * 255.0), 0, 255).astype(np.uint8)
+    rd_db = 20.0 * np.log10(rd_mag / _REF_RD + 1e-9)
+    rd_u8 = _to_u8(rd_db)
 
-    # 距离-多普勒：2D FFT，多普勒维 fftshift（行 0 = -VMAX，行 M/2 = 0）
-    xd = np.fft.fft(xr * _WIN_D[:, None], axis=0)
-    xd = np.fft.fftshift(xd, axes=0)
-    mag2 = np.abs(xd)
-    db2 = 20.0 * np.log10(mag2 / _REF_RD + 1e-9)
-    rd_u8 = np.clip(np.rint((db2 - FLOOR_DB) / (-FLOOR_DB) * 255.0), 0, 255).astype(np.uint8)
-
-    # 各目标在距离谱上的 SNR（峰值 / 噪声中值）
-    noise_med = float(np.median(mag)) + 1e-9
+    # SNR：目标所在距离 bin 的峰值相对显示底噪（-70dBFS）
     for info in tinfo:
         rb = info["range_bin"]
-        lo = max(1, min(N_RANGE - 2, rb - 1))
-        peak = float(mag[lo:lo + 3].max())
-        info["snr_db"] = round(20.0 * math.log10(peak / noise_med + 1e-9), 1)
+        if 0 <= rb < N_RANGE:
+            info["snr_db"] = round(max(0.0, float(range_db[rb]) - FLOOR_DB), 1)
+        else:
+            info["snr_db"] = 0.0
 
     return {
-        "ts": round(time.time() if ts is None else float(ts), 3),
         "mode": status.get("mode", "off"),
         "port": status.get("port", ""),
         "error": status.get("error", ""),
@@ -174,3 +199,23 @@ def synth_adc(status: dict, ts: float | None = None) -> dict:
         "rd": _b64(rd_u8.tobytes()),
         "targets": tinfo,
     }
+
+
+def snapshot_adc(status: dict, ts: float | None = None) -> dict:
+    """返回缓存的频域复数 IQ 幅值快照；目标快照不变时零计算直接复用。"""
+    status = status or {}
+    key = _status_key(status)
+    now_ts = round(time.time() if ts is None else float(ts), 3)
+    with _CACHE_LOCK:
+        cached = _CACHE.get("payload")
+        if cached is not None and _CACHE.get("key") == key:
+            out = dict(cached)
+            out["ts"] = now_ts
+            return out
+    payload = _build(status)
+    with _CACHE_LOCK:
+        _CACHE["key"] = key
+        _CACHE["payload"] = payload
+    out = dict(payload)
+    out["ts"] = now_ts
+    return out

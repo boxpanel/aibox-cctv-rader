@@ -52,6 +52,7 @@ class _Cfg(ctypes.Structure):
         ("crop_h", ctypes.c_int32),
         ("npu_cores", ctypes.c_int32),
         ("profile", ctypes.c_char_p),
+        ("codec", ctypes.c_int32),
     ]
 
 
@@ -178,23 +179,35 @@ class FastDet:
 
     def __init__(self, model_path, src_w: int, src_h: int, conf: float,
                  crop: tuple[int, int, int, int] | None = None,
-                 npu_cores: int = 1, profile: str = ""):
+                 npu_cores: int = 1, profile: str = "", codec: str = "h264"):
         self.src_w = int(src_w)
         self.src_h = int(src_h)
         self.model_path = str(model_path)
         self.crop = tuple(int(v) for v in crop) if crop else (0, 0, 0, 0)
         self.npu_cores = max(1, int(npu_cores or 1))
         self.profile = str(profile or "")
+        self.codec_id = {"h264": 0, "hevc": 1, "vp9": 2}.get(str(codec or "").lower(), 0)
         self._py = None
         self._handle = None
         self._lib = None
+        # 零拷贝结果视图：C++ 平铺缓冲（64×8 float）只映射一次，每帧只取 count
+        self._flat = None
         mod = _load_pybind()
         if mod is not None:
             self._py = mod.DetectorBackend(
                 self.model_path, self.src_w, self.src_h, float(conf),
                 self.crop[0], self.crop[1], self.crop[2], self.crop[3],
-                self.npu_cores, self.profile,
+                self.npu_cores, self.profile, self.codec_id,
             )
+            try:
+                if hasattr(self._py, "flat_ptr"):
+                    import numpy as np
+                    buf = (ctypes.c_float * (MAX_BOXES * 8)).from_address(
+                        int(self._py.flat_ptr))
+                    self._flat = np.frombuffer(buf, dtype=np.float32).reshape(MAX_BOXES, 8)
+            except Exception as exc:
+                log.debug("零拷贝结果视图不可用，回退逐框转换: %s", exc)
+                self._flat = None
             st = self.stats()
             log.info("原生零拷贝检测管线就绪(pybind11): model=%s src=%dx%d in=%dx%d "
                      "out=[%d,%d] type=%d cores=%d profile=%s",
@@ -210,6 +223,7 @@ class FastDet:
             crop_x=self.crop[0], crop_y=self.crop[1],
             crop_w=self.crop[2], crop_h=self.crop[3],
             npu_cores=self.npu_cores, profile=self.profile.encode("utf-8"),
+            codec=self.codec_id,
         )
         err = ctypes.create_string_buffer(512)
         h = lib.fastdet_create(ctypes.byref(cfg), err, len(err))
@@ -229,6 +243,53 @@ class FastDet:
         if not h or not data:
             return -1
         return int(self._lib.fastdet_feed(h, data, len(data), int(pts_ms), 1 if key else 0))
+
+    @property
+    def flat_boxes(self):
+        """预分配的平铺结果视图 [64, 8]（[x1,y1,x2,y2,score,cls,0,0]），无扩展时为 None。"""
+        return self._flat
+
+    def configure_format(self, names, cn_names, keep_classes, min_conf, max_aspect,
+                         vehicle_classes, max_h_frac, weak_limit) -> bool:
+        """配置 C++ 检测结果整理表（类别/阈值/中文名/限高/弱检出上限），只调用一次。"""
+        py = self._py
+        if py is None or not hasattr(py, "configure_format"):
+            return False
+        py.configure_format(names, cn_names, keep_classes, min_conf, max_aspect,
+                            vehicle_classes, float(max_h_frac), int(weak_limit))
+        return True
+
+    def format_flat(self, w: int, h: int, conf: float):
+        """用 C++ 把最近一次 wait_flat 的共享缓冲整理成 [detections, weak]。
+
+        等价于 detector.format_edge_preds(flat→preds, w, h, conf)，但省掉 Python
+        逐框 tuple/dict/去重/限高循环；未配置或旧扩展返回 None 由调用方回退。
+        """
+        py = self._py
+        if py is None or not hasattr(py, "format_flat"):
+            return None
+        return py.format_flat(int(w), int(h), float(conf))
+
+    def sample_stats(self):
+        """轻量逐帧统计（11 元组），等价于 stats() 中采样/耗时所需字段；旧扩展返回 None。"""
+        py = self._py
+        if py is None or not hasattr(py, "sample_stats"):
+            return None
+        return py.sample_stats()
+
+    def wait_flat(self, timeout_ms: int = 50):
+        """阻塞等一帧结果并写入共享缓冲，返回 (pts_ms, count) 或 None。
+
+        C++ 侧在条件变量上等待前已释放 GIL，Python 不被轮询/字节码调度拖累；
+        每帧只回传两个整数，检测框通过预映射的 numpy 视图原地读取。
+        """
+        py = self._py
+        if py is None or self._flat is None:
+            return None
+        n = int(py.wait_flat(int(timeout_ms)))
+        if n < 0:
+            return None
+        return int(py.last_pts_ms), n
 
     def wait(self, timeout_ms: int = 50):
         """等待一帧结果；返回 (pts_ms, [(cls, score, x1, y1, x2, y2), ...]) 或 None。"""

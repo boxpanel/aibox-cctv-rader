@@ -13,6 +13,7 @@ from __future__ import annotations
 import base64
 import json
 import logging
+import math
 import os
 import queue
 import statistics
@@ -29,7 +30,7 @@ from .pipeline import (
     Pipeline, PlateWorker, PLATE_GOOD_CONF, PLATE_UPLOAD_CONF, get_detector, plate_hint,
 )
 from . import tracker as tracker_mod
-from .autotune import AutoTuner, measure_box_edge_offsets
+from .autotune import AutoTuner, _edge_peak_offset, measure_box_edge_offsets
 from .tracker import EXTRAP_MAX_SEC, plate_stale
 from .motion import (
     CMC_ENABLED, FLOW_ENABLED, MOTION_ENABLED, MOTION_SAMPLE_INTERVAL,
@@ -42,6 +43,12 @@ from .state import state
 from .timing import SegmentTimer, WindowFps
 
 log = logging.getLogger(__name__)
+# C++ sample_stats() 返回元组各字段下标（frames/inferred/dec_n + 耗时均值 + cost）
+_CPP_SAMPLE_IDX = {
+    "frames": 0, "inferred": 1, "dec_n": 2, "rga_ms": 3, "wait_free_ms": 4,
+    "setio_ms": 5, "run_ms": 6, "get_ms": 7, "post_ms": 8, "dec_ms": 9,
+    "cost_ms": 10,
+}
 _timer_decode = SegmentTimer("解码")
 _timer_detect = SegmentTimer("检测")
 _timer_ocr = SegmentTimer("车牌取图")
@@ -68,10 +75,22 @@ OCR_RETRY_SEC = 0.6  # 同一辆车两次 OCR 的最小间隔（恢复初版节�
 OCR_RETRY_BACKOFF = 0.25  # 每失败一次间隔增加的比例
 OCR_RETRY_BACKOFF_MAX = 3
 OCR_BATCH = 3  # 每轮最多提交 OCR 的车辆数（非轻量化设备默认值）
+# 多车同时入画时把 OCR 任务按帧摊开：每帧最多提交 1 辆，其余下一帧继续排，
+# 避免同一帧连续给 OCR 线程塞多个整车裁图/CRNN 任务造成 NPU/CPU 尖峰
+OCR_MAX_ENQUEUE_PER_FRAME = 1
 # OCR 间隔/批量、是否双流检测、cv2 缩放线程数改由 hardware.policy() 按设备硬件档位
 # 自动给出（见 app/hardware.py；CCTV_OCR_EDGE_GAP / CCTV_DETECT_QUALITY /
 # CCTV_DETECT_STREAM 等环境变量仍可覆盖）
-OCR_MAX_ATTEMPTS = 16  # 覆盖车辆由远及近的全过程，低置信度结果会被后续结果覆盖
+# 单条轨迹 OCR 尝试上限：OCR 与主检测抢 NPU，读不出的车牌（无牌/假牌/太小）无限重试
+# 会把检测推理从 26ms 拖到 30ms；车身宽度门槛已挡住远景，8 次（≥0.6s 间隔）足够覆盖近景窗口
+OCR_MAX_ATTEMPTS = 8
+# 读到高置信度合法车牌后的冷却期：期间不再为了“车身框变大重定位”重复触发 NPU OCR
+# （OCR 与检测共用两个 NPU 核，实测禁用 OCR 时检测推理 30.2ms→26.0ms、帧率 50→60）
+OCR_GOOD_COOLDOWN_SEC = 4.0
+# 已读好车牌但视角/尺度已变（plate_stale）的车辆，位置刷新扫描的最小间隔：
+# 这类重定位只跑车牌定位不跑 CRNN（见 ocr.read_plate_crop locate_only），代价低，
+# 不等完整 OCR 间隔（最长 3s），让快速驶近/转弯的车辆黄框能及时跟上
+PLATE_RELOC_SCAN_SEC = 0.6
 # 车牌样本高清抓图的最小间隔：等关键帧+解码+在 4K 裁图上重跑车牌模型开销大，
 # 低清弱检出/未定位结果很密集，不节流会连续抓图把检测帧率拖垮
 PLATE_SAMPLE_HI_SEC = 20.0
@@ -81,7 +100,99 @@ PUSH_EXTRAP_MAX_SEC = 0.15
 # 推送快照里目标距上次检测超过这个年龄就不再下发：正常目标外推到播放时刻
 # 年龄上限约 0.15s，明显超过说明检测已断档，继续画只会是停在原处的幽灵框
 # （恢复检测时再瞬移回来，看起来就是框在抖）。
-PUSH_VISIBLE_AGE = 0.22
+PUSH_VISIBLE_AGE = 0.18
+# 显示流同步缓冲（毫秒）：主码流转发给浏览器的包整体延后 D ms，使浏览器上屏的
+# 画面时刻落在「已有真实检测结果」的区间内（前端用检测快照插值而不是 100ms 外推）。
+# 默认 150ms：必须大于检测链路延迟（~60~80ms）才能让推送时刻落到最近一次检测，
+# 实测 120ms 仍有一半快照在按速度外推；0 关闭（退回外推模式）。
+try:
+    SYNC_BUFFER_SEC = max(0.0, min(0.5, float(os.environ.get(
+        "CCTV_SYNC_BUFFER_MS", "150") or 0) / 1000.0))
+except ValueError:
+    SYNC_BUFFER_SEC = 0.0
+
+
+def _detect_big_cpus() -> set:
+    """按 cpu_capacity 识别 big.LITTLE 大核；同构平台或读取失败返回空集合。"""
+    caps = {}
+    try:
+        for n in os.listdir("/sys/devices/system/cpu"):
+            if not n.startswith("cpu") or not n[3:].isdigit():
+                continue
+            try:
+                with open(f"/sys/devices/system/cpu/{n}/cpu_capacity") as f:
+                    caps[int(n[3:])] = int(f.read().strip())
+            except Exception:
+                pass
+    except Exception:
+        return set()
+    mx = max(caps.values()) if caps else 0
+    big = {i for i, c in caps.items() if mx > 0 and c * 5 >= mx * 4}
+    return big if 0 < len(big) < len(caps) else set()
+
+
+_BIG_CPUS = _detect_big_cpus()
+
+
+def _pin_current_thread_big() -> None:
+    """把关键线程绑到大核并提高调度优先级，减少跨核迁移与普通线程抢占的抖动。"""
+    tid = threading.get_native_id()
+    if _BIG_CPUS:
+        try:
+            os.sched_setaffinity(tid, _BIG_CPUS)
+        except Exception:
+            pass
+    # 检测/送检线程：nice -10（需 root，失败静默）。相比 SCHED_FIFO 不会在异常
+    # 死循环时饿死同进程的 HTTP/OCR 线程，但让结果就绪时调度器优先唤醒本线程
+    try:
+        if hasattr(os, "setpriority"):
+            os.setpriority(os.PRIO_PROCESS, tid, -10)
+    except Exception:
+        pass
+
+
+def _signed_box_edge_dxy(gray: np.ndarray, box, scale: float = 1.0):
+    """框四边相对图像梯度峰的有符号偏差 → 框整体位移估计 (dx, dy)，1080p 像素。
+
+    与 measure_box_edge_offsets 同一套边缘峰值检测，但保留符号并按左右/上下两侧
+    配对：用来把框偏移折算成沿运动方向的时间误差（判断框画在车前面还是后面）。
+    """
+    try:
+        x, y, w, h = (float(v) for v in box[:4])
+    except Exception:
+        return None
+    H, W = gray.shape[:2]
+    if w < 14.0 or h < 14.0 or x <= 1.0 or y <= 1.0 \
+            or x + w >= W - 2.0 or y + h >= H - 2.0:
+        return None
+    mx = max(4, int(round(w * 0.16)))
+    my = max(4, int(round(h * 0.16)))
+    x0 = max(0, int(round(x)) - mx)
+    x1 = min(W, int(round(x + w)) + mx + 1)
+    y0 = max(0, int(round(y)) - my)
+    y1 = min(H, int(round(y + h)) + my + 1)
+    if x1 - x0 < 10 or y1 - y0 < 10:
+        return None
+    patch = gray[y0:y1, x0:x1].astype(np.float32)
+    gx = cv2.Sobel(patch, cv2.CV_32F, 1, 0, ksize=3)
+    gy = cv2.Sobel(patch, cv2.CV_32F, 0, 1, ksize=3)
+    ry0 = max(0, int(round(y + h * 0.2)) - y0)
+    ry1 = min(patch.shape[0], int(round(y + h * 0.8)) - y0)
+    rx0 = max(0, int(round(x + w * 0.2)) - x0)
+    rx1 = min(patch.shape[1], int(round(x + w * 0.8)) - x0)
+    if ry1 - ry0 < 4 or rx1 - rx0 < 4:
+        return None
+    col_prof = np.abs(gx[ry0:ry1, :]).mean(axis=0)
+    row_prof = np.abs(gy[:, rx0:rx1]).mean(axis=1)
+    bx = max(2, int(round(w * 0.10)))
+    by = max(2, int(round(h * 0.10)))
+    l = _edge_peak_offset(col_prof, x - x0, bx)
+    r = _edge_peak_offset(col_prof, x + w - x0, bx)
+    t = _edge_peak_offset(row_prof, y - y0, by)
+    b = _edge_peak_offset(row_prof, y + h - y0, by)
+    if l is None or r is None or t is None or b is None:
+        return None
+    return (-0.5 * (l + r) * scale, -0.5 * (t + b) * scale)
 
 
 def available() -> bool:
@@ -294,6 +405,8 @@ class RelayPipeline(threading.Thread):
         self._detector = None
         self._plate = None
         self._ocr_next = 0.0
+        self._ocr_reloc_next = 0.0
+        self._ocr_spread_at = 0.0  # 上一帧还有 OCR 待排任务时，下一帧继续（每帧配额 1 辆）
         self._detect_busy = False
         self._cur_fps = 0.0
 
@@ -343,6 +456,7 @@ class RelayPipeline(threading.Thread):
         # 最近一次推送坐标的墙钟时刻：检测线程每帧都会推，解复用线程的定期推送
         # 在检测正常时不再重复执行，避免 12Hz 的全轨迹快照额外抢 GIL
         self._last_push_at = 0.0
+        self._last_push_target = 0.0
         # PTS → 挂钟时间轴的换算基准 (pts_base_sec, t_base)。B 帧流按 PTS 给帧
         # 打显示时间戳，解复用线程写、解码线程读，见 _relay_loop / _decode_loop。
         self._pts_origin: tuple[float, float] | None = None
@@ -361,6 +475,7 @@ class RelayPipeline(threading.Thread):
         self._stat_det_err_msg = ""
         self._detect_stage = ""    # 最近一次检测所处阶段（排查卡死用）
         self._dec_mode = ""        # rkmpp / soft
+        self._det_has_b = 0        # 检测流是否含 B 帧（1=有重排延迟）
         self._dec_logged = False
         # 远景检测（远景 ROI 裁切 / 大模型定期补检）：配置来自 models/rknn/far.json
         self._far_cfg: dict | None = None
@@ -392,7 +507,8 @@ class RelayPipeline(threading.Thread):
         self._autotuner = AutoTuner(on_apply=self._apply_autotune)
         self._at_thread: threading.Thread | None = None
         self._at_next_edge = 0.0
-        self._at_edge_diag: dict = {"try": 0, "snap": 0, "boxes": 0, "offs": 0, "err": ""}
+        self._at_edge_diag: dict = {"try": 0, "snap": 0, "boxes": 0, "offs": 0,
+                                    "fit": 0, "err": ""}
 
     # ---------- 生命周期 ----------
     def stop(self):
@@ -403,6 +519,10 @@ class RelayPipeline(threading.Thread):
             self._plate.stop()
 
     def run(self):
+        # 解复用/送检线程绑大核，避免送包节拍被小核/后台任务抢占
+        _pin_current_thread_big()
+        if _BIG_CPUS:
+            log.info("关键线程绑定大核: %s", sorted(_BIG_CPUS))
         self._start_ts = time.time()
         state.set_status(
             running=True, source=self.source, source_type=self.source_type,
@@ -590,9 +710,9 @@ class RelayPipeline(threading.Thread):
             return
         if not det_w or not det_h:
             return
-        if codec_name != "h264":
+        if codec_name not in ("h264", "vp9"):
             self._fast_failed = True
-            self._fast_error = f"检测流编码 {codec_name or '-'} 非 H.264，跳过原生管线"
+            self._fast_error = f"检测流编码 {codec_name or '-'} 非 H.264/VP9，跳过原生管线"
             log.info("原生零拷贝检测管线未启用：%s", self._fast_error)
             return
         try:
@@ -613,7 +733,8 @@ class RelayPipeline(threading.Thread):
                 self._fast_cfg["model"], int(det_w), int(det_h),
                 float(self._fast_cfg["conf"]), crop=crop,
                 npu_cores=int(self._fast_cfg.get("npu_cores") or 1),
-                profile=str(self._fast_cfg.get("profile") or ""), names=names)
+                profile=str(self._fast_cfg.get("profile") or ""), names=names,
+                codec="vp9" if codec_name == "vp9" else "h264")
             self._fast = backend
             self._fast_w = int(det_w)
             self._fast_h = int(det_h)
@@ -665,8 +786,9 @@ class RelayPipeline(threading.Thread):
         try:
             pe = float(params.get("push_extrap_sec", PUSH_EXTRAP_MAX_SEC))
             PUSH_EXTRAP_MAX_SEC = max(0.04, min(0.30, pe))
-            # 可见年龄窗口跟随外推上限，比外推上限多留 70ms 余量
-            PUSH_VISIBLE_AGE = max(0.18, PUSH_EXTRAP_MAX_SEC + 0.07)
+            # 可见年龄窗口比外推上限只多留 30ms：到上限后框已冻结，多显示的时间
+            # 全是停在原处的错框（原来 70ms 余量会让快车错位更久）
+            PUSH_VISIBLE_AGE = max(0.12, PUSH_EXTRAP_MAX_SEC + 0.03)
         except Exception:
             log.debug("自动校准应用外推参数失败", exc_info=True)
         try:
@@ -762,22 +884,64 @@ class RelayPipeline(threading.Thread):
                 boxes.append((bx * sx, by * sy, bw * sx, bh * sy))
             except Exception:
                 continue
-        if not boxes:
-            dg["err"] = f"no_box(veh={n_tracks},snap_ts={snap_ts:.2f})"
-            return
-        dg["boxes"] += len(boxes)
         try:
             y = np.frombuffer(data, dtype=np.uint8, count=w * h).reshape(h, w)
         except Exception:
             dg["err"] = "reshape"
             return
-        offs = measure_box_edge_offsets(y, boxes, scale=1920.0 / float(w))
-        if offs:
-            dg["offs"] += len(offs)
-            self._autotuner.record_edge(offs)
+        if boxes:
+            dg["boxes"] += len(boxes)
+            offs = measure_box_edge_offsets(y, boxes, scale=1920.0 / float(w))
+            if offs:
+                dg["offs"] += len(offs)
+                self._autotuner.record_edge(offs)
+        # 外推后的画面贴合（fit_ms）：把活动轨迹框按快照帧时刻外推（Tracker.at，含
+        # 卡尔曼外推/光流/反向回推）后与同一帧图像边缘比对，沿运动方向折算时间误差。
+        # 这是浏览器上实际看到的框位置，自动校准调 kf_q_pos/kf_r_pos 时用它兜底，
+        # 避免只为降抖动把参数调偏、框整体落后/领先画面。
+        fit_vals: list[float] = []
+        try:
+            fit_frames = 1920.0 / float(w)
+            v_scale = 1920.0 / max(float(self._src_w or 1920), 1.0)
+            max_ex = float(PUSH_EXTRAP_MAX_SEC)
+            for t in tracks:
+                if not (t.active and t.confirmed and t.cls in _VEHICLE_LIKE):
+                    continue
+                age = snap_ts - float(getattr(t, "detect_ts", 0.0) or 0.0)
+                if age < -0.05 or age > 0.20:
+                    continue
+                vel = getattr(t, "vel", None) or (0.0, 0.0)
+                vx = float(vel[0]) * v_scale
+                vy = float(vel[1]) * v_scale
+                sp = math.hypot(vx, vy)
+                if sp < 60.0:
+                    continue
+                try:
+                    eb = t.at(snap_ts, max_extrap=max_ex)[0]
+                except Exception:
+                    continue
+                dxy = _signed_box_edge_dxy(
+                    y, (eb[0] * sx, eb[1] * sy, eb[2] * sx, eb[3] * sy), fit_frames)
+                if dxy is None:
+                    continue
+                dx, dy = dxy
+                terr = (dx * vx + dy * vy) / (sp * sp) * 1000.0
+                if math.isfinite(terr):
+                    fit_vals.append(abs(terr))
+            if fit_vals:
+                dg["fit"] += len(fit_vals)
+                self._autotuner.record_fit(fit_vals)
+        except Exception:
+            log.debug("外推贴合测量失败", exc_info=True)
+        if not boxes and not fit_vals:
+            dg["err"] = f"no_box(veh={n_tracks},snap_ts={snap_ts:.2f})"
 
     def _autotune_loop(self) -> None:
-        """自动校准采样/推进线程：约每 0.5s 汇总一次指标，每 2s 测一次边缘贴合。"""
+        """自动校准采样/推进线程：约每 0.3s 汇总一次指标，每 0.6s 测一次边缘/贴合。
+
+        边缘与贴合指标以前 2s 才采一次，6s 评估窗口里常常只有 1~3 个样本，中位误差
+        被单帧噪声主导；加密采样让每个窗口有足够样本，A/B 判断才稳定。
+        """
         prev_tracker = None
         prev_q = None
         prev_ts = 0.0
@@ -800,7 +964,7 @@ class RelayPipeline(threading.Thread):
             except Exception:
                 log.debug("自动校准采集轨迹指标失败", exc_info=True)
             if now >= next_edge:
-                next_edge = now + 2.0
+                next_edge = now + 0.6
                 try:
                     self._autotune_edge_sample()
                 except Exception:
@@ -810,7 +974,7 @@ class RelayPipeline(threading.Thread):
                 self._autotuner.tick(now)
             except Exception:
                 log.debug("自动校准推进失败", exc_info=True)
-            self.stop_event.wait(0.5)
+            self.stop_event.wait(0.3)
 
     # ---------- 流程耗时统计（前端卡片栏） ----------
     def _push_win(self, key: str, v: float) -> None:
@@ -831,10 +995,23 @@ class RelayPipeline(threading.Thread):
         self._timing[key] = v if old is None else old + (v - old) * alpha
         self._push_win(key, v)
 
-    def _sample_cpp_stats(self, st: dict) -> None:
-        """把原生引擎「累计平均耗时」差分成每帧样本，纳入 p95/抖动窗口。"""
+    def _sample_cpp_stats(self, st) -> None:
+        """把原生引擎「累计平均耗时」差分成每帧样本，纳入 p95/抖动窗口。
+
+        st 可以是完整 stats() 字典（兼容旧扩展/其他后端），也可以是 C++
+        sample_stats() 返回的 11 元组（顺序见 _CPP_SAMPLE_IDX），避免每帧建 dict。
+        """
         if not st:
             return
+        if isinstance(st, dict):
+            getv = st.get
+        else:
+            seq = st
+            _idx = _CPP_SAMPLE_IDX
+
+            def getv(k):
+                i = _idx.get(k)
+                return seq[i] if i is not None and i < len(seq) else None
         groups = (
             ("frames", ("rga_ms", "wait_free_ms")),
             ("inferred", ("setio_ms", "run_ms", "get_ms", "post_ms")),
@@ -842,10 +1019,10 @@ class RelayPipeline(threading.Thread):
             ("dec_n", ("dec_ms",)),
         )
         for cnt_key, names in groups:
-            cnt = int(st.get(cnt_key) or 0)
+            cnt = int(getv(cnt_key) or 0)
             vals = {}
             for name in names:
-                avg = float(st.get(name) or 0.0)
+                avg = float(getv(name) or 0.0)
                 prev = self._cpp_prev.get(name)
                 self._cpp_prev[name] = (cnt, avg)
                 if prev is not None and cnt > prev[0]:
@@ -927,6 +1104,7 @@ class RelayPipeline(threading.Thread):
                 fast = {}
         t = self._timing
         stages = []
+        infer_stage = None
         if fast.get("inferred"):
             rga_fb = float(fast.get("rga_ms") or 0.0)
             infer_fb = (float(fast.get("setio_ms") or 0.0) + float(fast.get("run_ms") or 0.0)
@@ -958,14 +1136,17 @@ class RelayPipeline(threading.Thread):
             stages.append({"from": "码流送检", "to": "解码出帧",
                            "note": "MPP 解码/重排", **dec_s})
             stages.append({"from": "解码出帧", "to": "RGA 缩放", **rga_s})
-            stages.append({"from": "模型输入就绪", "to": "AI 推理完成", **infer_s})
+            infer_stage = {"from": "模型输入就绪", "to": "AI 推理完成",
+                           "note": "绑定输入+推理执行+取输出", **infer_s}
+            stages.append(infer_stage)
             stages.append({"from": "推理输出", "to": "检测框后处理", **post_s})
             stages.append({"from": "后处理完成", "to": "Python 取帧",
                            "note": "结果排队/消费等待", **wait_s})
         else:
             det_ms = float(getattr(self._detector, "last_infer_ms", 0.0) or 0.0)
-            stages.append({"from": "检测帧", "to": "AI 推理",
-                           **self._stat_or_fallback("infer_ms", det_ms)})
+            infer_stage = {"from": "检测帧", "to": "AI 推理",
+                           **self._stat_or_fallback("infer_ms", det_ms)}
+            stages.append(infer_stage)
             infer_s = self._stat_or_fallback("infer_ms", det_ms)
             eng_s = infer_s
         # 检测框→跟踪/快照：优先用整段实测样本，旧样本缺失时退回分段和
@@ -973,10 +1154,14 @@ class RelayPipeline(threading.Thread):
         if track_s is None:
             py_track = (t.get("py_prep_ms") or 0.0) + (t.get("py_track_ms") or 0.0) \
                 + (t.get("py_snap_ms") or 0.0)
-            stages.append({"from": "检测框", "to": "跟踪/快照",
-                           **self._stat_or_fallback("py_track_snap_ms", py_track)})
+            track_stage = {"from": "检测框", "to": "跟踪/快照",
+                           "note": "结果整理+跟踪+快照",
+                           **self._stat_or_fallback("py_track_snap_ms", py_track)}
         else:
-            stages.append({"from": "检测框", "to": "跟踪/快照", **self._stat_fields(track_s)})
+            track_stage = {"from": "检测框", "to": "跟踪/快照",
+                           "note": "结果整理+跟踪+快照",
+                           **self._stat_fields(track_s)}
+        stages.append(track_stage)
         stages.append({"from": "跟踪快照", "to": "坐标推送",
                        **self._stat_or_fallback("py_push_ms")})
         total_s = self._stat_or_fallback("lag_ms")
@@ -984,57 +1169,100 @@ class RelayPipeline(threading.Thread):
         stream_lag = None
         if self._stream_ts > 0 and self._last_detect_ts > 0:
             stream_lag = round(max(0.0, self._stream_ts - self._last_detect_ts) * 1000.0, 1)
-        # 细分耗时：同样占用时间、但不在上面主链路卡片里逐项展示的项目
-        detail_groups = []
+        def _item(label, key, note="", fallback=None):
+            d = self._stat_or_fallback(key, fallback)
+            if d["ms"] is None:
+                return None
+            return {"name": label, "note": note, **d}
+
+        # 主链路两段的子项（总—分关系，子项之和 ≈ 父卡片）
         if fast.get("inferred"):
-            eng_items = []
+            infer_subs = []
             for label, key, note, fb in (
-                ("等空闲缓冲", "wait_free_ms", "推理 bank 都在用，等上一帧释放",
-                 float(fast.get("wait_free_ms") or 0.0)),
                 ("推理绑定输入", "setio_ms", "rknn_set_io_mem / 输入就绪",
                  float(fast.get("setio_ms") or 0.0)),
                 ("推理执行", "run_ms", "RKNN 双核 NPU", float(fast.get("run_ms") or 0.0)),
                 ("推理取输出", "get_ms", "等待推理输出", float(fast.get("get_ms") or 0.0)),
             ):
-                d = self._stat_or_fallback(key, fb)
-                if d["ms"] is not None:
-                    eng_items.append({"name": label, "note": note, **d})
-            if eng_items:
-                detail_groups.append({"title": "C++ 引擎细分", "items": eng_items})
-        py_items = []
+                it = _item(label, key, note, fb)
+                if it:
+                    infer_subs.append(it)
+            if infer_subs:
+                infer_stage["subs"] = infer_subs
+                infer_stage["sub_note"] = "子项之和 ≈ 本段"
+        track_subs = []
         for label, key, note in (
             ("检测结果整理", "py_prep_ms", "格式化/坐标换算"),
             ("跟踪更新", "trk_upd_ms", "ByteTrack 关联+卡尔曼"),
             ("雷达匹配", "radar_ms", "雷达目标挂到轨迹"),
-            ("跟踪段合计", "py_track_ms", "含跟踪+雷达+OCR 排队"),
             ("快照生成", "py_snap_ms", "生成推送目标列表"),
             ("OCR 排队", "ocrq_ms", "准备快照并投递后台 OCR"),
-            ("OCR 取帧时间差", "ocr_dt_ms", "OCR 取到帧与检测帧时间差（含排队）"),
-            ("引擎整段耗时", "engine_ms", "含解码/缩放/推理/排队"),
         ):
-            d = self._stat_or_fallback(key)
-            if d["ms"] is not None:
-                py_items.append({"name": label, "note": note, **d})
-        if py_items:
-            detail_groups.append({"title": "Python 侧细分", "items": py_items})
-        diag_items = []
+            it = _item(label, key, note)
+            if it:
+                track_subs.append(it)
+        if track_subs:
+            track_stage["subs"] = track_subs
+            track_stage["sub_note"] = "子项之和 ≈ 本段（无 OCR 排队的帧少一项）"
+
+        # 诊断计时器（5s 秒表趋势均值）
+        diag = {}
         for timer in (_timer_detect, _timer_decode, _timer_ocr):
             try:
                 snap = timer.snapshot()
             except Exception:
                 snap = {}
             for name, ms in snap.items():
-                diag_items.append({"name": f"{timer.tag}·{name}", "ms": ms,
-                                   "p95": None, "jitter": None})
-        if diag_items:
-            detail_groups.append({"title": "诊断分段（趋势均值）", "items": diag_items})
-        other_items = []
+                diag[(timer.tag, name)] = ms
+
+        detail_groups = []
+        # 1) 后台/异步：与主链路并行，不参与累加
+        bg_items = []
+        it = _item("OCR 取帧时间差", "ocr_dt_ms",
+                   "后台 OCR 取到帧与检测帧的时间差（含排队），越大越易裁偏")
+        if it:
+            bg_items.append(it)
+        for (tag, name), ms in diag.items():
+            if tag == _timer_ocr.tag:
+                bg_items.append({"name": f"车牌取图·{name}", "ms": ms,
+                                 "p95": None, "jitter": None,
+                                 "note": "后台 OCR 线程均值，不占主链路"})
+        if bg_items:
+            detail_groups.append({"title": "独立·后台异步（不累加）", "items": bg_items})
+
+        # 2) 主链路间隙/偶发：不属于上面任何分段，不单独累加进分段和
+        gap_items = []
+        if fast.get("inferred"):
+            it = _item("等空闲缓冲", "wait_free_ms", "解码出帧后等空闲推理 bank 的间隙",
+                       float(fast.get("wait_free_ms") or 0.0))
+            if it:
+                gap_items.append(it)
+        far_ms = diag.get((_timer_detect.tag, "远景检测"))
+        if far_ms is not None:
+            gap_items.append({"name": "检测·远景检测", "ms": far_ms, "p95": None,
+                              "jitter": None,
+                              "note": "偶发远景补检，触发时已计入「检测结果整理」"})
+        for (tag, name), ms in diag.items():
+            if tag == _timer_decode.tag:
+                gap_items.append({"name": f"解码·{name}", "ms": ms, "p95": None,
+                                  "jitter": None, "note": "仅 Python 回退解码路径"})
+        if gap_items:
+            detail_groups.append({"title": "独立·主链路间隙/偶发", "items": gap_items})
+
+        # 3) 循环空闲与状态指标：不是单帧处理耗时
+        state_items = []
+        wait_ms = diag.get((_timer_detect.tag, "等帧"))
+        if wait_ms is not None:
+            state_items.append({"name": "检测·等帧", "ms": wait_ms, "p95": None,
+                                "jitter": None,
+                                "note": "检测线程等下一帧结果的空闲时间，不计入单帧耗时"})
         if stream_lag is not None:
-            other_items.append({"name": "码流滞后", "ms": stream_lag,
-                                "p95": None, "jitter": None,
-                                "note": "已发出码流领先最后一次检测的时长"})
-        if other_items:
-            detail_groups.append({"title": "其它", "items": other_items})
+            state_items.append({"name": "码流滞后", "ms": stream_lag, "p95": None,
+                                "jitter": None,
+                                "note": "已发出码流领先最后一次检测的时长（框外推依据）"})
+        if state_items:
+            detail_groups.append({"title": "独立·循环空闲/状态（不计入单帧）",
+                                  "items": state_items})
         return {
             "available": bool(total is not None or fast.get("inferred")),
             "mode": "native" if fast.get("inferred") else "py",
@@ -1160,8 +1388,13 @@ class RelayPipeline(threading.Thread):
             return None, 0.0
 
     def _motion_loop(self, motion):
-        """低频采样灰度帧喂给运动估计器（约 15Hz），不阻塞检测/播放热路径。"""
+        """低频采样灰度帧喂给运动估计器（约 15Hz），并在这里消费异步光流任务。
+
+        检测线程只登记目标（queue_prefetch），cv2 LK（每次 1~2ms）在本线程执行，
+        不再卡检测线程的「跟踪更新 / 坐标推送」。
+        """
         next_at = time.time()
+        wake = getattr(motion, "_flow_wake", None)
         while not self.stop_event.is_set():
             gray, ts = self._motion_gray()
             if gray is not None:
@@ -1169,11 +1402,27 @@ class RelayPipeline(threading.Thread):
                     motion.push_frame(ts, gray)
                 except Exception:
                     log.debug("运动估计更新失败", exc_info=True)
+            try:
+                motion.service_pending()
+            except Exception:
+                log.debug("异步光流任务失败", exc_info=True)
             next_at += MOTION_SAMPLE_INTERVAL
-            wait = next_at - time.time()
-            if wait > 0:
+            while not self.stop_event.is_set():
+                wait = next_at - time.time()
+                if wait <= 0:
+                    break
+                if wake is not None:
+                    if wake.wait(timeout=wait):
+                        wake.clear()
+                        try:
+                            motion.service_pending()
+                        except Exception:
+                            log.debug("异步光流任务失败", exc_info=True)
+                        continue
+                    break
                 time.sleep(wait)
-            else:
+                break
+            if next_at - time.time() < -MOTION_SAMPLE_INTERVAL:
                 next_at = time.time()
 
     def _report_frame_bgr(self, ts: float):
@@ -1184,7 +1433,16 @@ class RelayPipeline(threading.Thread):
         不在每帧热路径上。
         """
         if self._fast is not None:
-            vf = self._fast_frame(40)
+            # 必须取「检测框对应的那一帧」：以前直接拿引擎最新快照，比检测帧晚 1~3 帧，
+            # 运动车辆的上传样本框会整体落在车后面（标注图上就是偏移）。
+            # 优先从解码帧环形缓存取最接近检测时刻 ts 的帧，取不到才退回最新帧。
+            vf = None
+            try:
+                vf, _snap_ts = self._fast_snapshot(60, min_ts=float(ts or 0.0))
+            except Exception:
+                vf = None
+            if vf is None:
+                vf = self._fast_frame(40)
             if vf is None:
                 return None
             try:
@@ -1662,17 +1920,18 @@ class RelayPipeline(threading.Thread):
             else:
                 return
         else:
-            # 高档位：目标检测帧率约为源帧率的 65%（60fps 源时 >39fps），
-            # 被 OCR 抢占掉到目标以下就逐步拉大 OCR 间隔，避免检测延迟越拖越大
+            # 高档位：检测帧率要贴近源帧率（60fps 源目标 ≥55fps，留 8% 余量）。
+            # OCR 与主检测共用两个 NPU 核，被 OCR 抢占掉到目标以下就拉大 OCR 间隔，
+            # 避免持续抢核把检测帧率压在 50 左右。
             src_fps = float(self._fps or 30.0)
             fps_now = float(self._cur_fps or 0.0)
-            target = min(src_fps, 60.0) * 0.65
+            target = min(src_fps, 60.0) * 0.92
             fps_low = fps_now > 0 and fps_now < target
             busy = fps_low or (npu_num is not None and npu_num >= 90) or (
                 cpu_num is not None and cpu_num >= 90)
-            idle = (not fps_low and fps_now > 0 and fps_now >= target * 1.1
-                    and (npu_num is None or npu_num <= 70)
-                    and (cpu_num is None or cpu_num <= 70))
+            idle = (not fps_low and fps_now > 0 and fps_now >= target + 2.0
+                    and (npu_num is None or npu_num <= 80)
+                    and (cpu_num is None or cpu_num <= 80))
             if busy:
                 nxt = min(3.0, max(cur * 1.3, cur + 0.25))
             elif idle and cur > base:
@@ -1785,6 +2044,14 @@ class RelayPipeline(threading.Thread):
         self._src_w = cc.width
         self._src_h = cc.height
         self._codec_name = name
+        if not self._dual_active:
+            self._det_has_b = 1 if getattr(cc, "has_b_frames", 0) else 0
+            if self._det_has_b:
+                log.warning("检测流 %s %dx%d 含 B 帧（重排会多等约 1 帧）；"
+                            "RTSP 摄像头请在编码设置里关闭 B 帧（B 帧数=0）",
+                            name, self._src_w, self._src_h)
+            elif name:
+                log.info("检测流 %s %dx%d 无 B 帧", name, self._src_w, self._src_h)
         self._src_vcodec = codec_str
         # 主码流高清抓图能力（4K 源 + RKMPP 硬解可用）：上报标注样本时按需解一帧
         self._hi_codec = name
@@ -1869,6 +2136,17 @@ class RelayPipeline(threading.Thread):
         t_base = 0.0
         pts_base: float | None = None
         seq = 0
+        # 显示流同步缓冲队列：(到期挂钟时刻, ts, data, key)
+        pending_display: deque = deque()
+
+        def flush_display(force: bool = False):
+            now = time.time()
+            while pending_display and (force or pending_display[0][0] <= now):
+                _, pts, buf, kf = pending_display.popleft()
+                if pts > self._stream_ts:
+                    self._stream_ts = pts
+                state.push_h264(pts, buf, kf, self._cfg)
+
         try:
             for packet in container.demux(stream):
                 if self.stop_event.is_set():
@@ -1876,6 +2154,7 @@ class RelayPipeline(threading.Thread):
                 data = bytes(packet) if packet.size else b""
                 if not data:
                     continue
+                flush_display()
                 now_wall = time.time()
                 pts_sec = None
                 try:
@@ -1930,11 +2209,16 @@ class RelayPipeline(threading.Thread):
                                 self._hi_collecting = True
                     except Exception as exc:
                         log.debug("高清抓图收集异常: %s", exc)
-                # 记下码流已经发到哪一帧：检测结果要外推到这里（见 predict_and_push）。
-                # 取最大值：B 帧的 PTS 在解码顺序上会前后跳，显示时钟只往前走。
-                if ts > self._stream_ts:
-                    self._stream_ts = ts
-                state.push_h264(ts, data, key, self._cfg)
+                if SYNC_BUFFER_SEC > 0:
+                    # 主码流延后 D 秒再转发浏览器：上屏画面时刻落在已有真实检测的区间，
+                    # 前端直接用真实检测快照插值；检测/OCR 仍然即时喂入，不受影响
+                    pending_display.append((ts + SYNC_BUFFER_SEC, ts, data, key))
+                else:
+                    # 记下码流已经发到哪一帧：检测结果要外推到这里（见 predict_and_push）。
+                    # 取最大值：B 帧的 PTS 在解码顺序上会前后跳，显示时钟只往前走。
+                    if ts > self._stream_ts:
+                        self._stream_ts = ts
+                    state.push_h264(ts, data, key, self._cfg)
                 if not self._dual_active:
                     self._feed_decoder(key, data, ts, mode, pts_sec)
                 elif self._ocr4k_active:
@@ -1951,6 +2235,14 @@ class RelayPipeline(threading.Thread):
                     time.sleep(wait)
                 else:
                     next_at = time.time()
+            # 流结束（本地文件播完/断开）：把同步缓冲里剩余显示包按到期顺序发完
+            if pending_display and not self.stop_event.is_set():
+                deadline = time.time() + min(0.35, SYNC_BUFFER_SEC + 0.05)
+                while pending_display and not self.stop_event.is_set() and time.time() < deadline:
+                    flush_display()
+                    if pending_display:
+                        time.sleep(0.005)
+                flush_display(force=True)
         except Exception as exc:
             if not self.stop_event.is_set():
                 log.warning("解复用结束: %s", exc)
@@ -2219,6 +2511,13 @@ class RelayPipeline(threading.Thread):
             except Exception:
                 _df = 0.0
             self._det_fps = _df if 5.0 <= _df <= 61.0 else 30.0
+            self._det_has_b = 1 if getattr(cc, "has_b_frames", 0) else 0
+            if self._det_has_b:
+                log.warning("检测流 %s %dx%d 含 B 帧（重排会多等约 1 帧≈%.0fms）；"
+                            "RTSP 摄像头请在编码设置里关闭 B 帧（B 帧数=0）",
+                            name, self._det_w, self._det_h, 1000.0 / max(self._det_fps, 1.0))
+            elif name:
+                log.info("检测流 %s %dx%d 无 B 帧", name, self._det_w, self._det_h)
             extra = bytes(cc.extradata or b"")
             if name == "vp9":
                 mode = "raw"
@@ -2493,6 +2792,7 @@ class RelayPipeline(threading.Thread):
     # ---------- 检测 ----------
     def _detect_loop(self, detector):
         from .tracker import Tracker
+        _pin_current_thread_big()
         self._detector = detector
         if self._det_reporter is None:
             self._det_reporter = threading.Thread(
@@ -2588,13 +2888,42 @@ class RelayPipeline(threading.Thread):
                 self._detect_stage = "detect"
                 if fast is not None:
                     # C++ 后处理已经完成阈值粗筛/反量化/NMS，这里只做项目级过滤与弱检出归类
-                    st = fast.stats()
+                    st = fast.sample_stats() if hasattr(fast, "sample_stats") else None
+                    if st is None:
+                        st = fast.stats()
                     self._sample_cpp_stats(st)
-                    cost_ms = float(st.get("run_ms") or 0.0) + float(st.get("post_ms") or 0.0)
-                    preds = [(int(b.cls_id), float(b.score), (b.x1, b.y1, b.x2, b.y2))
-                             for b in boxes]
-                    detections = detector.format_edge_preds(preds, det_w, det_h, self.conf,
-                                                            cost_ms=cost_ms)
+                    if isinstance(st, dict):
+                        cost_ms = (float(st.get("run_ms") or 0.0)
+                                   + float(st.get("post_ms") or 0.0))
+                    else:
+                        cost_ms = float(st[_CPP_SAMPLE_IDX["cost_ms"]])
+                    flat = getattr(get_res, "flat", None)
+                    fmt_res = None
+                    if flat is not None and hasattr(fast, "format_flat"):
+                        try:
+                            fmt_res = fast.format_flat(det_w, det_h, self.conf)
+                        except Exception:
+                            fmt_res = None
+                    if fmt_res is not None:
+                        # C++ 结果整理：过滤/中文名/限高/去重一次完成，直接得到检测框列表
+                        detections, weak_fmt = fmt_res
+                        if cost_ms is not None:
+                            detector._watch_edge_latency(float(cost_ms))
+                            detector.last_infer_ms = round(float(cost_ms), 1)
+                        detector.last_weak = weak_fmt
+                        detector.last_pred_count = int(get_res.flat_count)
+                        detector.last_keep_count = len(detections)
+                    else:
+                        if flat is not None:
+                            # 零拷贝视图：整块 C 侧转成 Python 标量列表，省去逐框 DetectBox/tuple
+                            n = int(get_res.flat_count)
+                            rows = flat[:n].tolist() if n > 0 else []
+                            preds = [(int(r[5]), r[4], (r[0], r[1], r[2], r[3])) for r in rows]
+                        else:
+                            preds = [(int(b.cls_id), float(b.score), (b.x1, b.y1, b.x2, b.y2))
+                                     for b in boxes]
+                        detections = detector.format_edge_preds(preds, det_w, det_h, self.conf,
+                                                                cost_ms=cost_ms)
                 else:
                     detections = detector.detect(frame, conf=self.conf)
                     cost_ms = (time.perf_counter() - t0) * 1000.0
@@ -2650,11 +2979,29 @@ class RelayPipeline(threading.Thread):
                     self._adapt_ocr_gap()
                 # 车牌裁图开销不小；按设备档位策略限频提交，
                 # 避免检测线程被 OCR 预处理拖慢而让框更滞后
-                if now >= self._ocr_next:
-                    self._ocr_next = now + self._ocr_gap
+                ocr_due = now >= self._ocr_next
+                if not ocr_due and now >= self._ocr_reloc_next:
+                    # 已读好车牌但车身框缩放/视角已变（plate_stale）的车辆：只做轻量
+                    # 车牌定位刷新相对位置，不等完整 OCR 间隔（最长 3s），否则车快速
+                    # 驶近/转弯时黄框一直停在旧相对位置，看着跟不上车
+                    if self._needs_plate_reloc(tracker, now):
+                        ocr_due = True
+                        self._ocr_reloc_next = now + PLATE_RELOC_SCAN_SEC
+                spread_due = False
+                if not ocr_due and self._ocr_spread_at > 0.0 and now >= self._ocr_spread_at:
+                    # 上一帧的 OCR 轮次只排了 1 辆，还有积压：本帧继续排下一辆
+                    ocr_due = True
+                    spread_due = True
+                    self._ocr_spread_at = 0.0
+                if ocr_due:
+                    if not spread_due:
+                        self._ocr_next = now + self._ocr_gap
                     t_ocr = time.perf_counter()
-                    self._queue_ocr(tracker, ts)
+                    queued = self._queue_ocr(tracker, ts, limit=OCR_MAX_ENQUEUE_PER_FRAME)
                     self._ema_timing("ocrq_ms", (time.perf_counter() - t_ocr) * 1000.0)
+                    if queued:
+                        # 仍有待排车辆的话下一帧继续（限制单帧入队数量，摊平 OCR 尖峰）
+                        self._ocr_spread_at = now
                 _timer_detect.add("跟踪+排队", time.perf_counter() - t0)
                 self._ema_timing("py_track_ms", (time.perf_counter() - t0) * 1000.0)
 
@@ -2729,6 +3076,11 @@ class RelayPipeline(threading.Thread):
         # 外推上限：检测断档（遮挡/漏检）时不能按旧速度一路推下去，否则出画前
         # 会留下一个飞出去的幽灵框。正常检测周期下这个上限够覆盖整段滞后。
         target = min(target, last + PUSH_EXTRAP_MAX_SEC)
+        # 同一目标时刻已推送过就不重复入历史（同步缓冲下 target 落在检测时刻，
+        # 解复用线程 12Hz 的推送与检测线程会落到同一个 ts）
+        if abs(target - self._last_push_target) < 1e-4:
+            return
+        self._last_push_target = target
         try:
             # 活动轨迹外推前先批量算光流（一次 LK 喂全部目标），避免推送线程逐条重建金字塔
             try:
@@ -2755,19 +3107,44 @@ class RelayPipeline(threading.Thread):
         except Exception as exc:
             log.debug("外推推送失败: %s", exc)
 
-    def _queue_ocr(self, tracker, ts=None):
+    def _needs_plate_reloc(self, tracker, now: float) -> bool:
+        """是否有「已读好车牌、但车身框缩放/视角已变（plate_stale）」的车辆需要刷新车牌位置。
+
+        这类车辆只需轻量车牌定位（不跑 CRNN），不必等完整 OCR 间隔；刚做过一轮
+        识别（重试间隔内）的跳过，避免密集重复抢 NPU。
+        """
+        min_w = OCR_MIN_CAR_W * self._src_w / 1920
+        for t in tracker.tracks.values():
+            try:
+                if not (t.active and t.confirmed and t.cls in _VEHICLE_LIKE):
+                    continue
+                if not (t.plate_valid and t.plate_conf >= PLATE_GOOD_CONF):
+                    continue
+                if t.bbox[2] < min_w:
+                    continue
+                if now - float(t.ocr_last or 0.0) < _ocr_retry_interval(t):
+                    continue
+                if plate_stale(t):
+                    return True
+            except Exception:
+                continue
+        return False
+
+    def _queue_ocr(self, tracker, ts=None, limit=None):
         """从原始分辨率帧裁车辆区域：缩略图裁出来的字太小，OCR 读不出。
 
         优先用与当前被检测帧同时间戳的原始帧，避免用更新的帧导致快车位置错位。
+        limit 控制本次最多入队的车辆数（默认按设备策略 ocr_batch）；返回实际入队数。
         """
         if self._plate is None:
-            return
+            return 0
+        now = time.time()
         tracks = tracker.vehicles_needing_ocr(
-            max_attempts=OCR_MAX_ATTEMPTS, min_good_conf=PLATE_GOOD_CONF
+            max_attempts=OCR_MAX_ATTEMPTS, min_good_conf=PLATE_GOOD_CONF,
+            good_cooldown=OCR_GOOD_COOLDOWN_SEC, now=now,
         )
         if not tracks:
-            return
-        now = time.time()
+            return 0
         min_w = OCR_MIN_CAR_W * self._src_w / 1920
         # 太小的车（车牌不足 40 像素）先不算尝试次数，等开近了再识别；
         # 同一辆车按间隔重试（连续失败按尝试次数退避），避免占满 OCR 队列。
@@ -2775,12 +3152,13 @@ class RelayPipeline(threading.Thread):
                    if t.bbox[2] >= min_w
                    and now - t.ocr_last >= _ocr_retry_interval(t)]
         if not pending:
-            return
+            return 0
+        batch = self._ocr_batch if limit is None else max(1, min(self._ocr_batch, int(limit)))
         # 优先近车（车身大、车牌更可能读得出），减少无效 OCR 占用 NPU
         pending.sort(key=lambda t: t.bbox[2], reverse=True)
         # 4K 裁剪：OCR 队列已有积压时不再取新帧，避免拖着一批过期高帧存图
         if self._ocr4k_active and self._plate is not None and self._plate.backlog() >= 4:
-            return
+            return 0
         vf = None
         snap_ts = None
         use_4k_frame = False
@@ -2802,15 +3180,20 @@ class RelayPipeline(threading.Thread):
             if fast_w > 0 and self._src_w and fast_w != int(self._src_w):
                 coord_scale = float(self._src_w) / float(fast_w)
             shared_fast = {"tried": False, "yuv": None, "snap_ts": None}
+            count = 0
             for track in pending:
                 ref_bbox = list(track.bbox)
                 vel = list(getattr(track, "vel", (0.0, 0.0)) or (0.0, 0.0))
                 det_ts = float(getattr(track, "detect_ts", 0.0) or 0.0)
+                # 车身尺寸变化速度：快照帧可能比检测帧新几十毫秒，框已放大/缩小；
+                # 只平移不缩放会让车牌归一化位置按错尺寸计算（驶近/驶离时黄框偏移）
+                wv = float(getattr(getattr(track, "_kf_w", None), "vel", 0.0) or 0.0)
+                hv = float(getattr(getattr(track, "_kf_h", None), "vel", 0.0) or 0.0)
                 stale = plate_stale(track)
                 hint0 = None if stale else plate_hint(track)
 
                 def _make_fast_prepare(ref_bbox=ref_bbox, vel=vel, det_ts=det_ts,
-                                       hint0=hint0, coord_scale=coord_scale):
+                                       wv=wv, hv=hv, hint0=hint0, coord_scale=coord_scale):
                     def _prepare():
                         if not shared_fast["tried"]:
                             shared_fast["tried"] = True
@@ -2836,8 +3219,17 @@ class RelayPipeline(threading.Thread):
                                 self._ema_timing("ocr_dt_ms", abs(_raw_dt) * 1000.0)
                             except Exception:
                                 pass
-                        bb = [ref_bbox[0] + vel[0] * dt, ref_bbox[1] + vel[1] * dt,
-                              ref_bbox[2], ref_bbox[3]]
+                        bb = list(ref_bbox)
+                        if dt > 0:
+                            w0, h0 = max(bb[2], 1.0), max(bb[3], 1.0)
+                            cx0, cy0 = bb[0] + w0 * 0.5, bb[1] + h0 * 0.5
+                            w1 = w0 + wv * dt
+                            h1 = h0 + hv * dt
+                            # 与 Tracker.predict_bbox 同限幅（±6%），防尺寸速度噪声拉变形
+                            w1 = max(w0 * 0.94, min(w0 * 1.06, w1))
+                            h1 = max(h0 * 0.94, min(h0 * 1.06, h1))
+                            bb = [cx0 + vel[0] * dt - w1 * 0.5,
+                                  cy0 + vel[1] * dt - h1 * 0.5, w1, h1]
                         hint = None
                         if hint0 is not None:
                             hb0 = hint0.get("bbox") if isinstance(hint0, dict) else hint0
@@ -2874,11 +3266,11 @@ class RelayPipeline(threading.Thread):
                                    ref_bbox=ref_bbox, prepare=_make_fast_prepare())
                 track.ocr_last = now
                 count += 1
-                if count >= self._ocr_batch:
+                if count >= batch:
                     break
             if count:
                 _timer_ocr.add("排队总耗时", time.perf_counter() - t_all)
-            return
+            return count
         if not use_4k_frame:
             if self._fast is not None:
                 vf, snap_ts = self._fast_snapshot(40, min_ts=ts)
@@ -2890,7 +3282,7 @@ class RelayPipeline(threading.Thread):
                     if vf is None:
                         vf = self._last_frame
         if vf is None and not use_4k_frame:
-            return
+            return 0
         # 硬解帧（is_hw_owned）留在设备内存、没有可读的 planes：先下载转成 yuv420p，
         # 后续按 ROI 平面切片裁剪，避免每次 OCR 都整帧转 BGR。
         # 4K 主码流帧不在这里下载（reformat 约 50ms 会阻塞检测线程），推迟到 OCR 线程按需裁图
@@ -2984,7 +3376,7 @@ class RelayPipeline(threading.Thread):
                 _timer_ocr.add("裁ROI", time.perf_counter() - t0)
                 track.ocr_last = now
                 count += 1
-                if count >= self._ocr_batch:
+                if count >= batch:
                     break
                 continue
             if use_roi:
@@ -3002,7 +3394,7 @@ class RelayPipeline(threading.Thread):
                         full = vf.to_ndarray(format="bgr24")
                     except Exception as exc:
                         log.debug("取原图失败: %s", exc)
-                        return
+                        return count
                     _timer_ocr.add("整帧转BGR", time.perf_counter() - t1)
                 crop, offset = extract_region(full, bbox)
                 if crop is None:
@@ -3015,7 +3407,8 @@ class RelayPipeline(threading.Thread):
             self._plate.submit(track, crop, offset, hint, coord_scale=coord_scale,
                                ref_bbox=ref_bbox)
             count += 1
-            if count >= self._ocr_batch:
+            if count >= batch:
                 break
         if count:
             _timer_ocr.add("排队总耗时", time.perf_counter() - t_all)
+        return count

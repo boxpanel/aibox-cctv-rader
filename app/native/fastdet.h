@@ -34,6 +34,7 @@ typedef struct FastDetCfg {
     int32_t crop_h;
     int32_t npu_cores; /* NPU 并发 context 数：RK3568=1；RK3576=2；RK3588=3（>1 时各自绑定核心） */
     const char* profile; /* 当前路由档位名（npu_single_balanced / npu_dual_highres 等） */
+    int32_t codec;     /* 检测流编码：0=H.264 1=HEVC 2=VP9（MPP 解码器选择） */
 } FastDetCfg;
 
 typedef struct FastDetStats {
@@ -69,7 +70,8 @@ void* fastdet_create(const FastDetCfg* cfg, char* err, int err_len);
 
 void fastdet_destroy(void* h);
 
-/* 送入一个 Annex-B H.264 访问单元（包）。pts_ms 为显示时间轴毫秒，原样随结果返回。
+/* 送入一个访问单元（包，编码见 cfg.codec：H.264 Annex-B / VP9 裸帧）。
+ * pts_ms 为显示时间轴毫秒，原样随结果返回。
  * 返回 0 成功，非 0 失败（MPP 输入队列满等）。 */
 int fastdet_feed(void* h, const uint8_t* data, int len, int64_t pts_ms, int key);
 

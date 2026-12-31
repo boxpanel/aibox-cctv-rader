@@ -211,7 +211,8 @@ class OnnxRunner:
         self._sess = None
 
 
-def open_runner(rknn_path, onnx_path, label: str = "", force_env: str = ""):
+def open_runner(rknn_path, onnx_path, label: str = "", force_env: str = "",
+                core_env: str = "", default_mask: str = ""):
     """按 backend_plan 打开 RKNN 或 ONNX 推理器，返回 (runner, kind)。"""
     rk = Path(rknn_path)
     ox = Path(onnx_path)
@@ -220,7 +221,7 @@ def open_runner(rknn_path, onnx_path, label: str = "", force_env: str = ""):
         return None, ""
     if kind == "rknn":
         try:
-            runner = rknn_backend.RknnRunner(rk)
+            runner = rknn_backend.RknnRunner(rk, core_env=core_env, default_mask=default_mask)
             log.info("%s后端: RKNN NPU（%s）", label or "模型", rk.name)
             return runner, "rknn"
         except Exception as exc:
@@ -236,12 +237,12 @@ def open_runner(rknn_path, onnx_path, label: str = "", force_env: str = ""):
         return None, ""
 
 
-def open_runner_path(model_path, label: str = ""):
+def open_runner_path(model_path, label: str = "", core_env: str = "", default_mask: str = ""):
     """按文件后缀直接打开推理器（模型热更新用），返回 (runner, kind)。"""
     p = Path(model_path)
     suffix = p.suffix.lower()
     if suffix == ".rknn":
-        runner = rknn_backend.RknnRunner(p)
+        runner = rknn_backend.RknnRunner(p, core_env=core_env, default_mask=default_mask)
         log.info("%s后端: RKNN NPU（%s）", label or "模型", p.name)
         return runner, "rknn"
     if suffix == ".onnx":
@@ -342,9 +343,67 @@ def _map_xyxy(xyxy: np.ndarray, ratio: float, pad) -> np.ndarray:
     return out
 
 
+def _is_head6(output) -> bool:
+    """head6 六输出（3 尺度 box/cls 原始卷积）识别：list/tuple 共 6 个 4 维张量。"""
+    return (isinstance(output, (list, tuple)) and len(output) == 6
+            and all(np.asarray(o).ndim == 4 for o in output))
+
+
+def _decode_head6(outputs, ratio: float, pad, conf: float = 0.25, iou: float = 0.7,
+                  num_classes: int = 80):
+    """解码 head6 六输出：box 原始 ltrb（网格单位）→ xywh，cls 原始 logits → sigmoid。"""
+    boxes, scores = [], []
+    for i, st in enumerate((8, 16, 32)):
+        b = np.asarray(outputs[i], dtype=np.float32)
+        c = np.asarray(outputs[i + 3], dtype=np.float32)
+        while b.ndim > 3:
+            b = b[0]
+        while c.ndim > 3:
+            c = c[0]
+        if b.ndim != 3 or c.ndim != 3 or c.shape[0] != num_classes:
+            raise ValueError(f"head6 输出形状不匹配: box={b.shape} cls={c.shape} classes={num_classes}")
+        _, h, w = c.shape
+        if b.shape[0] < 4 or b.shape[1] != h or b.shape[2] != w:
+            raise ValueError(f"head6 box/cls 尺度不一致: box={b.shape} cls={c.shape}")
+        gx = (np.arange(w, dtype=np.float32) + 0.5)[None, :]
+        gy = (np.arange(h, dtype=np.float32) + 0.5)[:, None]
+        l, t, r, bb = b[0], b[1], b[2], b[3]
+        x1 = (gx - l) * st
+        y1 = (gy - t) * st
+        x2 = (gx + r) * st
+        y2 = (gy + bb) * st
+        boxes.append(np.stack([(x1 + x2) * 0.5, (y1 + y2) * 0.5, x2 - x1, y2 - y1],
+                              axis=0).reshape(4, -1))
+        scores.append((1.0 / (1.0 + np.exp(-np.clip(c, -30.0, 30.0)))).reshape(num_classes, -1))
+    xywh = np.concatenate(boxes, axis=1).T  # (N, 4) xywh
+    sc = np.concatenate(scores, axis=1)     # (K, N)
+    cls = sc.argmax(0)
+    score = sc[cls, np.arange(sc.shape[1])]
+    keep = score > conf
+    if not np.any(keep):
+        return []
+    xywh, cls, score = xywh[keep], cls[keep], score[keep]
+    cx, cy, bw, bh = xywh[:, 0], xywh[:, 1], xywh[:, 2], xywh[:, 3]
+    xyxy = np.stack([cx - bw / 2, cy - bh / 2, cx + bw / 2, cy + bh / 2], axis=1)
+    xyxy = _map_xyxy(xyxy, ratio, pad)
+    out = []
+    for cidx in np.unique(cls):
+        ids = np.where(cls == cidx)[0]
+        for j in _nms_indices(xyxy[ids], score[ids], iou):
+            i = int(ids[j])
+            out.append((int(cls[i]), float(score[i]), [float(v) for v in xyxy[i]]))
+    out.sort(key=lambda r: -r[1])
+    return out
+
+
 def decode_detect(output, ratio: float, pad, conf: float = 0.25, iou: float = 0.7,
                   num_classes: int = 80):
-    """解码 YOLO 检测输出，返回按置信度降序的 [(cls_id, score, [x1,y1,x2,y2])]，坐标为原图像素。"""
+    """解码 YOLO 检测输出，返回按置信度降序的 [(cls_id, score, [x1,y1,x2,y2])]，坐标为原图像素。
+
+    output 支持单张量（模型自带尾部解码，[1,4+K,N]）或 head6 六输出列表。
+    """
+    if _is_head6(output):
+        return _decode_head6(output, ratio, pad, conf=conf, iou=iou, num_classes=num_classes)
     arr = _head_matrix(output, 4 + num_classes)
     xywh = arr[:, :4].astype(np.float32)
     scores_all = arr[:, 4:4 + num_classes]

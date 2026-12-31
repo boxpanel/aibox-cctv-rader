@@ -92,23 +92,35 @@ MAX_H_FRAC = 0.75
 SELFTEST_IMAGE = Path(__file__).resolve().parent / "assets" / "det_selftest.jpg"
 SELFTEST_MIN_CONF = 0.4
 
+def _head_classes(output) -> int:
+    """从一次真实推理输出推断类别数：单输出 = 通道数-4，head6 = cls 输出通道数。"""
+    if isinstance(output, (list, tuple)):
+        if len(output) == 6:
+            cls_arr = np.asarray(output[3])
+            return int(cls_arr.shape[1]) if cls_arr.ndim == 4 else 0
+        if not output:
+            return 0
+        output = output[0]
+    arr = np.asarray(output)
+    while arr.ndim > 2:
+        arr = arr[0]
+    if arr.ndim != 2:
+        return 0
+    return int(min(arr.shape)) - 4
+
+
 def _resolve_head_meta(output, meta_classes: int, meta_names: dict) -> tuple[int, dict]:
     """用一次真实推理的输出形状校对类别数。
 
     服务端产物与 meta 可能对不上（例如 meta 写 9 类交通模型，实际权重仍是 80 类 COCO，
     输出 (84, 8400)）；只按 meta 的类别数解码会直接抛「YOLO 输出形状不匹配」，检测全挂。
-    这里以模型实际输出通道数 4+K 为准，类别名不配套时回退默认 COCO 映射。
+    这里以模型实际输出类别数（单输出通道数 4+K / head6 cls 通道数 K）为准，
+    类别名不配套时回退默认 COCO 映射。
     """
     try:
-        arr = np.asarray(output)
-        while arr.ndim > 2:
-            arr = arr[0]
-        if arr.ndim != 2:
+        real = _head_classes(output)
+        if real <= 0 or real > 512:
             return meta_classes, meta_names
-        channels = min(arr.shape)
-        if channels <= 4 or channels > 512:
-            return meta_classes, meta_names
-        real = channels - 4
         if real == meta_classes:
             return meta_classes, meta_names
         if real == DEFAULT_COCO_CLASSES:
@@ -248,7 +260,7 @@ class Detector:
                 cost = (time.perf_counter() - t0) * 1000
             if out:
                 self._edge_num_classes, self._edge_names = _resolve_head_meta(
-                    out[0], self._edge_num_classes, self._edge_names)
+                    out, self._edge_num_classes, self._edge_names)
             log.info("检测模型预热完成（%s，首帧 %.0fms，%d 类）",
                      self.device_label, cost, self._edge_num_classes)
         except Exception as exc:
@@ -279,8 +291,8 @@ class Detector:
             outs = runner.infer(yolo_input(lb, kind))
             if not outs:
                 return False, num_classes, names
-            num_classes, names = _resolve_head_meta(outs[0], num_classes, names)
-            preds = decode_detect(outs[0], ratio, pad, conf=SELFTEST_MIN_CONF, iou=0.7,
+            num_classes, names = _resolve_head_meta(outs, num_classes, names)
+            preds = decode_detect(outs, ratio, pad, conf=SELFTEST_MIN_CONF, iou=0.7,
                                   num_classes=num_classes)
             hit = any(names.get(cid, str(cid)) in KEEP_CLASSES for cid, _s, _b in preds)
             return hit, num_classes, names
@@ -321,7 +333,7 @@ class Detector:
             blank = np.zeros((input_hw[0], input_hw[1], 3), dtype=np.uint8)
             out = runner.infer(yolo_input(blank, kind))
             if out:
-                num_classes, names = _resolve_head_meta(out[0], num_classes, names)
+                num_classes, names = _resolve_head_meta(out, num_classes, names)
             hit, num_classes, names = self._selftest_runner(
                 runner, kind, num_classes, names, input_hw=input_hw)
             if not hit:
@@ -496,7 +508,7 @@ class Detector:
             out = runner.infer(yolo_input(blank, kind))
             cost = (time.perf_counter() - t0) * 1000
             if out:
-                num_classes, names = _resolve_head_meta(out[0], num_classes, names)
+                num_classes, names = _resolve_head_meta(out, num_classes, names)
             hit, num_classes, names = self._selftest_runner(
                 runner, kind, num_classes, names, input_hw=input_hw)
             if not hit:
@@ -600,17 +612,17 @@ class Detector:
         self._watch_edge_latency(cost_ms)
         try:
             preds = decode_detect(
-                outs[0], ratio, pad, conf=min_conf, iou=0.7,
+                outs, ratio, pad, conf=min_conf, iou=0.7,
                 num_classes=self._edge_num_classes,
             )
         except ValueError:
             # 运行中模型输出类别数与 meta 不一致：按实际输出自动纠正后重解一次
-            classes, names = _resolve_head_meta(outs[0], self._edge_num_classes, self._edge_names)
+            classes, names = _resolve_head_meta(outs, self._edge_num_classes, self._edge_names)
             if classes == self._edge_num_classes:
                 raise
             self._edge_num_classes, self._edge_names = classes, names
             preds = decode_detect(
-                outs[0], ratio, pad, conf=min_conf, iou=0.7,
+                outs, ratio, pad, conf=min_conf, iou=0.7,
                 num_classes=self._edge_num_classes,
             )
         return self.format_edge_preds(preds, w, h, conf, cost_ms=cost_ms, weak_out=weak_out)
@@ -715,7 +727,7 @@ class Detector:
             out = runner.infer(yolo_input(blank, kind))
             cost = (time.perf_counter() - t0) * 1000
             if out:
-                num_classes, names = _resolve_head_meta(out[0], num_classes, names)
+                num_classes, names = _resolve_head_meta(out, num_classes, names)
         except Exception as exc:
             self.far_error = f"远景检测模型加载失败: {exc}"
             log.warning("远景检测模型加载失败（%s）: %s", path.name, exc)
@@ -789,7 +801,7 @@ class Detector:
             outs = runner.infer(inp)
             cost_ms = (time.perf_counter() - t0) * 1000
         try:
-            preds = decode_detect(outs[0], ratio, pad, conf=min_conf, iou=0.7,
+            preds = decode_detect(outs, ratio, pad, conf=min_conf, iou=0.7,
                                   num_classes=far["num_classes"])
         except Exception:
             preds = []
@@ -926,6 +938,14 @@ def _dedupe(items: list[dict]) -> list[dict]:
             # 包含度≈0.5~0.65；NMS 0.7 与旧的宽松阈值都拦不住）用更严格的合并阈值，
             # 避免同一辆车被跟踪成多条轨迹、画面叠出多个框
             iou_thr, contain_thr = (0.30, 0.50) if both_vehicle else (0.55, 0.75)
+            if both_vehicle:
+                # 同尺度车辆（尺寸比接近 1）是同一辆车的重复框概率最高，
+                # 实测密集车流里漏网的重复框 IoU≈0.13~0.22、包含度≈0.27~0.44
+                ia, ib = item["bbox"], other["bbox"]
+                wr = min(ia[2], ib[2]) / max(ia[2], ib[2], 1.0)
+                hr = min(ia[3], ib[3]) / max(ia[3], ib[3], 1.0)
+                if wr >= 0.6 and hr >= 0.5:
+                    iou_thr, contain_thr = 0.20, 0.40
             if _iou(item["bbox"], other["bbox"]) >= iou_thr \
                     or _containment(item["bbox"], other["bbox"]) >= contain_thr:
                 duplicate = True

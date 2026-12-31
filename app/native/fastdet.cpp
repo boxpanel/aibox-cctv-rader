@@ -28,6 +28,8 @@
 #include <vector>
 
 #include <fcntl.h>
+#include <pthread.h>
+#include <sched.h>
 #include <unistd.h>
 
 #include "rknn_api.h"
@@ -46,6 +48,43 @@ double now_ms() {
     struct timespec ts;
     clock_gettime(CLOCK_MONOTONIC, &ts);
     return ts.tv_sec * 1000.0 + ts.tv_nsec / 1e6;
+}
+
+// big.LITTLE 大核集合（按 cpu_capacity 识别）；同构平台或读取失败返回空
+const std::vector<int>& big_cpu_ids() {
+    static const std::vector<int> ids = []() {
+        std::vector<std::pair<int, int>> caps;
+        for (int i = 0; i < 64; i++) {
+            char path[128];
+            snprintf(path, sizeof(path), "/sys/devices/system/cpu/cpu%d/cpu_capacity", i);
+            FILE* f = fopen(path, "r");
+            if (!f) continue;
+            int v = 0;
+            if (fscanf(f, "%d", &v) == 1 && v > 0) caps.emplace_back(i, v);
+            fclose(f);
+        }
+        std::vector<int> out;
+        if (caps.size() < 2) return out;
+        int mx = 0;
+        for (auto& p : caps) mx = std::max(mx, p.second);
+        for (auto& p : caps)
+            if (p.second * 5 >= mx * 4) out.push_back(p.first);
+        if (out.empty() || out.size() >= caps.size()) out.clear();
+        return out;
+    }();
+    return ids;
+}
+
+// 把当前线程绑到大核，减少解码/RGA/推理线程被调度到小核造成的延迟抖动
+void pin_current_to_big() {
+    const auto& ids = big_cpu_ids();
+    if (ids.empty()) return;
+    cpu_set_t set;
+    CPU_ZERO(&set);
+    for (int c : ids) {
+        if (c >= 0 && c < CPU_SETSIZE) CPU_SET(c, &set);
+    }
+    pthread_setaffinity_np(pthread_self(), sizeof(set), &set);
 }
 
 // ---------------- fp16 位操作 ----------------
@@ -98,10 +137,50 @@ inline float iou_xyxy(const Det& a, const Det& b) {
     return ua > 0 ? inter / ua : 0.0f;
 }
 
+// ---------------- head6 输出视图 ----------------
+// 剥离 Detect Head 尾部解码后的 6 输出模型：3 个尺度各一组 box/cls 原始卷积
+// （[1,4,H,W] / [1,K,H,W] 的 INT8 量化输出）。零拷贝绑定得到的原生输出是
+// NC1HWC2 布局（dims=[1,C1,Hn,Wn,C0]，C0=16，通道向上取整；P5 的空间维被
+// 合并成 1×512），解码时按 c1/c0 + 行主序扁平索引读取，与模型逻辑输出逐一
+// 对应（已与 RKNNLite 输出逐点校验一致）。
+struct Head6View {
+    const void* buf = nullptr;
+    int type = 2;  // RKNN_TENSOR_*：0=FP32 1=FP16 2=INT8 3=UINT8
+    int C = 0, H = 0, W = 0;          // 逻辑形状
+    int C1 = 0, Hn = 0, Wn = 0, C0 = 16;  // 原生 NC1HWC2
+    bool native = true;
+    float scale = 1.0f;
+    int zp = 0;
+
+    inline size_t off(int c, int y, int x) const {
+        if (native) {
+            int c1 = c / C0, c0 = c % C0;
+            size_t k = (size_t)y * W + x;
+            return ((size_t)c1 * (size_t)Hn * (size_t)Wn + k) * (size_t)C0 + (size_t)c0;
+        }
+        return ((size_t)c * H + y) * W + x;
+    }
+    inline int8_t raw_i8(int c, int y, int x) const {
+        return ((const int8_t*)buf)[off(c, y, x)];
+    }
+    inline float at(int c, int y, int x) const {
+        size_t o = off(c, y, x);
+        if (type == 0) return ((const float*)buf)[o];
+        if (type == 1) return h2f(((const uint16_t*)buf)[o]);
+        if (type == 2) return ((int)((const int8_t*)buf)[o] - zp) * scale;
+        return ((int)((const uint8_t*)buf)[o] - zp) * scale;
+    }
+};
+
 // ---------------- 后处理 ----------------
 struct PostCtx {
     // COCO 交通相关类别：person bicycle car motorcycle bus truck traffic light stop sign
     static constexpr int KEEP_CLS[8] = {0, 1, 2, 3, 5, 7, 9, 11};
+
+    // head6 模式（6 输出，CPU 端解码）与旧单输出模式（模型自带尾部解码）二选一
+    bool head6 = false;
+    Head6View hv[6];
+    int model_in_w = 0, model_in_h = 0;
 
     int C = 84, N = 0;
     bool anchor_major = false;
@@ -195,24 +274,118 @@ struct PostCtx {
             float y2 = (cy + bh * 0.5f - pad_t) / ratio + crop_y;
             dets.push_back({keep[cand.slot], cand.score, x1, y1, x2, y2});
         }
-        if (dets.size() > 1) {
-            // 3) 类内 NMS（0.7），与 Python decode_detect 一致
-            std::sort(dets.begin(), dets.end(),
-                      [](const Det& a, const Det& b) { return a.score > b.score; });
-            std::vector<uint8_t> dead(dets.size(), 0);
-            for (size_t i = 0; i < dets.size(); i++) {
-                if (dead[i]) continue;
-                for (size_t j = i + 1; j < dets.size(); j++) {
-                    if (dead[j] || dets[j].cls != dets[i].cls) continue;
-                    if (iou_xyxy(dets[i], dets[j]) > 0.7f) dead[j] = 1;
+        finish_nms();
+        return (int)dets.size();
+    }
+
+    // 3) 类内 NMS（0.7），与 Python decode_detect 一致
+    void finish_nms() {
+        if (dets.size() <= 1) return;
+        std::sort(dets.begin(), dets.end(),
+                  [](const Det& a, const Det& b) { return a.score > b.score; });
+        std::vector<uint8_t> dead(dets.size(), 0);
+        for (size_t i = 0; i < dets.size(); i++) {
+            if (dead[i]) continue;
+            for (size_t j = i + 1; j < dets.size(); j++) {
+                if (dead[j] || dets[j].cls != dets[i].cls) continue;
+                if (iou_xyxy(dets[i], dets[j]) > 0.7f) dead[j] = 1;
+            }
+        }
+        size_t wr = 0;
+        for (size_t i = 0; i < dets.size(); i++) {
+            if (!dead[i]) dets[wr++] = dets[i];
+        }
+        dets.resize(wr);
+    }
+
+    void init_head6(const Head6View* views, int in_w, int in_h,
+                    float conf, float r, float pl, float pt, float cx, float cy) {
+        head6 = true;
+        for (int i = 0; i < 6; i++) hv[i] = views[i];
+        model_in_w = in_w;
+        model_in_h = in_h;
+        scan_conf = std::max(0.05f, conf * 0.5f);
+        ratio = r; pad_l = pl; pad_t = pt; crop_x = cx; crop_y = cy;
+        cands.clear();
+        dets.clear();
+        dets.reserve(64);
+    }
+
+    // head6 解码：先按 cls 原始 logits 做整数（INT8 位比较）粗筛，仅对命中锚点
+    // 反量化 box 的 ltrb 并还原 grid 中心/宽高（box 通道 = 到网格中心的左/上/右/下
+    // 距离，单位=特征图格子数，乘 stride 后在输入像素空间），再映射回源帧坐标。
+    int run_head6() {
+        dets.clear();
+        if (!head6 || model_in_w <= 0 || model_in_h <= 0 || ratio <= 0.0f) return 0;
+        const float sconf = std::min(0.999f, std::max(1e-4f, scan_conf));
+        const float logit_thr = std::log(sconf / (1.0f - sconf));
+        struct Cand { int s, y, x, cls; float score; };
+        std::vector<Cand> cs;
+        cs.reserve(256);
+        for (int s = 0; s < 3 && cs.size() < 512; s++) {
+            const Head6View& bv = hv[s];
+            const Head6View& cv = hv[s + 3];
+            if (!bv.buf || !cv.buf || bv.C < 4 || cv.C < 5) continue;
+            const int H = cv.H, W = cv.W;
+            if (H <= 0 || W <= 0 || bv.H != H || bv.W != W) continue;
+            int kc[8], nk = 0;
+            for (int k = 0; k < 8; k++) {
+                if (KEEP_CLS[k] < cv.C) kc[nk++] = KEEP_CLS[k];
+            }
+            if (nk == 0) continue;
+            const bool i8 = (cv.type == 2 && cv.scale > 0.0f);
+            int q_thr = 0;
+            if (i8) {
+                double q = (double)cv.zp + (double)logit_thr / (double)cv.scale;
+                double fl = std::floor(q);
+                q_thr = fl <= -128.0 ? -128 : (fl >= 127.0 ? 127 : (int)fl);
+            }
+            for (int y = 0; y < H && cs.size() < 512; y++) {
+                for (int x = 0; x < W; x++) {
+                    int best_c = -1;
+                    float best_logit = -1e30f;
+                    if (i8) {
+                        int best_q = -1000000;
+                        for (int k = 0; k < nk; k++) {
+                            int q = (int)cv.raw_i8(kc[k], y, x);
+                            if (q > best_q) { best_q = q; best_c = kc[k]; }
+                        }
+                        if (best_q <= q_thr) continue;
+                        best_logit = ((float)best_q - (float)cv.zp) * cv.scale;
+                    } else {
+                        for (int k = 0; k < nk; k++) {
+                            float v = cv.at(kc[k], y, x);
+                            if (v > best_logit) { best_logit = v; best_c = kc[k]; }
+                        }
+                        if (!(best_logit > logit_thr)) continue;
+                    }
+                    if (best_c < 0) continue;
+                    float score = 1.0f / (1.0f + std::exp(-best_logit));
+                    cs.push_back({s, y, x, best_c, score});
+                    if (cs.size() >= 512) break;
                 }
             }
-            size_t wr = 0;
-            for (size_t i = 0; i < dets.size(); i++) {
-                if (!dead[i]) dets[wr++] = dets[i];
-            }
-            dets.resize(wr);
         }
+        if (cs.empty()) return 0;
+        for (const auto& c : cs) {
+            const Head6View& bv = hv[c.s];
+            const float sx = (float)model_in_w / (float)bv.W;
+            const float sy = (float)model_in_h / (float)bv.H;
+            float l = bv.at(0, c.y, c.x), t = bv.at(1, c.y, c.x);
+            float r = bv.at(2, c.y, c.x), b = bv.at(3, c.y, c.x);
+            if (!std::isfinite(l) || !std::isfinite(t) || !std::isfinite(r) || !std::isfinite(b)) continue;
+            float cx = ((float)c.x + 0.5f + (r - l) * 0.5f) * sx;
+            float cy = ((float)c.y + 0.5f + (b - t) * 0.5f) * sy;
+            float bw = (l + r) * sx;
+            float bh = (t + b) * sy;
+            if (!(bw > 0.0f) || !(bh > 0.0f) || !std::isfinite(cx) || !std::isfinite(cy)) continue;
+            float x1 = (cx - bw * 0.5f - pad_l) / ratio + crop_x;
+            float y1 = (cy - bh * 0.5f - pad_t) / ratio + crop_y;
+            float x2 = (cx + bw * 0.5f - pad_l) / ratio + crop_x;
+            float y2 = (cy + bh * 0.5f - pad_t) / ratio + crop_y;
+            dets.push_back({c.cls, c.score, x1, y1, x2, y2});
+        }
+        finish_nms();
         return (int)dets.size();
     }
 
@@ -303,9 +476,12 @@ public:
     std::atomic<int64_t> last_pts{0};
     std::atomic<uint64_t> feed_errors{0};
 
-    bool init(std::string& err) {
+    bool init(std::string& err, int codec = 0) {
         if (mpp_create(&ctx, &mpi) != MPP_OK) { err = "mpp_create 失败"; return false; }
-        if (mpp_init(ctx, MPP_CTX_DEC, MPP_VIDEO_CodingAVC) != MPP_OK) {
+        MppCodingType coding = MPP_VIDEO_CodingAVC;
+        if (codec == 2) coding = MPP_VIDEO_CodingVP9;
+        else if (codec == 1) coding = MPP_VIDEO_CodingHEVC;
+        if (mpp_init(ctx, MPP_CTX_DEC, coding) != MPP_OK) {
             err = "mpp_init 失败"; return false;
         }
         MppDecCfg cfg = nullptr;
@@ -561,6 +737,7 @@ struct Engine {
     }
 
     void producer_loop() {
+        pin_current_to_big();
         while (true) {
             {
                 std::lock_guard<std::mutex> lk(mu);
@@ -707,6 +884,7 @@ struct Engine {
 struct CoreCtx {
     rknn_context ctx = 0;
     rknn_tensor_mem* in_mem[2] = {nullptr, nullptr};
+    std::vector<rknn_tensor_mem*> out_mems;  // 零拷贝输出内存：旧模型 1 块，head6 6 块
     int state[2] = {0, 0};  // 0 空闲 1 就绪 2 生产中/推理中
     int64_t bank_pts[2] = {0, 0};
     PostCtx post;
@@ -719,7 +897,10 @@ public:
     std::string model_path;
     std::string profile_name;
 
-    rknn_tensor_attr in_attr{}, out_attr{}, in_attr_io{};
+    rknn_tensor_attr in_attr{}, out_attr{}, in_attr_io{}, out_attr_io{};
+    bool model_head6 = false;       // 6 输出 head6 模型（CPU 解码）还是旧单输出模型
+    Head6View head6_tpl[6];         // head6 各输出属性模板（buf 每帧按 core 填）
+    rknn_tensor_attr head6_io[6];   // head6 原生输出 attrs（按 slot 索引）
     std::vector<std::unique_ptr<CoreCtx>> cores;
     int ncores = 1;
     int next_core = 0;
@@ -742,6 +923,7 @@ public:
     std::mutex ring_mu;
 
     int inW = 0, inH = 0, outC = 0, outN = 0;
+    int codec = 0;  // 0=H.264 1=HEVC 2=VP9
     int rga_sx = 0, rga_sy = 0, rga_sw = 0, rga_sh = 0;
     int rga_dx = 0, rga_dy = 0, rga_dw = 0, rga_dh = 0;
 
@@ -793,6 +975,7 @@ public:
         }
         ncores = cfg.npu_cores > 0 ? cfg.npu_cores : 1;
         ncores = std::max(1, std::min(3, ncores));
+        codec = cfg.codec;
         // 1) 读模型
         FILE* f = fopen(model_path.c_str(), "rb");
         if (!f) { err = "打开模型失败: " + model_path; return false; }
@@ -815,10 +998,21 @@ public:
         for (int ci = 0; ci < ncores; ci++) {
             auto cp = std::make_unique<CoreCtx>();
             CoreCtx* ptr = cp.get();
-            int ret = rknn_init(&ptr->ctx, model_buf.data(), (uint32_t)sz, 0, nullptr);
-            if (ret != 0) {
-                err = "rknn_init 失败(" + std::to_string(ret) + ")";
-                return false;
+            int ret = 0;
+            if (ci == 0) {
+                ret = rknn_init(&ptr->ctx, model_buf.data(), (uint32_t)sz, 0, nullptr);
+                if (ret != 0) {
+                    err = "rknn_init 失败(" + std::to_string(ret) + ")";
+                    return false;
+                }
+            } else {
+                // 共享第一份上下文的只读权重内存（rknn_dup_context），只独立分配输入/输出
+                // 激活内存：省一半权重内存，也减少双核同时从 LPDDR 读权重的带宽争用
+                ret = rknn_dup_context(&cores[0]->ctx, &ptr->ctx);
+                if (ret != 0) {
+                    err = "rknn_dup_context 失败(" + std::to_string(ret) + ")";
+                    return false;
+                }
             }
             if (ncores > 1) {
                 // 每个 context 绑定一个 NPU 核（RK3576 双核 / RK3588 三核）
@@ -833,28 +1027,125 @@ public:
                 }
                 in_attr.index = 0;
                 out_attr.index = 0;
-                if (rknn_query(ptr->ctx, RKNN_QUERY_INPUT_ATTR, &in_attr, sizeof(in_attr)) != 0 ||
-                    rknn_query(ptr->ctx, RKNN_QUERY_OUTPUT_ATTR, &out_attr, sizeof(out_attr)) != 0) {
-                    err = "rknn 查询张量属性失败";
+                if (rknn_query(ptr->ctx, RKNN_QUERY_INPUT_ATTR, &in_attr, sizeof(in_attr)) != 0) {
+                    err = "rknn 查询输入张量属性失败";
                     return false;
                 }
                 if (in_attr.n_dims < 4) { err = "模型输入不是 NHWC 4 维"; return false; }
                 inH = (int)in_attr.dims[1];
                 inW = (int)in_attr.dims[2];
                 if (inH <= 0 || inW <= 0) { err = "模型输入尺寸无效"; return false; }
-                int d1 = out_attr.n_dims >= 3 ? (int)out_attr.dims[1] : 0;
-                int d2 = out_attr.n_dims >= 3 ? (int)out_attr.dims[2] : 0;
-                if (d1 <= 0 || d2 <= 0) { err = "模型输出维度异常"; return false; }
-                if (d1 <= d2) { outC = d1; outN = d2; anchor_major = false; }
-                else { outC = d2; outN = d1; anchor_major = true; }
-                out_type = (int)out_attr.type;
-                if (out_type != RKNN_TENSOR_FLOAT32 && out_type != RKNN_TENSOR_FLOAT16 &&
-                    out_type != RKNN_TENSOR_INT8) {
-                    err = "不支持的模型输出类型: " + std::to_string(out_type);
-                    return false;
+                model_head6 = ((int)io.n_output == 6);
+                if (model_head6) {
+                    // head6：3 尺度各一组 box/cls 原始卷积（6 输出），尾部解码在 CPU 端做
+                    static const char* kNames[6] = {"box_p3", "box_p4", "box_p5",
+                                                    "cls_p3", "cls_p4", "cls_p5"};
+                    bool got[6] = {false, false, false, false, false, false};
+                    for (unsigned oi = 0; oi < io.n_output; oi++) {
+                        rknn_tensor_attr oa{}; oa.index = oi;
+                        if (rknn_query(ptr->ctx, RKNN_QUERY_OUTPUT_ATTR, &oa, sizeof(oa)) != 0) {
+                            err = "rknn 查询输出张量属性失败(" + std::to_string(oi) + ")";
+                            return false;
+                        }
+                        int slot = -1;
+                        for (int k = 0; k < 6; k++) {
+                            if (strncmp(oa.name, kNames[k], strlen(kNames[k])) == 0) { slot = k; break; }
+                        }
+                        if (slot < 0) {
+                            err = std::string("head6 输出名无法识别: ") + oa.name;
+                            return false;
+                        }
+                        if (oa.n_dims < 4) {
+                            err = std::string("head6 输出维度异常: ") + oa.name;
+                            return false;
+                        }
+                        rknn_tensor_attr na{}; na.index = oi;
+                        if (rknn_query(ptr->ctx, RKNN_QUERY_NATIVE_OUTPUT_ATTR, &na, sizeof(na)) != 0) {
+                            err = "rknn 查询原生输出属性失败";
+                            return false;
+                        }
+                        if (na.size_with_stride == 0) na.size_with_stride = na.size;
+                        if ((int)na.type != (int)oa.type) {
+                            err = "原生输出类型(" + std::to_string((int)na.type) +
+                                  ")与模型输出类型(" + std::to_string((int)oa.type) + ")不一致";
+                            return false;
+                        }
+                        if (na.n_dims != 5 || na.dims[4] <= 0 || na.dims[4] > 64) {
+                            err = std::string("head6 原生输出不是 NC1HWC2: ") + oa.name;
+                            return false;
+                        }
+                        if (oa.type != RKNN_TENSOR_INT8 && oa.type != RKNN_TENSOR_FLOAT16 &&
+                            oa.type != RKNN_TENSOR_FLOAT32) {
+                            err = "不支持的 head6 输出类型: " + std::to_string((int)oa.type);
+                            return false;
+                        }
+                        Head6View& v = head6_tpl[slot];
+                        v.buf = nullptr;
+                        v.type = (int)oa.type; v.scale = oa.scale; v.zp = oa.zp;
+                        v.C = (int)oa.dims[1]; v.H = (int)oa.dims[2]; v.W = (int)oa.dims[3];
+                        v.native = true;
+                        v.C1 = (int)na.dims[1]; v.Hn = (int)na.dims[2];
+                        v.Wn = (int)na.dims[3]; v.C0 = (int)na.dims[4];
+                        head6_io[slot] = na;
+                        got[slot] = true;
+                        fprintf(stderr,
+                                "[fastdet] head6 out[%u] %s: type=%d C=%d H=%d W=%d "
+                                "native[C1=%d Hn=%d Wn=%d C0=%d] stride=%u scale=%.6f zp=%d\n",
+                                oi, oa.name, (int)oa.type, v.C, v.H, v.W, v.C1, v.Hn, v.Wn, v.C0,
+                                na.size_with_stride, oa.scale, oa.zp);
+                    }
+                    for (int k = 0; k < 6; k++) {
+                        if (!got[k]) {
+                            err = std::string("head6 缺少输出: ") + kNames[k];
+                            return false;
+                        }
+                    }
+                    out_type = (int)head6_tpl[0].type;
+                    outC = 4 + head6_tpl[3].C;
+                    outN = 0;
+                } else {
+                    if (rknn_query(ptr->ctx, RKNN_QUERY_OUTPUT_ATTR, &out_attr, sizeof(out_attr)) != 0) {
+                        err = "rknn 查询张量属性失败";
+                        return false;
+                    }
+                    int d1 = out_attr.n_dims >= 3 ? (int)out_attr.dims[1] : 0;
+                    int d2 = out_attr.n_dims >= 3 ? (int)out_attr.dims[2] : 0;
+                    if (d1 <= 0 || d2 <= 0) { err = "模型输出维度异常"; return false; }
+                    if (d1 <= d2) { outC = d1; outN = d2; anchor_major = false; }
+                    else { outC = d2; outN = d1; anchor_major = true; }
+                    out_type = (int)out_attr.type;
+                    if (out_type != RKNN_TENSOR_FLOAT32 && out_type != RKNN_TENSOR_FLOAT16 &&
+                        out_type != RKNN_TENSOR_INT8) {
+                        err = "不支持的模型输出类型: " + std::to_string(out_type);
+                        return false;
+                    }
+                    out_scale = out_attr.scale;
+                    out_zp = out_attr.zp;
+                    // 输出零拷贝：查询原生输出张量属性（与 native input 对应），直接绑定
+                    // rknn_create_mem 分配的 dma-buf，省掉 rknn_outputs_get 的每帧拷贝 (~1.2ms)
+                    out_attr_io.index = 0;
+                    if (rknn_query(ptr->ctx, RKNN_QUERY_NATIVE_OUTPUT_ATTR, &out_attr_io,
+                                   sizeof(out_attr_io)) != 0) {
+                        err = "rknn 查询原生输出属性失败";
+                        return false;
+                    }
+                    if (out_attr_io.size_with_stride == 0)
+                        out_attr_io.size_with_stride = out_attr_io.size;
+                    if ((int)out_attr_io.type != out_type) {
+                        err = "原生输出类型(" + std::to_string((int)out_attr_io.type) +
+                              ")与模型输出类型(" + std::to_string(out_type) + ")不一致";
+                        return false;
+                    }
+                    fprintf(stderr,
+                            "[fastdet] native out: type=%u fmt=%u size=%u size_stride=%u "
+                            "dims=[%u,%u,%u]\n",
+                            (unsigned)out_attr_io.type, (unsigned)out_attr_io.fmt,
+                            out_attr_io.size, out_attr_io.size_with_stride,
+                            out_attr_io.n_dims > 0 ? out_attr_io.dims[0] : 0,
+                            out_attr_io.n_dims > 1 ? out_attr_io.dims[1] : 0,
+                            out_attr_io.n_dims > 2 ? out_attr_io.dims[2] : 0);
                 }
-                out_scale = out_attr.scale;
-                out_zp = out_attr.zp;
+                // 3) 几何：整帧 letterbox 或 1:1 局部裁剪（裁剪仍需按模型输入比例缩放）
                 int sx = 0, sy = 0, sw = cfg.src_w, sh = cfg.src_h;
                 if (cfg.crop_w > 0 && cfg.crop_h > 0) {
                     sx = std::max(0, cfg.crop_x);
@@ -883,13 +1174,45 @@ public:
                 in_attr_io.size_with_stride = in_attr_io.size;
                 first = false;
             }
-            ptr->post.init(outC, outN, anchor_major, out_type, out_scale, out_zp,
-                           cfg.conf, ratio, pad_l, pad_t, crop_x, crop_y);
+            if (model_head6) {
+                ptr->post.init_head6(head6_tpl, inW, inH, cfg.conf, ratio, pad_l, pad_t,
+                                     crop_x, crop_y);
+            } else {
+                ptr->post.init(outC, outN, anchor_major, out_type, out_scale, out_zp,
+                               cfg.conf, ratio, pad_l, pad_t, crop_x, crop_y);
+            }
             for (int b = 0; b < 2; b++) {
                 ptr->in_mem[b] = rknn_create_mem(ptr->ctx, in_attr.size);
                 if (ptr->in_mem[b] == nullptr) { err = "rknn_create_mem 失败"; return false; }
                 if (!rga_fill_bg(ptr->in_mem[b]->fd, inW, inH, 0x727272)) {
                     err = "RGA 填充背景失败";
+                    return false;
+                }
+            }
+            if (model_head6) {
+                ptr->out_mems.assign(6, nullptr);
+                for (int k = 0; k < 6; k++) {
+                    ptr->out_mems[k] = rknn_create_mem(ptr->ctx, head6_io[k].size_with_stride);
+                    if (ptr->out_mems[k] == nullptr) {
+                        err = "rknn_create_mem(输出) 失败";
+                        return false;
+                    }
+                    ret = rknn_set_io_mem(ptr->ctx, ptr->out_mems[k], &head6_io[k]);
+                    if (ret != 0) {
+                        err = "rknn_set_io_mem(输出) 失败(" + std::to_string(ret) + ")";
+                        return false;
+                    }
+                }
+            } else {
+                ptr->out_mems.assign(1, nullptr);
+                ptr->out_mems[0] = rknn_create_mem(ptr->ctx, out_attr_io.size_with_stride);
+                if (ptr->out_mems[0] == nullptr) {
+                    err = "rknn_create_mem(输出) 失败";
+                    return false;
+                }
+                ret = rknn_set_io_mem(ptr->ctx, ptr->out_mems[0], &out_attr_io);
+                if (ret != 0) {
+                    err = "rknn_set_io_mem(输出) 失败(" + std::to_string(ret) + ")";
                     return false;
                 }
             }
@@ -921,7 +1244,7 @@ public:
             ring_head = 0;
         }
 
-        if (!mpp.init(err)) return false;
+        if (!mpp.init(err, codec)) return false;
 
         stopping = false;
         prod_th = std::thread(&RockchipNpuBackend::producer_loop, this);
@@ -939,15 +1262,21 @@ public:
         if (ret != 0) return -1;
         ret = rknn_run(c->ctx, nullptr);
         double t2 = now_ms();
-        rknn_output outs[1];
-        memset(outs, 0, sizeof(outs));
-        outs[0].index = 0;
-        outs[0].want_float = 0;
-        ret = rknn_outputs_get_quiet(c->ctx, outs);
+        // 输出零拷贝：rknn_run 返回后 runtime 已按默认策略失效输出缓存，可直接读 virt_addr
         double t3 = now_ms();
         int nd = 0;
-        if (ret == 0 && outs[0].buf) {
-            nd = c->post.run(outs[0].buf);
+        bool have_out = model_head6
+                            ? (c->out_mems.size() == 6)
+                            : (!c->out_mems.empty() && c->out_mems[0] && c->out_mems[0]->virt_addr);
+        if (ret == 0 && have_out) {
+            if (model_head6) {
+                for (int k = 0; k < 6; k++) {
+                    c->post.hv[k].buf = c->out_mems[k] ? c->out_mems[k]->virt_addr : nullptr;
+                }
+                nd = c->post.run_head6();
+            } else {
+                nd = c->post.run(c->out_mems[0]->virt_addr);
+            }
             Result res;
             res.pts = pts;
             res.count = std::min<int>((int)c->post.dets.size(), FASTDET_MAX_BOXES);
@@ -971,7 +1300,6 @@ public:
             rcv.notify_one();
         }
         double t4 = now_ms();
-        rknn_outputs_release(c->ctx, 1, outs);
         {
             std::lock_guard<std::mutex> lk(smu);
             st_inferred++;
@@ -1124,6 +1452,7 @@ public:
     }
 
     void core_loop(int ci) {
+        pin_current_to_big();
         CoreCtx* c = cores[ci].get();
         while (true) {
             int bank = -1;
@@ -1173,8 +1502,13 @@ public:
                              [&]() { return !results.empty(); });
             }
             if (results.empty()) return false;
-            res = results.front();
-            results.pop_front();
+            // 低延迟：只取最新结果，丢弃消费不及时积压在队列里的旧帧检测结果，
+            // 避免 Python 侧按 FIFO 逐帧追旧画面（等待变长、框滞后）
+            res = results.back();
+            if (results.size() > 1) {
+                dropped.fetch_add(results.size() - 1, std::memory_order_relaxed);
+            }
+            results.clear();
         }
         out.pts_ms = res.pts;
         out.src_w = cfg.src_w;
@@ -1213,7 +1547,7 @@ public:
         st.dropped = dropped.load();
         st.in_w = inW;
         st.in_h = inH;
-        st.out_type = (int)out_attr.type;
+        st.out_type = model_head6 ? (int)head6_tpl[0].type : (int)out_attr.type;
         st.out_c = outC;
         st.out_n = outN;
         st.npu_cores = ncores;
@@ -1322,6 +1656,10 @@ public:
                     cp->in_mem[b] = nullptr;
                 }
             }
+            for (auto* m : cp->out_mems) {
+                if (m) rknn_destroy_mem(cp->ctx, m);
+            }
+            cp->out_mems.clear();
             if (cp->ctx) {
                 rknn_destroy(cp->ctx);
                 cp->ctx = 0;

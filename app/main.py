@@ -357,8 +357,8 @@ def autotune_report(req: AutoTuneReport):
     return {"ok": False}
 
 
-def _model_status() -> dict:
-    """当前在线模型版本信息。
+def _build_model_status() -> dict:
+    """当前在线模型版本信息（原始拼装，按 MODEL_STATUS_TTL 缓存）。
 
     权重文件本身不带版本号，这里用 sha256 前 12 位当指纹（内容变了指纹就变）；
     det 取实际加载的 Detector，plate 取当前选中的车牌权重文件。
@@ -435,6 +435,31 @@ def _model_status() -> dict:
     except Exception:
         pass
     return info
+
+
+_MODEL_STATUS_LOCK = threading.Lock()
+_MODEL_STATUS_CACHE = {"t": 0.0, "data": None}
+MODEL_STATUS_TTL = 5.0
+
+
+def _model_status() -> dict:
+    """模型版本信息 5s 缓存：/api/status 高频轮询不必每次都查云端/车牌权重信息。"""
+    now = time.time()
+    cached = _MODEL_STATUS_CACHE.get("data")
+    if cached is not None and now - float(_MODEL_STATUS_CACHE.get("t") or 0.0) < MODEL_STATUS_TTL:
+        return dict(cached)
+    info = _build_model_status()
+    with _MODEL_STATUS_LOCK:
+        _MODEL_STATUS_CACHE["t"] = time.time()
+        _MODEL_STATUS_CACHE["data"] = info
+    return dict(info)
+
+
+# 管线分段耗时/检测源信息变化不快，且每次拼装要遍历滑窗与多份 stats；
+# 2s 缓存让 /api/status 多次重建复用同一份，进一步降低状态接口的 GIL 占用
+_TIMING_SNAPSHOT_LOCK = threading.Lock()
+_TIMING_SNAPSHOT = {"t": 0.0, "timing": {}, "source": {}}
+TIMING_SNAPSHOT_TTL = 2.0
 
 
 def _build_status():
@@ -539,9 +564,20 @@ def _build_status():
     try:
         p = _pipeline
         if p is not None and hasattr(p, "timing_info"):
-            st["pipeline_timing"] = p.timing_info()
-        if p is not None and hasattr(p, "det_source_info"):
-            st["det_source"] = p.det_source_info()
+            now_t = time.time()
+            snap = _TIMING_SNAPSHOT
+            if snap["timing"] and now_t - float(snap["t"] or 0.0) < TIMING_SNAPSHOT_TTL:
+                st["pipeline_timing"] = snap["timing"]
+                st["det_source"] = snap["source"]
+            else:
+                timing = p.timing_info()
+                src = p.det_source_info() if hasattr(p, "det_source_info") else {}
+                with _TIMING_SNAPSHOT_LOCK:
+                    _TIMING_SNAPSHOT["t"] = now_t
+                    _TIMING_SNAPSHOT["timing"] = timing
+                    _TIMING_SNAPSHOT["source"] = src
+                st["pipeline_timing"] = timing
+                st["det_source"] = src
     except Exception:
         st["pipeline_timing"] = {}
     st.setdefault("det_source", {})
@@ -565,7 +601,10 @@ def _build_status():
 # 加锁重建避免多个轮询同时 miss 时互相重复拼装（顺带减少 GIL 争抢）。
 _STATUS_CACHE_LOCK = threading.Lock()
 _STATUS_CACHE = {"t": 0.0, "body": b""}
-STATUS_CACHE_SEC = 0.35
+# 外部监控客户端会以 0.3~0.8s 间隔轮询 /api/status；单次 _build_status 在板端
+# 实测要拼 sysmon/timing/model 等约 20~60ms（含 GIL 竞争），0.35s 缓存会每个
+# 轮询周期都重建一次，持续抢占检测线程 GIL。放宽到 1.5s，页面/监控刷新仍够用
+STATUS_CACHE_SEC = 1.5
 
 
 @app.get("/api/status")
@@ -655,12 +694,16 @@ def snapshot():
 
 @app.get("/api/plate/{tid}")
 def plate_image(tid: int):
-    """目标卡片里的车牌小图。"""
+    """目标卡片里的车牌小图。
+
+    前端卡片重绘会用同一 URL 反复请求；URL 带 ?v=<车牌文本>，允许浏览器短缓存，
+    车牌变化时 URL 变化自动取新图，避免每次重绘都打一次服务端。
+    """
     data = state.get_plate_image(tid)
     if not data:
         raise HTTPException(404, "暂无车牌图片")
     return Response(content=data, media_type="image/jpeg",
-                    headers={"Cache-Control": "no-store"})
+                    headers={"Cache-Control": "private, max-age=15"})
 
 
 @app.post("/api/plate/correct")
@@ -698,13 +741,36 @@ def radar_status():
     return radar_mod.manager.status()
 
 
+# /api/radar/adc 被外部监控面板高频轮询：后端已按目标快照缓存频域复数 IQ 幅值，
+# 这里再缓存编码后的 JSON 字节，避免多客户端重复序列化占 GIL。0.35s 内复用同一份字节。
+_ADC_CACHE_LOCK = threading.Lock()
+_ADC_CACHE = {"t": 0.0, "body": b""}
+ADC_CACHE_SEC = 0.35
+# 雷达关闭/未标定时没有目标，IQ 谱为空谱；空闲态放宽到 2s，雷达启用后立即恢复 0.35s
+ADC_IDLE_CACHE_SEC = 2.0
+
+
 @app.get("/api/radar/adc")
 def radar_adc_frame():
-    """由当前雷达目标合成的 FMCW 中频 ADC 信号（时域波形 / 距离谱 / 距离-多普勒）。"""
-    return JSONResponse(
-        content=radar_adc.synth_adc(radar_mod.manager.status()),
-        headers={"Cache-Control": "no-store"},
-    )
+    """雷达距离-多普勒频域复数 IQ 幅值快照（波形 / 距离谱 / 距离-多普勒 / 目标）。"""
+    now = time.time()
+    ttl = ADC_CACHE_SEC if radar_mod.manager.snapshot_enabled() else ADC_IDLE_CACHE_SEC
+    body = _ADC_CACHE.get("body")
+    if body and (now - float(_ADC_CACHE.get("t") or 0.0)) < ttl:
+        return Response(content=body, media_type="application/json",
+                        headers={"Cache-Control": "no-store"})
+    with _ADC_CACHE_LOCK:
+        now = time.time()
+        ttl = ADC_CACHE_SEC if radar_mod.manager.snapshot_enabled() else ADC_IDLE_CACHE_SEC
+        body = _ADC_CACHE.get("body")
+        if body and (now - float(_ADC_CACHE.get("t") or 0.0)) < ttl:
+            return Response(content=body, media_type="application/json",
+                            headers={"Cache-Control": "no-store"})
+        body = _json_bytes(radar_adc.snapshot_adc(radar_mod.manager.status()))
+        _ADC_CACHE["t"] = now
+        _ADC_CACHE["body"] = body
+    return Response(content=body, media_type="application/json",
+                    headers={"Cache-Control": "no-store"})
 
 
 @app.post("/api/radar/config")

@@ -1050,6 +1050,21 @@ function overlayLoop() {
       }
     }
 
+    // 车牌刚体绑定：用最终（外推+插值+低通平滑后）的车辆框重新投影相对位置，
+    // 保证黄框与外推后的车身框零相对延迟（不依赖上一帧的绝对车牌坐标）
+    const prel = Array.isArray(t.plate_rel) && t.plate_rel.length === 4 ? t.plate_rel : null;
+    const pqrel = Array.isArray(t.plate_quad_rel) && t.plate_quad_rel.length === 4 ? t.plate_quad_rel : null;
+    if (pqrel) {
+      plateQuad = pqrel.map(([u, v]) => [x + u * w, y + v * h]);
+      const pxs = plateQuad.map((p) => p[0]);
+      const pys = plateQuad.map((p) => p[1]);
+      plateBbox = [Math.min(...pxs), Math.min(...pys),
+        Math.max(...pxs) - Math.min(...pxs), Math.max(...pys) - Math.min(...pys)];
+    } else if (prel) {
+      plateBbox = [x + prel[0] * w, y + prel[1] * h, prel[2] * w, prel[3] * h];
+      plateQuad = null;
+    }
+
     const bx = x * sx, by = y * sy, bw = w * sx, bh = h * sy;
     // 完全在画面外的框不画（服务端外推/误检可能产生画面外的坐标，
     // canvas 画上去只是白耗性能，用户也看不到）
@@ -1711,6 +1726,20 @@ function renderPipelineTiming(pt) {
     const has = s && typeof s.ms === "number" && isFinite(s.ms);
     const w = has ? Math.max(3, Math.min(100, (s.ms / maxMs) * 100)) : 0;
     const slow = has && s.ms >= 20 ? " slow" : "";
+    const subs = Array.isArray(s.subs) ? s.subs.filter((x) => x && num(x.ms) !== null) : [];
+    const subsHtml = subs.length ? `<div class="flow-subs">${subs.map((sub) => {
+      const sm = num(sub.ms);
+      const ss = sm !== null && sm >= 20 ? " slow" : "";
+      const subP = num(sub.p95), subJ = num(sub.jitter);
+      const tip = (subP !== null || subJ !== null)
+        ? `p95 ${fmt(subP)} · 抖动 ${subJ !== null ? "±" + fmt(subJ) : "--"}`
+        : "";
+      return `<div class="flow-subrow"${tip ? ` title="${escapeHtml(tip)}"` : ""}>
+          <span class="flow-subname">${escapeHtml(sub.name || "")}</span>
+          <span class="flow-subms${ss}">${fmt(sm)}</span>
+        </div>`;
+    }).join("")}</div>` : "";
+    const subNote = s.sub_note ? `<div class="flow-note">${escapeHtml(s.sub_note)}</div>` : "";
     return `<div class="flow-card">
       <div class="flow-row">
         <div class="flow-path"><span class="from">${escapeHtml(s.from || "")}</span><span class="flow-arrow">→</span><span class="to">${escapeHtml(s.to || "")}</span></div>
@@ -1718,6 +1747,8 @@ function renderPipelineTiming(pt) {
       </div>
       <div class="flow-bar"><i style="width:${w.toFixed(1)}%"></i></div>
       <div class="flow-sub">${subLine(s.p95, s.jitter)}</div>
+      ${subsHtml}
+      ${subNote}
       ${s.note ? `<div class="flow-note">${escapeHtml(s.note)}</div>` : ""}
     </div>`;
   }).join("");
@@ -1815,7 +1846,7 @@ function renderAutotune(at) {
   if (mEl) {
     const rows = [
       `框滞后 <b>${fmt(m.lag_ms, " ms")}</b> · 框抖动 <b>${fmt(m.jitter_px, " px")}</b>`,
-      `边缘 <b>${fmt(m.edge_px, " px")}</b> · 外推 <b>${m.ghost_ratio != null ? (m.ghost_ratio * 100).toFixed(0) + "%" : "--"}</b> · 闪没 <b>${m.flicker_pct != null ? fmt(m.flicker_pct, "%") : "--"}</b>`,
+      `边缘 <b>${fmt(m.edge_px, " px")}</b> · 贴合 <b>${fmt(m.fit_ms, " ms")}</b> · 外推 <b>${m.ghost_ratio != null ? (m.ghost_ratio * 100).toFixed(0) + "%" : "--"}</b> · 闪没 <b>${m.flicker_pct != null ? fmt(m.flicker_pct, "%") : "--"}</b>`,
       `推送滞后 <b>${fmt(m.push_lag_ms, " ms")}</b> · 显示 <b>${fmt(m.disp_jitter_px, " px")}</b>/<b>${fmt(m.disp_lag_ms, " ms")}</b>`,
     ];
     mEl.innerHTML = rows.map((r) => `<div>${r}</div>`).join("");

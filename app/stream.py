@@ -182,9 +182,11 @@ def pick_detect_url(info: dict, max_h: int = 1080) -> str:
             fps = float(f.get("fps") or 30.0)
         except Exception:
             fps = 30.0
+        # 分辨率优先保证检测精度；同分辨率下优先 VP9：YouTube 的 H.264 带 B 帧
+        # （重排要多等约 2 帧 ≈33ms），VP9 无 B 帧，原生 MPP 硬解可近乎逐包出帧
         key = (
-            0 if vc.startswith("avc1") else 1,
             -h,
+            0 if vc.startswith("vp9") else 1,
             0 if 0 < fps <= 31 else 1,
             abs(fps - 30.0),
         )
