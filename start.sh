@@ -81,6 +81,30 @@ if [ -n "${CCTV_PROFILE:-}" ] && [ -z "${CCTV_PROFILE_LOGGED:-}" ]; then
   export CCTV_PROFILE_LOGGED=1
 fi
 
+# 大核 CPU 性能调频（CCTV_CPU_GOVERNOR=ondemand 可关闭）：
+# big.LITTLE 上 ondemand 升频有滞后，跟踪/推送线程绑到大核后仍会因降频抖动；
+# 仅对 cpu_capacity 处于最高档的大核设置，读取失败或非 root 时静默跳过。
+CPUGOV="${CCTV_CPU_GOVERNOR:-performance}"
+if [ "$CPUGOV" != "ondemand" ] && [ -d /sys/devices/system/cpu/cpufreq ]; then
+  maxcap=0
+  for f in /sys/devices/system/cpu/cpu*/cpu_capacity; do
+    [ -r "$f" ] || continue
+    cap="$(cat "$f" 2>/dev/null || echo 0)"
+    [ "${cap:-0}" -gt "$maxcap" ] && maxcap="$cap"
+  done
+  if [ "$maxcap" -gt 0 ]; then
+    for f in /sys/devices/system/cpu/cpu*/cpu_capacity; do
+      [ -r "$f" ] || continue
+      cap="$(cat "$f" 2>/dev/null || echo 0)"
+      cpu="${f%/cpu_capacity}"; cpu="${cpu##*/}"; cpu="${cpu#cpu}"
+      govf="/sys/devices/system/cpu/cpu${cpu}/cpufreq/scaling_governor"
+      if [ $((cap * 5)) -ge $((maxcap * 4)) ] && [ -w "$govf" ]; then
+        echo "$CPUGOV" > "$govf" 2>/dev/null || true
+      fi
+    done
+  fi
+fi
+
 # ---------- Python 环境 ----------
 VENV_PY="$SCRIPT_DIR/venv/bin/python"
 if [ ! -x "$VENV_PY" ]; then
@@ -154,4 +178,31 @@ if probe_ready "$PORT"; then
 fi
 
 echo "正在启动 CCTV Radar（Web 端口 ${PORT}，HTTPS）… 云端：${CLOUD_URL:-已关闭} 国家：${PLATE_COUNTRY} 设备：${CLOUD_DEVICE_ID}"
+# 大核亲和（RK3576 4×A72 + 4×A53 等大小核）：Python 检测/跟踪/推送/取帧线程被 Linux
+# 调度到小核时单线程计算与 JSON 序列化耗时接近翻倍，还会拉高「后处理→Python 取帧」
+# 的排队 p95；按 cpu_capacity 识别最高档核心并整进程绑定（CCTV_NO_CPU_PIN=1 可关闭）
+if [ -z "${CCTV_NO_CPU_PIN:-}" ] && command -v taskset >/dev/null 2>&1 \
+    && [ -d /sys/devices/system/cpu ]; then
+  maxcap=0
+  for f in /sys/devices/system/cpu/cpu*/cpu_capacity; do
+    [ -r "$f" ] || continue
+    cap="$(cat "$f" 2>/dev/null || echo 0)"
+    [ "${cap:-0}" -gt "$maxcap" ] && maxcap="$cap"
+  done
+  BIG_CPUS=""
+  if [ "$maxcap" -gt 0 ]; then
+    for f in /sys/devices/system/cpu/cpu*/cpu_capacity; do
+      [ -r "$f" ] || continue
+      cap="$(cat "$f" 2>/dev/null || echo 0)"
+      cpu="${f%/cpu_capacity}"; cpu="${cpu##*/}"; cpu="${cpu#cpu}"
+      if [ $((cap * 5)) -ge $((maxcap * 4)) ]; then
+        BIG_CPUS="${BIG_CPUS:+$BIG_CPUS,}$cpu"
+      fi
+    done
+  fi
+  if [ -n "$BIG_CPUS" ] && [ "$BIG_CPUS" != "0" ]; then
+    echo "进程绑定大核: taskset -c ${BIG_CPUS}"
+    exec taskset -c "$BIG_CPUS" "$VENV_PY" -u -m app.main
+  fi
+fi
 exec "$VENV_PY" -u -m app.main

@@ -2,8 +2,27 @@
 """全局共享状态：最新画面、目标列表、运行状态。线程安全。"""
 from __future__ import annotations
 
+import json
 import threading
 import time
+
+try:
+    import orjson as _orjson
+except Exception:  # pragma: no cover
+    _orjson = None
+
+
+def _json_bytes(obj) -> bytes:
+    """列表类热点数据序列化：优先 orjson，缺失时回退标准库。"""
+    if _orjson is not None:
+        try:
+            return _orjson.dumps(obj, option=_orjson.OPT_SERIALIZE_NUMPY)
+        except Exception:
+            pass
+    return json.dumps(obj, ensure_ascii=False, separators=(",", ":"), default=float).encode("utf-8")
+
+
+_EMPTY_TARGETS_JSON = b'{"targets":[],"count":0}'
 
 # H.264 发送缓冲：约 4 秒（1080p60），新观众从关键帧起播
 H264_BUFFER = 240
@@ -17,6 +36,9 @@ class AppState:
         self.jpeg: bytes | None = None
         self.raw_jpeg: bytes | None = None
         self.targets: list[dict] = []
+        # /api/targets 的只读 JSON 字节缓存：由检测线程在 update_frame 时一次性
+        # 序列化好挂出，外部 HTTP 高频轮询直接返回这份 bytes（零锁、零重复序列化）
+        self.targets_json: bytes = _EMPTY_TARGETS_JSON
         self.seq = 0
         self.det_seq = 0
         self.det_ts = 0.0
@@ -97,6 +119,12 @@ class AppState:
                 pass
 
     def update_frame(self, jpeg: bytes | None, raw_jpeg: bytes | None, targets: list[dict], fps: float, width: int, height: int, ts: float | None = None):
+        # 在锁外序列化目标列表并缓存字节：targets 是检测线程刚生成的只读快照，
+        # /api/targets 的高频外部轮询直接读 targets_json，不再每次请求遍历/序列化
+        try:
+            targets_json = _json_bytes({"targets": targets, "count": len(targets)})
+        except Exception:
+            targets_json = None
         with self.lock:
             if jpeg is not None:
                 self.jpeg = jpeg
@@ -104,6 +132,8 @@ class AppState:
             if raw_jpeg is not None:
                 self.raw_jpeg = raw_jpeg
             self.targets = targets
+            if targets_json is not None:
+                self.targets_json = targets_json
             self.det_seq += 1
             # 记录「被检测那一帧」的时间戳，前端才能把框精确对到画面上；
             # 用检测完成时刻会让框整体滞后一个检测周期。
@@ -231,6 +261,7 @@ class AppState:
             self.jpeg = None
             self.raw_jpeg = None
             self.targets = []
+            self.targets_json = _EMPTY_TARGETS_JSON
             self.seq = 0
             self.wall_targets = []
             self.wall_history.clear()

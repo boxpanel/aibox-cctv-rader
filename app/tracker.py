@@ -3,7 +3,11 @@
 from __future__ import annotations
 
 import math
+import os
+import time
 from collections import deque
+
+import numpy as np
 
 from .detector import CN_NAMES
 from .motion import (
@@ -15,6 +19,11 @@ from .motion import (
 VEHICLE_CLASSES = {"car", "motorcycle", "bus", "truck", "bicycle"}
 STALE_SEC = 12.0  # 失活轨迹保留时长：够画面里短暂遮挡后重连，又不至于无限堆积
 EXTRAP_MAX_SEC = 0.25  # 单次快照最多外推多久：漏检期间速度沿用旧值，推太久框会飞
+# 反向回推上限：显示流开了同步缓冲（CCTV_SYNC_BUFFER_MS）后，推送目标时刻
+# _stream_ts 可能早于最近一次检测 detect_ts（缓冲延迟 > 检测链路延迟）。此时要按
+# 速度把框从检测时刻回推到目标时刻，否则框会停在检测时刻的位置、整体领先画面
+# (detect_ts - target) 那么久（实测 70ms+，正是 sync 下框偏到车前面的原因）。
+BACK_EXTRAP_MAX_SEC = 0.30
 # 车辆检测断档超过这个窗口就不再作为活动目标推送：沿用旧速度外推/停在原处的
 # 「幽灵框」在车已经开走或视角大变后仍挂在画面上，等恢复检测再瞬移回来，
 # 看起来就是框在乱抖。窗口按当前检测帧间隔自适应：60fps 约 0.12s（7 帧），
@@ -45,6 +54,15 @@ EXTRAP_EXIT_RATIO = 0.25  # 出画判定时速度位移按框尺寸限幅，避�
 # 实测旧参数 (Q=1000/R=45) 对持续加速/转弯的近车会固定落后几十像素（2K 画面可见），
 # 现提高过程噪声、降低观测噪声：加速度 600px/s² 滞后 24→5px，抖动增量经前端显示
 # 低通平滑后可忽略。
+# 追踪滤波模式：默认 kf（逐轴卡尔曼）；raw=初版直接跟随（框中心直接用检测、
+# 速度用短窗口位移均值+EMA），用于 A/B 对比和回退（CCTV_TRACK_FILTER=raw）。
+TRACK_FILTER = (os.environ.get("CCTV_TRACK_FILTER") or "kf").strip().lower()
+TRACK_RAW = TRACK_FILTER in ("raw", "direct", "ema")
+# 直接跟随模式速度估计参数（与初版一致）
+VEL_WINDOW = 0.18
+VEL_MIN_SPAN = 0.06
+VEL_EMA_K = 0.35
+VEL_MAX_GAP = 0.25
 KF_Q_POS = 2500.0     # 中心加速度噪声标准差（px/s²）
 KF_R_POS = 25.0       # 中心观测噪声标准差（px）
 KF_Q_SIZE = 600.0     # 宽高加速度噪声标准差（px/s²）
@@ -55,7 +73,23 @@ KF_MAX_DT = 0.20      # 距上次更新超过该时长：旧速度不可信，�
 KF_SIZE_MEDIAN = 3  # 宽高观测做 3 帧中值滤波：抑制单帧尺寸突跳/交替抖动
 KF_GATE_RATIO = 0.5   # 观测偏离预测超过 框尺寸×该比例 视为偶发离群框/串号，跳过本次更新
 SIZE_EXTRAP_RATIO = 0.06  # 宽高外推最多变化当前尺寸的该比例（抑制尺寸速度噪声把框拉变形）
-PLATE_REL_RATE = 1.2  # 车牌相对位置向新定位平滑移动的最大速度（车身归一化比例/秒）
+# 静止目标锁定与尺寸防抖：INT8 量化/关键帧噪点会让检测宽高逐帧跳 4~8px，中心噪声也让
+# 静止车辆滤波速度在 ±10px/s 抖动（框原地"呼吸"）。静止目标用死区锁住位置/尺寸并
+# 归零速度，运动目标才跟尺寸变化（放大快、缩小慢 + 单帧限幅）。
+STATIC_SPEED = 18.0          # 判静止的中心速度阈值（1080p px/s）
+STATIC_EXIT_SPEED = 36.0     # 退出静止的速度滞回阈值
+STATIC_POS_DEADBAND = 2.5    # 静止时中心观测死区（1080p px）
+STATIC_SIZE_DEADBAND = 4.0   # 静止时宽高观测死区（1080p px）
+KF_Q_SIZE_STATIC = 60.0      # 静止时宽高过程噪声（重阻尼）
+KF_R_SIZE_STATIC = 80.0      # 静止时宽高观测噪声
+SIZE_STEP_MAX_PX = 3.5       # 运动时单帧宽高最大变化（1080p px）
+SIZE_STEP_MAX_RATIO = 0.015  # 运动时单帧宽高最大变化比例（60fps ≈ 1.5%/帧）
+SIZE_SHRINK_DAMP = 0.5       # 运动时缩小方向额外阻尼（放大快、缩小慢，防呼吸）
+INNOV_BOOST_PX = 10.0        # 运动时中心新息超过该值（1080p px）视为急变
+INNOV_Q_BOOST = 2.5          # 急变时临时放大位置 Q 的倍数（提高跟手，消拖尾）
+PLATE_REL_RATE = 3.0  # 车牌相对位置向新定位平滑移动的最大速度（车身归一化比例/秒）
+# 重定位后的相对位置偏差通常 0.1~0.2 车身比例，1.2/s 会拖 0.1~0.2s 才对齐（运动中看着黄框
+# 跟不上车）；3.0/s 约 1~2 帧追上，同时仍是连续滑动不跳变
 CONFIRM_MIN_SPAN = 0.08  # 车辆建轨确认至少跨过的时长（秒），过滤 2~3 帧就消失的误检闪框
 CONFIRM_SIGN_MIN_SPAN = 0.22  # 红绿灯/路牌等非车辆类别需要更久的连续命中才算真目标
 NONVEH_HIDE_SEC = 0.30  # 非车辆目标丢失后保留时长：云朵/护栏偶发误检不长时间挂在天空
@@ -101,8 +135,8 @@ def containment(a, b) -> float:
 # 车辆驶近/驶远时视角会从正后方变成斜后方，车牌在车身框里的相对位置会变，
 # 一直用旧的归一化位置会让黄框飘到车顶/车尾外。只用宽度判断的话，车辆转弯/
 # 横向移动导致宽高比明显变化（宽度几乎不变）时不会触发重定位，黄框会停在旧位置。
-PLATE_STALE_RATIO = 0.2       # 宽度变化阈值
-PLATE_STALE_ASPECT = 0.12     # 宽高比变化阈值（车辆转弯/侧身时优先触发）
+PLATE_STALE_RATIO = 0.15      # 宽度变化阈值（收紧：快速驶近/驶远时更早重定位）
+PLATE_STALE_ASPECT = 0.10     # 宽高比变化阈值（车辆转弯/侧身时优先触发）
 
 
 def plate_stale(track) -> bool:
@@ -119,6 +153,22 @@ def plate_stale(track) -> bool:
         if abs(ar_ratio - 1.0) > PLATE_STALE_ASPECT:
             return True
     return False
+
+
+def _rel_max_delta(old, new) -> float:
+    """嵌套归一化坐标（[u,v,w,h] 或 4 角点）与目标值的单轴最大偏差。"""
+    if old is None or new is None:
+        return 1.0
+    m = 0.0
+    for ov, nv in zip(old, new):
+        if isinstance(ov, (list, tuple)) and isinstance(nv, (list, tuple)) and len(ov) == len(nv):
+            m = max(m, _rel_max_delta(ov, nv))
+        else:
+            try:
+                m = max(m, abs(float(nv) - float(ov)))
+            except (TypeError, ValueError):
+                return 1.0
+    return m
 
 
 def _step_toward(old, new, max_step):
@@ -142,8 +192,8 @@ def _step_toward(old, new, max_step):
 
 
 def _move_plate_rel(track, ts: float, rate: float = PLATE_REL_RATE) -> None:
-    """车牌相对位置向目标平滑滑动：OCR 重定位结果先存成目标值，再按固定速度
-    逐帧逼近，避免一次把黄框跳到车身另一处；无新目标时保持不变。"""
+    """车牌相对位置向目标滑动：小幅抖动按固定速度平滑，大偏差（>车牌宽度 30%）
+    直接一步到位（高速驶近/转弯时平滑会拖尾，黄框明显跟不上车）；无新目标时保持不变。"""
     rel_tgt = getattr(track, "plate_rel_target", None)
     quad_tgt = getattr(track, "plate_quad_rel_target", None)
     if rel_tgt is None and quad_tgt is None:
@@ -151,19 +201,31 @@ def _move_plate_rel(track, ts: float, rate: float = PLATE_REL_RATE) -> None:
     if not ts or ts <= 0:
         return
     last_t = getattr(track, "plate_rel_t", 0.0)
-    if last_t <= 0.0:
-        track.plate_rel_t = ts
-        return
-    dt = ts - last_t
-    if dt <= 0:
+    dt = (ts - last_t) if last_t > 0.0 else 0.0
+    if dt < 0:
         return
     track.plate_rel_t = ts
     step = rate * min(dt, 0.2)
+    old_rel = getattr(track, "plate_rel", None)
     if rel_tgt is not None:
-        track.plate_rel = _step_toward(getattr(track, "plate_rel", None), rel_tgt, step)
+        pw = float(old_rel[2]) if old_rel and len(old_rel) >= 4 else 0.0
+        snap_thr = max(0.02, 0.3 * max(pw, 1e-3))
+        if old_rel is None or _rel_max_delta(old_rel, rel_tgt) > snap_thr:
+            track.plate_rel = list(rel_tgt)
+        else:
+            track.plate_rel = _step_toward(old_rel, rel_tgt, step)
     if quad_tgt is not None:
-        track.plate_quad_rel = _step_toward(
-            getattr(track, "plate_quad_rel", None), quad_tgt, step)
+        old_q = getattr(track, "plate_quad_rel", None)
+        qw = 0.0
+        if old_q:
+            us = [float(p[0]) for p in old_q]
+            vs = [float(p[1]) for p in old_q]
+            qw = max(max(us) - min(us), max(vs) - min(vs))
+        snap_thr_q = max(0.02, 0.3 * qw)
+        if old_q is None or _rel_max_delta(old_q, quad_tgt) > snap_thr_q:
+            track.plate_quad_rel = [[float(p[0]), float(p[1])] for p in quad_tgt]
+        else:
+            track.plate_quad_rel = _step_toward(old_q, quad_tgt, step)
 
 
 def project_plate(track) -> None:
@@ -281,6 +343,8 @@ class Track:
         self.frame_dt = 1.0 / 30.0
         # 逐轴卡尔曼状态（中心/宽高）：平滑检测抖动、估计速度
         self._kf_t = now
+        # 直接跟随模式的速度估计窗口 (ts, cx, cy)
+        self._vel_hist: deque[tuple[float, float, float]] = deque()
         # 宽高原始观测的最近几帧，做中值滤波后再进卡尔曼，挡掉单帧尺寸突跳
         self._size_hist = deque(maxlen=KF_SIZE_MEDIAN)
         _bx, _by, _bw, _bh = det["bbox"]
@@ -318,6 +382,8 @@ class Track:
         self._last_innov = None
         # 自动校准用：上一次输出中心与滤波速度，计算逐帧输出残差（抖动）
         self._q_prev = None
+        # 静止锁定标志（滞回切换）：速度/新息都在死区内时为 True，锁定位置与尺寸
+        self._static = False
         # 预测框缓存 (ts, bbox)：同帧多处查询复用，更新检测/参数时置空
         self._pred_cache = None
 
@@ -333,10 +399,24 @@ class Track:
 
     def _predict_bbox(self, ts: float) -> list[float]:
         dt = ts - self._kf_t
-        if dt <= 1e-6:
+        if abs(dt) <= 1e-6:
             return self.bbox
-        dt = min(dt, 1.2)  # 轨迹丢失后限制外推时长，避免框飞走
-        w0, h0 = self._kf_w.pos, self._kf_h.pos
+        if dt < 0:
+            # 目标时刻早于最近检测（同步缓冲）：按滤波速度反向外推回目标时刻，
+            # 匀速目标无偏；最多回推 BACK_EXTRAP_MAX_SEC
+            dt = max(dt, -BACK_EXTRAP_MAX_SEC)
+        else:
+            dt = min(dt, 1.2)  # 轨迹丢失后限制外推时长，避免框飞走
+        if TRACK_RAW:
+            # 直接跟随模式：基准位置就是最后检测框，速度来自短窗口差分 + EMA
+            w0, h0 = max(self.bbox[2], 1.0), max(self.bbox[3], 1.0)
+            cx0 = self.bbox[0] + w0 * 0.5
+            cy0 = self.bbox[1] + h0 * 0.5
+            vx, vy = self.vel[0], self.vel[1]
+        else:
+            w0, h0 = self._kf_w.pos, self._kf_h.pos
+            cx0, cy0 = self._kf_cx.pos, self._kf_cy.pos
+            vx, vy = self._kf_cx.vel, self._kf_cy.vel
         # 检测断档（>50ms）时优先用稀疏光流测量车辆从检测帧到目标帧的实际位移，
         # 比匀速外推更贴近车辆加减速/转弯；光流失效再退回卡尔曼外推
         gap = ts - self.detect_ts
@@ -344,14 +424,19 @@ class Track:
         if FLOW_ENABLED and motion is not None and FLOW_MIN_GAP <= gap <= FLOW_MAX_GAP \
                 and self.cls in VEHICLE_CLASSES:
             try:
-                sh = motion.local_shift(self.bbox, self.detect_ts, ts)
+                sh = motion.local_shift(self.bbox, self.detect_ts, ts, tid=self.id)
+            except TypeError:
+                try:
+                    sh = motion.local_shift(self.bbox, self.detect_ts, ts)
+                except Exception:
+                    sh = None
             except Exception:
                 sh = None
             if sh is not None:
-                # 光流位移与卡尔曼外推小幅融合：差异过大说明低分辨率光流被遮挡/
+                # 光流位移与匀速外推小幅融合：差异过大说明低分辨率光流被遮挡/
                 # 跟丢，弃用本次光流；修正幅度限制在框尺寸 6% 内，防止采样抖动
-                kdx = self._kf_cx.vel * dt
-                kdy = self._kf_cy.vel * dt
+                kdx = vx * dt
+                kdy = vy * dt
                 corr_x = sh[0] - kdx
                 corr_y = sh[1] - kdy
                 trust = max(w0, h0) * FLOW_TRUST_RATIO
@@ -359,14 +444,16 @@ class Track:
                     mx = max(w0, h0) * FLOW_MAX_CORR_RATIO
                     corr_x = max(-mx, min(mx, corr_x))
                     corr_y = max(-mx, min(mx, corr_y))
-                    cx = self._kf_cx.pos + kdx + FLOW_BLEND * corr_x
-                    cy = self._kf_cy.pos + kdy + FLOW_BLEND * corr_y
+                    cx = cx0 + kdx + FLOW_BLEND * corr_x
+                    cy = cy0 + kdy + FLOW_BLEND * corr_y
+                    if TRACK_RAW:
+                        return [cx - w0 * 0.5, cy - h0 * 0.5, w0, h0]
                     return [cx - w0 * 0.5, cy - h0 * 0.5, max(w0, 1.0), max(h0, 1.0)]
-        cx = self._kf_cx.pos + self._kf_cx.vel * dt
-        cy = self._kf_cy.pos + self._kf_cy.vel * dt
+        cx = cx0 + vx * dt
+        cy = cy0 + vy * dt
         # 相机运动补偿：卡尔曼速度反映的是上次检测时的画面速度，相机速度变化时
         # 用当前与检测时的相机速度差补一段位移（匀速相机运动时差值为 0，不重复计数）
-        if CMC_ENABLED:
+        if CMC_ENABLED and dt > 0:
             dvx = self._cam_now[0] - self._cam_at_det[0]
             dvy = self._cam_now[1] - self._cam_at_det[1]
             band = CMC_DEADBAND * max(self.px_scale, 1.0)
@@ -381,6 +468,8 @@ class Track:
             mx = max(w0, h0) * CMC_MAX_CORR_RATIO
             cx += max(-mx, min(mx, CMC_GAIN * dvx * dt))
             cy += max(-mx, min(mx, CMC_GAIN * dvy * dt))
+        if TRACK_RAW:
+            return [cx - w0 * 0.5, cy - h0 * 0.5, w0, h0]
         # 宽高同样按卡尔曼速度外推：近车驶来/远去时框尺寸变化很快，只外推中心
         # 会让框比车偏小/偏大；限幅在当前尺寸 ±6%，尺寸速度噪声不会把框拉变形
         w = w0 + self._kf_w.vel * dt
@@ -390,6 +479,57 @@ class Track:
         return [cx - w * 0.5, cy - h * 0.5, max(w, 1.0), max(h, 1.0)]
 
     # ---------- 检测更新 ----------
+    def _update_det_raw(self, det_bbox, ts: float) -> bool:
+        """直接跟随模式（初版行为）：框中心直接用本次检测，速度用短窗口位移+EMA。"""
+        nw = max(float(det_bbox[2]), 1.0)
+        nh = max(float(det_bbox[3]), 1.0)
+        nx = float(det_bbox[0]) + nw * 0.5
+        ny = float(det_bbox[1]) + nh * 0.5
+        old = self.bbox
+        ow, oh = max(old[2], 1.0), max(old[3], 1.0)
+        ocx, ocy = old[0] + ow * 0.5, old[1] + oh * 0.5
+        dt = ts - self._kf_t
+        first = self.hits <= 2
+        if dt > KF_MAX_DT:
+            self._vel_hist.clear()
+            self.vel = [0.0, 0.0]
+        # 门控：偏离预测中心超过框尺寸一半视为离群/串号，跳过本次更新
+        dte = max(0.0, min(dt, KF_MAX_DT))
+        px_ = ocx + self.vel[0] * dte
+        py_ = ocy + self.vel[1] * dte
+        ex, ey = nx - px_, ny - py_
+        reach = max(nw, nh, ow, oh) * KF_GATE_RATIO
+        if not first and math.hypot(ex, ey) > reach:
+            return False
+        self._last_innov = (ex, ey, self.vel[0], self.vel[1])
+        dtv = ts - self.vel_ts
+        if dtv > 1e-4:
+            if dtv > VEL_MAX_GAP or dt > KF_MAX_DT:
+                self._vel_hist.clear()
+                self.vel = [0.0, 0.0]
+            else:
+                self._vel_hist.append((ts, nx, ny))
+                while self._vel_hist and ts - self._vel_hist[0][0] > VEL_WINDOW:
+                    self._vel_hist.popleft()
+                if len(self._vel_hist) >= 2:
+                    t0, x0, y0 = self._vel_hist[0]
+                    span = ts - t0
+                    if span >= VEL_MIN_SPAN:
+                        vlim = SPEED_MAX * max(self.px_scale, 1.0)
+                        vx = max(-vlim, min(vlim, (nx - x0) / span))
+                        vy = max(-vlim, min(vlim, (ny - y0) / span))
+                        k = 0.5 if first else VEL_EMA_K
+                        self.vel = [self.vel[0] * (1 - k) + vx * k,
+                                    self.vel[1] * (1 - k) + vy * k]
+            self.vel_ts = ts
+        # 宽高 EMA：平滑检测框尺寸抖动
+        a = 0.6 if first else 0.35
+        w = ow * (1 - a) + nw * a
+        h = oh * (1 - a) + nh * a
+        self.bbox = [nx - w * 0.5, ny - h * 0.5, max(w, 1.0), max(h, 1.0)]
+        self._kf_t = ts
+        return True
+
     # 逐轴常速度卡尔曼滤波：既压住原生检测框的逐帧抖动，又不产生 EMA 式固定滞后，
     # 加减速由速度状态在几帧内跟上，外推直接用滤波后的速度。
     def update_det(self, det_bbox, ts: float) -> bool:
@@ -399,6 +539,8 @@ class Track:
         不能拿它续命轨迹，否则轨迹会被错误检测一路拖着走）。
         """
         self._pred_cache = None
+        if TRACK_RAW:
+            return self._update_det_raw(det_bbox, ts)
         nw = max(float(det_bbox[2]), 1.0)
         nh = max(float(det_bbox[3]), 1.0)
         nx = float(det_bbox[0]) + nw * 0.5
@@ -414,6 +556,7 @@ class Track:
             self._kf_w = AxisKF(nw, KF_Q_SIZE, KF_R_SIZE, KF_SIZE_VEL_INIT)
             self._kf_h = AxisKF(nh, KF_Q_SIZE, KF_R_SIZE, KF_SIZE_VEL_INIT)
             self._kf_t = ts
+            self._static = False
         else:
             if dt > 0:
                 self._kf_cx.predict(dt)
@@ -463,17 +606,61 @@ class Track:
                 self._kf_cx.vel, self._kf_cy.vel = vx, vy
                 self._kf_w.vel, self._kf_h.vel = vw, vh
                 self._kf_t = ts
+                self._static = False
                 self.vel = [vx, vy]
                 self.vel_ts = ts
                 self.bbox = [nx - nw * 0.5, ny - nh * 0.5, max(nw, 1.0), max(nh, 1.0)]
                 return True
+            s = max(self.px_scale, 1.0)
+            speed = math.hypot(self._kf_cx.vel, self._kf_cy.vel) / s
+            if self._static:
+                if speed > STATIC_EXIT_SPEED:
+                    self._static = False
+            elif speed < STATIC_SPEED:
+                self._static = True
+            if self._static and max(abs(ex), abs(ey)) > STATIC_POS_DEADBAND * 2.0 * s:
+                # 中心新息明显越过死区：目标真的动起来了，退出静止锁定
+                self._static = False
+            if self._static:
+                # 静止死区：观测落在死区内就沿用当前滤波值，不把量化/关键帧噪点吃进状态
+                if abs(nx - self._kf_cx.pos) < STATIC_POS_DEADBAND * s:
+                    nx = self._kf_cx.pos
+                if abs(ny - self._kf_cy.pos) < STATIC_POS_DEADBAND * s:
+                    ny = self._kf_cy.pos
+                if abs(nw - self._kf_w.pos) < STATIC_SIZE_DEADBAND * s:
+                    nw = self._kf_w.pos
+                if abs(nh - self._kf_h.pos) < STATIC_SIZE_DEADBAND * s:
+                    nh = self._kf_h.pos
+            # 尺寸滤波自适应：静止用重阻尼抗抖动；运动用基础参数，新息大（急加速/转弯）
+            # 时临时放大中心过程噪声 Q 提高跟手，匀速时回到调校值保持平滑
+            qs, rs = ((KF_Q_SIZE_STATIC, KF_R_SIZE_STATIC) if self._static
+                      else (KF_Q_SIZE, KF_R_SIZE))
+            qs *= s
+            rs *= s
+            for kf in (self._kf_w, self._kf_h):
+                kf.q = qs
+                kf.r = rs * rs
+            boost = INNOV_Q_BOOST if (not self._static
+                                      and math.hypot(ex, ey) > INNOV_BOOST_PX * s) else 1.0
+            self._kf_cx.q = KF_Q_POS * boost
+            self._kf_cy.q = KF_Q_POS * boost
             # 自动校准质量采样：记录更新前的新息（观测-预测）与当前滤波速度，
             # 轨迹采样线程据此估计框相对目标的滞后/抖动
             self._last_innov = (ex, ey, self._kf_cx.vel, self._kf_cy.vel)
+            prev_w, prev_h = self._kf_w.pos, self._kf_h.pos
             self._kf_cx.update(nx)
             self._kf_cy.update(ny)
             self._kf_w.update(nw)
             self._kf_h.update(nh)
+            if not self._static:
+                self._limit_size_step(self._kf_w, prev_w, s)
+                self._limit_size_step(self._kf_h, prev_h, s)
+        if self._static:
+            # 静止：中心与宽高速度全部归零，框钉住不动（不缓慢漂移也不"呼吸"）
+            self._kf_cx.vel = 0.0
+            self._kf_cy.vel = 0.0
+            self._kf_w.vel = 0.0
+            self._kf_h.vel = 0.0
         vlim = SPEED_MAX * max(self.px_scale, 1.0)
         new_vel = [max(-vlim, min(vlim, self._kf_cx.vel)),
                    max(-vlim, min(vlim, self._kf_cy.vel))]
@@ -483,6 +670,24 @@ class Track:
         h = max(self._kf_h.pos, 1.0)
         self.bbox = [self._kf_cx.pos - w * 0.5, self._kf_cy.pos - h * 0.5, w, h]
         return True
+
+    @staticmethod
+    def _limit_size_step(kf: AxisKF, base: float, scale: float) -> None:
+        """运动目标宽高单帧变化限幅 + 缩小方向额外阻尼，压住尺寸"呼吸"。
+
+        单帧跳变上限取 max(3.5px@1080p, 当前尺寸×1.5%)：60fps 下足以覆盖近车驶近的
+        真实尺寸变化，但能断掉 INT8 量化/I 帧刷新造成的 4~8px 突跳；收缩方向再乘
+        0.5 阻尼（放大快、缩小慢），避免一甩一收。
+        """
+        dw = kf.pos - base
+        if dw == 0.0:
+            return
+        lim = max(SIZE_STEP_MAX_PX * scale, SIZE_STEP_MAX_RATIO * max(abs(base), 1.0))
+        if abs(dw) > lim:
+            dw = math.copysign(lim, dw)
+        if dw < 0.0:
+            dw *= SIZE_SHRINK_DAMP
+        kf.pos = base + dw
 
     def _extrap_cap(self, base: float) -> float:
         """外推时长上限：小框（远景目标）检测断档时少推或不推。
@@ -514,9 +719,14 @@ class Track:
         # 每次最多推 max_extrap：漏检期间速度沿用旧值，推久了框会跑到画面外。
         # 非车辆类（红绿灯/路牌/行人）大多是固定物或慢目标，误检时速度估计会冲到
         # 上千 px/s，一律不外推，只停在最后一次检测的位置。
-        if ts > self.detect_ts and self.active and self.cls in VEHICLE_CLASSES:
-            cap = self._extrap_cap(max_extrap)
-            b = self.predict_bbox(min(ts, self.detect_ts + cap))
+        if abs(ts - self.detect_ts) > 1e-6 and self.active and self.cls in VEHICLE_CLASSES:
+            if ts > self.detect_ts:
+                cap = self._extrap_cap(max_extrap)
+                b = self.predict_bbox(min(ts, self.detect_ts + cap))
+            else:
+                # 目标时刻早于最近检测（同步缓冲下 _stream_ts 落后于检测时刻）：
+                # 回推到目标时刻，避免框停在检测位置、整体领先画面
+                b = self.predict_bbox(max(ts, self.detect_ts - BACK_EXTRAP_MAX_SEC))
             dx, dy = b[0] - x, b[1] - y
             w, h = b[2], b[3]
         quad_rel = getattr(self, "plate_quad_rel", None)
@@ -569,6 +779,11 @@ class Track:
             "plate_conf": self.plate_conf,
             "plate_bbox": plate_bbox,
             "plate_quad": plate_quad,
+            # 相对车辆框的归一化位置：前端用它把车牌刚体绑定到「最终外推/插值后的
+            # 车辆框」上重新投影，避免黄框用旧绝对坐标而相对车身慢半拍
+            "plate_rel": list(self.plate_rel) if self.plate_rel else None,
+            "plate_quad_rel": ([[p[0], p[1]] for p in self.plate_quad_rel]
+                               if self.plate_quad_rel else None),
             "plate_img": bool(self.plate_jpeg),
             "first_seen": round(self.first_seen, 2),
             "last_seen": round(self.last_seen, 2),
@@ -676,14 +891,27 @@ class Tracker:
         if not FLOW_ENABLED or m is None:
             return
         items = []
+        lost = []
         for t in self.tracks.values():
             if t.cls not in VEHICLE_CLASSES:
                 continue
-            if not t.active and ts - t.detect_ts > 2.0:
-                continue
-            items.append((t.bbox, t.detect_ts))
+            if t.active:
+                items.append((t.bbox, t.detect_ts, t.id))
+            elif ts - t.detect_ts <= 2.0:
+                lost.append(t)
+        # 失活轨迹参与匹配只取最近丢失的 LOST_MATCH_MAX 条（见 update），
+        # 光流也只为这些轨迹预取：密集车流时 2 秒窗口内可能堆积上百条失活轨迹，
+        # 全给它们算 LK 会把跟踪更新拖到 8~12ms、检测帧率掉到 40 以下
+        if len(lost) > LOST_MATCH_MAX:
+            lost.sort(key=lambda t: t.detect_ts, reverse=True)
+            lost = lost[:LOST_MATCH_MAX]
+        for t in lost:
+            items.append((t.bbox, t.detect_ts, t.id))
         if items:
-            m.prefetch(items, ts)
+            try:
+                m.prefetch(items, ts)
+            except TypeError:
+                m.prefetch([(b, t0) for b, t0, _tid in items], ts)
 
     def _collect_quality(self, track, ts: float) -> None:
         """记录一次检测更新的质量样本（滞后 / 输出抖动），开销按每条轨迹 O(1)。"""
@@ -729,62 +957,306 @@ class Tracker:
     @staticmethod
     def _is_duplicate(det, cls, bbox, iou_thr: float = 0.25,
                       contain_thr: float = 0.45) -> bool:
-        """剩余检测框与已占用检测框是否指向同一目标（同类或同为车辆且高度重叠）。"""
+        """剩余检测框与已占用检测框是否指向同一目标（同类或同为车辆且高度重叠）。
+
+        密集车流下每帧会被调用几百~几千次（剩余检测 × 已占用框/活动轨迹预测框），
+        这里把 iou()/containment() 的多次函数调用合并成一次内联求交，开销约为原来 1/3。
+        """
         dcls = det.get("cls")
         same = dcls == cls
         both_vehicle = dcls in VEHICLE_CLASSES and cls in VEHICLE_CLASSES
         if not (same or both_vehicle):
             return False
         db = det.get("bbox") or [0, 0, 0, 0]
-        if iou(db, bbox) >= iou_thr or containment(db, bbox) >= contain_thr:
-            return True
+        dx, dy, dw, dh = db[0], db[1], db[2], db[3]
+        bx, by, bw, bh = bbox[0], bbox[1], bbox[2], bbox[3]
+        center_ratio = 0.45
+        if both_vehicle:
+            # 同尺度车辆（尺寸比接近 1）是同一辆车的重复框概率最高：实测密集车流里
+            # 漏网的重复轨迹 IoU≈0.13~0.22、包含度≈0.27~0.44、中心距≈0.54~0.63×框尺寸，
+            # 都在原阈值外；收紧后可在同一帧内合并。尺寸差很大的多是前后遮挡的不同车。
+            mw = dw if dw > bw else bw
+            mh = dh if dh > bh else bh
+            wr = (dw if dw < bw else bw) / (mw if mw > 1.0 else 1.0)
+            hr = (dh if dh < bh else bh) / (mh if mh > 1.0 else 1.0)
+            if wr >= 0.6 and hr >= 0.5:
+                iou_thr, contain_thr = 0.20, 0.40
+                center_ratio = 0.55
+        # 一次求交同时得到 IoU 与包含度（原来分别调 iou()/containment()，各算一遍）
+        dx2, dy2 = dx + dw, dy + dh
+        bx2, by2 = bx + bw, by + bh
+        iw = (dx2 if dx2 < bx2 else bx2) - (dx if dx > bx else bx)
+        if iw > 0.0:
+            ih = (dy2 if dy2 < by2 else by2) - (dy if dy > by else by)
+            if ih > 0.0:
+                inter = iw * ih
+                ua = dw * dh + bw * bh - inter
+                if ua > 0.0 and inter / ua >= iou_thr:
+                    return True
+                smaller = dw * dh if dw * dh < bw * bh else bw * bh
+                if smaller > 0.0 and inter / smaller >= contain_thr:
+                    return True
         if both_vehicle:
             # 检测框抖动到旧框旁边时 IoU 会掉得很低，但中心仍在同一车身范围内；
             # 不按中心兜住的话同一辆车会趁抖动空档另建一条轨迹（一车多框）
-            dx = (db[0] + db[2] * 0.5) - (bbox[0] + bbox[2] * 0.5)
-            dy = (db[1] + db[3] * 0.5) - (bbox[1] + bbox[3] * 0.5)
-            reach = 0.45 * max(db[2], db[3], bbox[2], bbox[3])
-            return math.hypot(dx, dy) <= reach
+            cx_ = (dx + dw * 0.5) - (bx + bw * 0.5)
+            cy_ = (dy + dh * 0.5) - (by + bh * 0.5)
+            mx = dw if dw > bw else bw
+            my = dh if dh > bh else bh
+            reach = center_ratio * (mx if mx > my else my)
+            return cx_ * cx_ + cy_ * cy_ <= reach * reach
         return False
+
+    # 小矩阵直接走纯 Python 标量循环：实时车流通常只有 5~15 个目标（nt×nd≤200），
+    # ARM 上 numpy 每次 np.asarray/fromiter/ufunc 的 C-API 调度开销比标量四则运算
+    # 还大几十倍（实测合成 10 车场景 update 中 _assign/_dup_matrix 占 ~6 成）；
+    # 只有密集车流（nt×nd 大于该阈值）才走 numpy 整表广播，兼顾大场景吞吐。
+    _SMALL_MAT_PAIRS = 400
+
+    @staticmethod
+    def _dup_pair(dcls, db, ocls, ob) -> bool:
+        """单对 (det, occupied) 的重复判定（规则与 _dup_matrix 的 numpy 版逐项一致）。"""
+        both_vehicle = dcls in VEHICLE_CLASSES and ocls in VEHICLE_CLASSES
+        if not (dcls == ocls or both_vehicle):
+            return False
+        dx, dy, dw, dh = db[0], db[1], db[2], db[3]
+        bx, by, bw, bh = ob[0], ob[1], ob[2], ob[3]
+        iou_thr = 0.25
+        con_thr = 0.45
+        center_ratio = 0.45
+        mw = dw if dw > bw else bw
+        mh = dh if dh > bh else bh
+        if both_vehicle:
+            wr = (dw if dw < bw else bw) / (mw if mw > 1.0 else 1.0)
+            hr = (dh if dh < bh else bh) / (mh if mh > 1.0 else 1.0)
+            if wr >= 0.6 and hr >= 0.5:
+                iou_thr, con_thr, center_ratio = 0.20, 0.40, 0.55
+        dx2, dy2 = dx + dw, dy + dh
+        bx2, by2 = bx + bw, by + bh
+        iw = (dx2 if dx2 < bx2 else bx2) - (dx if dx > bx else bx)
+        if iw > 0.0:
+            ih = (dy2 if dy2 < by2 else by2) - (dy if dy > by else by)
+            if ih > 0.0:
+                inter = iw * ih
+                ua = dw * dh + bw * bh - inter
+                if ua > 0.0 and inter / ua >= iou_thr:
+                    return True
+                sm = dw * dh if dw * dh < bw * bh else bw * bh
+                if sm > 0.0 and inter / sm >= con_thr:
+                    return True
+        if both_vehicle:
+            cx = (dx + dw * 0.5) - (bx + bw * 0.5)
+            cy = (dy + dh * 0.5) - (by + bh * 0.5)
+            mx = mw if mw > mh else mh
+            reach = center_ratio * mx
+            return cx * cx + cy * cy <= reach * reach
+        return False
+
+    @staticmethod
+    def _dup_mask(dets: list[dict], occupied: list):
+        """批量版本：返回每个 det 是否与 occupied 中任一 (cls, bbox) 重复（规则同 _is_duplicate）。"""
+        n, m = len(dets), len(occupied)
+        if n == 0 or m == 0:
+            return [False] * n
+        if n * m <= Tracker._SMALL_MAT_PAIRS:
+            mask = []
+            for d in dets:
+                dcls = d.get("cls")
+                db = d["bbox"]
+                hit = False
+                for ocls, ob in occupied:
+                    if Tracker._dup_pair(dcls, db, ocls, ob):
+                        hit = True
+                        break
+                mask.append(hit)
+            return mask
+        return Tracker._dup_matrix(dets, occupied).any(axis=1)
+
+    @staticmethod
+    def _dup_matrix(dets: list[dict], occupied: list):
+        """返回 (len(dets), len(occupied)) 的重复判定矩阵（规则同 _is_duplicate）。
+
+        小矩阵（实时车流典型规模）用纯 Python 标量循环避开 numpy 小数组开销；
+        密集车流下剩余检测 × 已占用框/活动轨迹几十到上百个时走 numpy 整表广播。
+        """
+        n, m = len(dets), len(occupied)
+        if n == 0 or m == 0:
+            return [([False] * m) for _ in range(n)] if n * m <= Tracker._SMALL_MAT_PAIRS \
+                else np.zeros((n, m), dtype=bool)
+        if n * m <= Tracker._SMALL_MAT_PAIRS:
+            return [[Tracker._dup_pair(d.get("cls"), d["bbox"], ocls, ob)
+                     for ocls, ob in occupied] for d in dets]
+        D = np.asarray([d["bbox"] for d in dets], dtype=np.float64)
+        O = np.asarray([b for _, b in occupied], dtype=np.float64)
+        cmap: dict = {}
+
+        def _cid(name) -> int:
+            v = cmap.get(name)
+            if v is None:
+                v = len(cmap)
+                cmap[name] = v
+            return v
+
+        dcls = [d.get("cls") for d in dets]
+        ocls = [c for c, _ in occupied]
+        d_ci = np.fromiter((_cid(c) for c in dcls), dtype=np.int32, count=n)
+        o_ci = np.fromiter((_cid(c) for c in ocls), dtype=np.int32, count=m)
+        d_veh = np.fromiter((c in VEHICLE_CLASSES for c in dcls), dtype=bool, count=n)
+        o_veh = np.fromiter((c in VEHICLE_CLASSES for c in ocls), dtype=bool, count=m)
+        both = d_veh[:, None] & o_veh[None, :]
+        compat = both | (d_ci[:, None] == o_ci[None, :])
+        dx, dy, dw, dh = D[:, 0][:, None], D[:, 1][:, None], D[:, 2][:, None], D[:, 3][:, None]
+        bx, by, bw, bh = O[:, 0][None, :], O[:, 1][None, :], O[:, 2][None, :], O[:, 3][None, :]
+        mw = np.maximum(dw, bw)
+        mh = np.maximum(dh, bh)
+        wr = np.minimum(dw, bw) / np.maximum(mw, 1.0)
+        hr = np.minimum(dh, bh) / np.maximum(mh, 1.0)
+        tight = both & (wr >= 0.6) & (hr >= 0.5)
+        iou_thr = np.where(tight, 0.20, 0.25)
+        con_thr = np.where(tight, 0.40, 0.45)
+        center_ratio = np.where(tight, 0.55, 0.45)
+        iw = np.maximum(0.0, np.minimum(dx + dw, bx + bw) - np.maximum(dx, bx))
+        ih = np.maximum(0.0, np.minimum(dy + dh, by + bh) - np.maximum(dy, by))
+        inter = iw * ih
+        ua = dw * dh + bw * bh - inter
+        sm = np.minimum(dw * dh, bw * bh)
+        iou_m = np.where(ua > 0.0, inter / np.maximum(ua, 1e-12), 0.0)
+        con_m = np.where(sm > 0.0, inter / np.maximum(sm, 1e-12), 0.0)
+        hit = (iou_m >= iou_thr) | (con_m >= con_thr)
+        cx = (dx + dw * 0.5) - (bx + bw * 0.5)
+        cy = (dy + dh * 0.5) - (by + bh * 0.5)
+        reach = center_ratio * np.maximum(mw, mh)
+        hit |= both & (cx * cx + cy * cy <= reach * reach)
+        return hit & compat
 
     def _assign(self, tids, dets, ts: float, thr: float, by_distance: bool = False,
                 max_gap: float = BY_DIST_MAX_GAP):
-        """按预测位置给轨迹分配检测（贪心，按 IoU 从高到低或距离从近到远）。"""
+        """按预测位置给轨迹分配检测（贪心，按 IoU 从高到低或距离从近到远）。
+
+        匹配矩阵用 numpy 一次性算出（轨迹数 × 检测数，密集车流约 50×50），
+        替代原来逐对 Python 调用 iou()/判定的几千次循环。
+        """
+        nt, nd = len(tids), len(dets)
+        if nt == 0 or nd == 0:
+            return [], set(), set()
+        tracks = [self.tracks[tid] for tid in tids]
+        P = [track.predict_bbox(ts) for track in tracks]
         cands = []
-        for tid in tids:
-            track = self.tracks[tid]
-            pred = track.predict_bbox(ts)
-            for i, det in enumerate(dets):
-                if not self._compatible(track, det):
-                    continue
-                if by_distance:
-                    # IoU 接不上时（车开得快、检测跳帧或框抖动大）
-                    # 退一步用中心距离：只要预测位置够近就认为是同一辆车，
-                    # 否则轨迹会被拆成新 ID，车牌结果一起丢失。
-                    # 门限随「多久没匹配上」放宽：小目标（宽 40px）以 600px/s
-                    # 横穿时，一帧就走出半个车身，固定 0.7 倍宽度接不上。
-                    dcx = det["bbox"][0] + det["bbox"][2] * 0.5 - (pred[0] + pred[2] * 0.5)
-                    dcy = det["bbox"][1] + det["bbox"][3] * 0.5 - (pred[1] + pred[3] * 0.5)
-                    gap = max(0.0, ts - track.detect_ts)
+        if nt * nd <= self._SMALL_MAT_PAIRS:
+            # 实时车流典型规模（目标数少）：纯 Python 标量循环，避免每帧构造十几个
+            # numpy 小数组（ARM 上 np.asarray/fromiter/广播调度比标量运算慢得多）
+            if by_distance:
+                # IoU 接不上时退一步用中心距离（同 numpy 版公式）
+                for ti, t in enumerate(tracks):
+                    px, py, pw, ph = P[ti]
+                    gap = ts - t.detect_ts
+                    if gap < 0.0:
+                        gap = 0.0
                     if gap > max_gap:
                         continue
-                    grow = 1.0 + min(gap, 0.25) * 2.0
-                    # 0.45 倍框尺寸：够接住漏检一两帧/快车的小偏差，又不会把
-                    # 旁边的车（中心差近一个车身）接成同一条轨迹导致框瞬移到别的车上；
-                    # 框尺寸差一倍以上也直接拒绝（远近不同的车串号）
-                    dw, dh = det["bbox"][2], det["bbox"][3]
-                    if min(pred[2], dw) / max(pred[2], dw, 1.0) < 0.5 \
-                            or min(pred[3], dh) / max(pred[3], dh, 1.0) < 0.5:
-                        continue
-                    reach_x = max(pred[2], dw) * 0.45 * grow
-                    reach_y = max(pred[3], dh) * 0.45 * grow
-                    if abs(dcx) > reach_x or abs(dcy) > reach_y:
-                        continue
-                    cands.append(((dcx / reach_x) ** 2 + (dcy / reach_y) ** 2, tid, i))
-                else:
-                    score = iou(pred, det["bbox"])
-                    if score >= thr:
-                        cands.append((-score, tid, i))
+                    grow = 1.0 + (gap if gap < 0.25 else 0.25) * 2.0
+                    pcx = px + pw * 0.5
+                    pcy = py + ph * 0.5
+                    tcls = t.cls
+                    t_veh = tcls in VEHICLE_CLASSES
+                    for di, det in enumerate(dets):
+                        dcls = det.get("cls")
+                        if not (tcls == dcls or (t_veh and dcls in VEHICLE_CLASSES)):
+                            continue
+                        dx, dy, dw, dh = det["bbox"]
+                        pw_max = pw if pw > dw else dw
+                        ph_max = ph if ph > dh else dh
+                        pw_min = pw if pw < dw else dw
+                        ph_min = ph if ph < dh else dh
+                        if pw_min / (pw_max if pw_max > 1.0 else 1.0) < 0.5:
+                            continue
+                        if ph_min / (ph_max if ph_max > 1.0 else 1.0) < 0.5:
+                            continue
+                        dcx = (dx + dw * 0.5) - pcx
+                        dcy = (dy + dh * 0.5) - pcy
+                        rx = pw_max * 0.45 * grow
+                        ry = ph_max * 0.45 * grow
+                        if dcx > rx or dcx < -rx or dcy > ry or dcy < -ry:
+                            continue
+                        cands.append(((dcx / rx) ** 2 + (dcy / ry) ** 2, tids[ti], di))
+            else:
+                for ti, t in enumerate(tracks):
+                    px, py, pw, ph = P[ti]
+                    px2 = px + pw
+                    py2 = py + ph
+                    pa = pw * ph
+                    tcls = t.cls
+                    t_veh = tcls in VEHICLE_CLASSES
+                    for di, det in enumerate(dets):
+                        dcls = det.get("cls")
+                        if not (tcls == dcls or (t_veh and dcls in VEHICLE_CLASSES)):
+                            continue
+                        dx, dy, dw, dh = det["bbox"]
+                        iw = (px2 if px2 < dx + dw else dx + dw) - (px if px > dx else dx)
+                        if iw <= 0.0:
+                            continue
+                        ih = (py2 if py2 < dy + dh else dy + dh) - (py if py > dy else dy)
+                        if ih <= 0.0:
+                            continue
+                        inter = iw * ih
+                        union = pa + dw * dh - inter
+                        iou = inter / union if union > 0.0 else 0.0
+                        if iou >= thr:
+                            cands.append((-iou, tids[ti], di))
+        else:
+            # 密集车流（几十个目标）：沿用 numpy 整表广播
+            P = np.asarray(P, dtype=np.float64)
+            D = np.asarray([det["bbox"] for det in dets], dtype=np.float64)
+            # 类别兼容：同类或同为车辆（类名先映射成整数再比较，避免 nt×nd 次字符串比较）
+            cmap: dict = {}
+
+            def _cid(name) -> int:
+                v = cmap.get(name)
+                if v is None:
+                    v = len(cmap)
+                    cmap[name] = v
+                return v
+
+            t_ci = np.fromiter((_cid(t.cls) for t in tracks), dtype=np.int32, count=nt)
+            d_ci = np.fromiter((_cid(d.get("cls")) for d in dets), dtype=np.int32, count=nd)
+            t_veh = np.fromiter((t.cls in VEHICLE_CLASSES for t in tracks), dtype=bool, count=nt)
+            d_veh = np.fromiter((d.get("cls") in VEHICLE_CLASSES for d in dets), dtype=bool, count=nd)
+            compat = (t_veh[:, None] & d_veh[None, :]) | (t_ci[:, None] == d_ci[None, :])
+            if by_distance:
+                # IoU 接不上时（车开得快、检测跳帧或框抖动大）退一步用中心距离：
+                # 只要预测位置够近就认为是同一辆车，否则轨迹会被拆成新 ID，车牌结果一起丢失。
+                gap = np.fromiter(
+                    (max(0.0, ts - t.detect_ts) for t in tracks), dtype=np.float64, count=nt
+                )
+                valid_t = gap <= max_gap
+                grow = 1.0 + np.minimum(gap, 0.25) * 2.0
+                dcx = (D[:, 0] + D[:, 2] * 0.5)[None, :] - (P[:, 0] + P[:, 2] * 0.5)[:, None]
+                dcy = (D[:, 1] + D[:, 3] * 0.5)[None, :] - (P[:, 1] + P[:, 3] * 0.5)[:, None]
+                # 框尺寸差一倍以上直接拒绝（远近不同的车串号）
+                pw, dw_ = P[:, 2][:, None], D[:, 2][None, :]
+                ph, dh_ = P[:, 3][:, None], D[:, 3][None, :]
+                size_ok = ((np.minimum(pw, dw_) / np.maximum(np.maximum(pw, dw_), 1.0) >= 0.5)
+                           & (np.minimum(ph, dh_) / np.maximum(np.maximum(ph, dh_), 1.0) >= 0.5))
+                reach_x = np.maximum(pw, dw_) * 0.45 * grow[:, None]
+                reach_y = np.maximum(ph, dh_) * 0.45 * grow[:, None]
+                ok = (compat & valid_t[:, None] & size_ok
+                      & (np.abs(dcx) <= reach_x) & (np.abs(dcy) <= reach_y))
+                dist2 = (dcx / reach_x) ** 2 + (dcy / reach_y) ** 2
+                ti, di = np.nonzero(ok)
+                cands = [(float(dist2[t, i]), tids[t], int(i)) for t, i in zip(ti, di)]
+            else:
+                px1, py1 = P[:, 0][:, None], P[:, 1][:, None]
+                px2, py2 = (P[:, 0] + P[:, 2])[:, None], (P[:, 1] + P[:, 3])[:, None]
+                dx1, dy1 = D[:, 0][None, :], D[:, 1][None, :]
+                dx2, dy2 = (D[:, 0] + D[:, 2])[None, :], (D[:, 1] + D[:, 3])[None, :]
+                iw = np.maximum(0.0, np.minimum(px2, dx2) - np.maximum(px1, dx1))
+                ih = np.maximum(0.0, np.minimum(py2, dy2) - np.maximum(py1, dy1))
+                inter = iw * ih
+                union = (P[:, 2] * P[:, 3])[:, None] + (D[:, 2] * D[:, 3])[None, :] - inter
+                iou_m = np.where(union > 0.0, inter / np.maximum(union, 1e-12), 0.0)
+                ok = compat & (iou_m >= thr)
+                ti, di = np.nonzero(ok)
+                cands = [(-float(iou_m[t, i]), tids[t], int(i)) for t, i in zip(ti, di)]
         cands.sort(key=lambda c: c[0])
         used = set()
         taken_det = set()
@@ -874,9 +1346,10 @@ class Tracker:
         #    一辆车多输出一个位置略偏的框，若拿它去匹配失活轨迹或新建轨迹，画面里
         #    同一辆车就会出现多个框、多个 ID。
         occupied = [(det["cls"], list(det["bbox"])) for _, det in det_pairs]
-        rest_d = [d for i, d in enumerate(high)
-                  if i not in used_d
-                  and not any(self._is_duplicate(d, cls, bbox) for cls, bbox in occupied)]
+        rest_d = [d for i, d in enumerate(high) if i not in used_d]
+        if occupied and rest_d:
+            dup = self._dup_mask(rest_d, occupied)
+            rest_d = [d for d, bad in zip(rest_d, dup) if not bad]
         rest_t = [tid for tid in lost_ids if tid not in used_t]
         if rest_t and rest_d:
             pairs4, used_t4, used_d4 = self._assign(rest_t, rest_d, ts, self.iou_thr)
@@ -904,10 +1377,15 @@ class Tracker:
                      if id(det) not in matched_det_ids
                      and float(det.get("conf") or 0.0) >= self.high_thr]
         leftovers.sort(key=lambda d: -float(d.get("conf") or 0.0))
-        for det in leftovers:
-            if any(self._is_duplicate(det, cls, bbox)
-                   for cls, bbox in occupied + active_boxes):
+        pool = occupied + active_boxes
+        left_dup = self._dup_mask(leftovers, pool) if (leftovers and pool) else None
+        accepted_boxes: list = []
+        for idx, det in enumerate(leftovers):
+            if left_dup is not None and bool(left_dup[idx]):
                 continue
+            if accepted_boxes and any(self._is_duplicate(det, c, b) for c, b in accepted_boxes):
+                continue
+            accepted_boxes.append((det.get("cls"), list(det["bbox"])))
             track = Track(self._next_id, det, now)
             track.px_scale = self._px_scale()
             track.frame_dt = self._frame_dt
@@ -987,12 +1465,26 @@ class Tracker:
         # 后者（保留 id 更小/更早建立的），避免同一辆车套两个框、两个 ID 来回跳
         confirmed = sorted((t for t in self.tracks.values() if t.confirmed and t.active),
                            key=lambda t: t.id)
+        ncf = len(confirmed)
+        # 先批量算好两两重复矩阵（同 _is_duplicate 规则），避免 确认轨迹数² 次 Python 判定
+        cf_boxes = []
+        for t in confirmed:
+            try:
+                cf_boxes.append(t.predict_bbox(ts))
+            except Exception:
+                cf_boxes.append(t.bbox)
+        dup_mat = (self._dup_matrix(
+            [{"cls": t.cls, "bbox": cf_boxes[i]} for i, t in enumerate(confirmed)],
+            [(t.cls, cf_boxes[i]) for i, t in enumerate(confirmed)],
+        ) if ncf > 1 else None)
         for i, t in enumerate(confirmed):
             dup = None
-            for o in confirmed[:i]:
-                if o.active and self._is_duplicate({"cls": t.cls, "bbox": t.bbox}, o.cls, o.bbox):
-                    dup = o
-                    break
+            if dup_mat is not None:
+                row = dup_mat[i]
+                for j in range(i):
+                    if row[j] and confirmed[j].active:
+                        dup = confirmed[j]
+                        break
             if dup is not None:
                 # 保留更早的轨迹，把新轨迹已读出的车牌与相对位置并过去，
                 # 再把重复轨迹失活，画面里同一目标始终只有一个框、一个车牌框
@@ -1075,20 +1567,31 @@ class Tracker:
 
         return [t for t in self.tracks.values() if t.active]
 
-    def vehicles_needing_ocr(self, max_attempts: int = 8, min_good_conf: float = 0.6) -> list[Track]:
+    def vehicles_needing_ocr(self, max_attempts: int = 8, min_good_conf: float = 0.6,
+                             good_cooldown: float = 4.0,
+                             now: float | None = None) -> list[Track]:
         """待 OCR 的车辆：框大的（离得近）优先，车牌才可能有足够像素。
 
         已读出车牌但格式不合法或置信度偏低的轨迹继续尝试，后续更清晰的
-        帧用更高置信度的结果覆盖（不做多帧投票）。
+        帧用更高置信度的结果覆盖（不做多帧投票）。读到高置信度合法车牌后
+        进入冷却期（good_cooldown 秒），期间即使车身框变化也不再重复触发
+        NPU OCR，避免与主检测抢核把 4K 检测帧率压下去。
         """
+        ts_now = time.time() if now is None else float(now)
         items = []
         for t in self.tracks.values():
             if not (t.active and t.confirmed and t.cls in VEHICLE_CLASSES):
                 continue
+            good = bool(t.plate and t.plate_valid and t.plate_conf >= min_good_conf)
+            stale = plate_stale(t)
+            # 冷却期只限制“重复读牌”；车身框缩放/视角变化（plate_stale）时车牌相对
+            # 位置已失效，仍要允许快速重定位，否则车开近/转弯的几秒里黄框一直停在旧位置
+            if good and good_cooldown > 0 and not stale \
+                    and (ts_now - float(t.ocr_last or 0.0)) < good_cooldown:
+                continue
             # 文字还没读好，或者车身框尺寸变化较大（车牌位置可能已漂移）
-            need_text = (t.ocr_attempts < max_attempts
-                         and (not t.plate or not t.plate_valid or t.plate_conf < min_good_conf))
-            if need_text or plate_stale(t):
+            need_text = t.ocr_attempts < max_attempts and not good
+            if need_text or stale:
                 items.append(t)
         items.sort(key=lambda t: -(t.bbox[2] * t.bbox[3]))
         return items

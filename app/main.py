@@ -9,6 +9,7 @@ import logging
 import os
 import socket
 import struct
+import sys
 import threading
 import time
 from pathlib import Path
@@ -40,6 +41,29 @@ os.environ.setdefault("RKNN_LOG_LEVEL", "1")
 
 logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(name)s: %(message)s")
 log = logging.getLogger("cctv-radar")
+
+# 多线程（检测主循环 / 后台 OCR / 解码）共用 GIL 时，默认 5ms 切换间隔会让 OCR
+# 纯 Python 片段把检测线程一次阻塞最多 5ms（表现为取帧/跟踪 p95 毛刺）；缩到 1ms
+# 让检测线程更快抢回 GIL，CPU 开销增加可忽略
+try:
+    sys.setswitchinterval(0.001)
+except Exception:
+    pass
+
+try:
+    import orjson as _orjson
+except Exception:  # pragma: no cover - 环境未装 orjson 时回退标准库
+    _orjson = None
+
+
+def _json_bytes(obj) -> bytes:
+    """热点 JSON 序列化：优先 orjson（ARM64 上比标准库 json 快 5~10 倍，少占 GIL）。"""
+    if _orjson is not None:
+        try:
+            return _orjson.dumps(obj, option=_orjson.OPT_SERIALIZE_NUMPY)
+        except Exception:
+            pass
+    return json.dumps(obj, ensure_ascii=False, separators=(",", ":"), default=float).encode("utf-8")
 
 # Windows 默认定时器精度约 15ms，会让推流和 sleep 抖动；调到 1ms
 if os.name == "nt":
@@ -413,8 +437,7 @@ def _model_status() -> dict:
     return info
 
 
-@app.get("/api/status")
-def status():
+def _build_status():
     _, _, _, st = state.get()
     st["server_ts"] = time.time()
     hcodec = str((state.h264_cfg or {}).get("codec") or "")
@@ -486,6 +509,7 @@ def status():
                 "detect_stage": p._detect_stage,
                 "detect_busy": bool(getattr(p, "_detect_busy", False)),
                 "decoder": p._dec_mode,
+                "det_has_b": int(getattr(p, "_det_has_b", 0) or 0),
                 "far_pass": getattr(p, "_stat_far_pass", 0),
                 "far_det": getattr(p, "_stat_far_det", 0),
                 "det_loops": getattr(p, "_stat_det_loops", 0),
@@ -536,10 +560,46 @@ def status():
     return st
 
 
+# /api/status 响应缓存：外部监控/前端高频轮询时，状态字典拼装（sysmon/hardware/timing 等）
+# 与 JSON 序列化不再每个请求重复做一遍；0.35s 内的并发/连续轮询直接复用字节。
+# 加锁重建避免多个轮询同时 miss 时互相重复拼装（顺带减少 GIL 争抢）。
+_STATUS_CACHE_LOCK = threading.Lock()
+_STATUS_CACHE = {"t": 0.0, "body": b""}
+STATUS_CACHE_SEC = 0.35
+
+
+@app.get("/api/status")
+def status():
+    now = time.time()
+    body = _STATUS_CACHE.get("body")
+    if body and (now - float(_STATUS_CACHE.get("t") or 0.0)) < STATUS_CACHE_SEC:
+        return Response(content=body, media_type="application/json",
+                        headers={"Cache-Control": "no-store"})
+    with _STATUS_CACHE_LOCK:
+        now = time.time()
+        body = _STATUS_CACHE.get("body")
+        if body and (now - float(_STATUS_CACHE.get("t") or 0.0)) < STATUS_CACHE_SEC:
+            return Response(content=body, media_type="application/json",
+                            headers={"Cache-Control": "no-store"})
+        body = _json_bytes(_build_status())
+        _STATUS_CACHE["t"] = now
+        _STATUS_CACHE["body"] = body
+    return Response(content=body, media_type="application/json",
+                    headers={"Cache-Control": "no-store"})
+
+
 @app.get("/api/targets")
 def targets():
+    # 检测线程在 update_frame 时已把目标列表序列化成只读 bytes（state.targets_json），
+    # 外部 HTTP 高频轮询直接返回现成字节：零锁、零重复序列化、零对象遍历
+    data = getattr(state, "targets_json", None)
+    if data is not None:
+        return Response(content=data, media_type="application/json",
+                        headers={"Cache-Control": "no-store"})
     _, _, items, _ = state.get()
-    return {"targets": items, "count": len(items)}
+    return Response(content=_json_bytes({"targets": items, "count": len(items)}),
+                    media_type="application/json",
+                    headers={"Cache-Control": "no-store"})
 
 
 @app.get("/api/roadseg")
@@ -954,7 +1014,7 @@ async def ws_targets(ws: WebSocket):
                     "clock": "det",
                     "targets": [t for t in items if t.get("active")],
                 }
-            await ws.send_text(json.dumps(payload, ensure_ascii=False, separators=(",", ":")))
+            await ws.send_text(_json_bytes(payload).decode("utf-8"))
     except (WebSocketDisconnect, RuntimeError):
         pass
 
