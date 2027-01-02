@@ -100,15 +100,13 @@ inline py::array_t<uint8_t> crop_nv12_fd_bgr(int fd, int sw, int sh,
         throw std::runtime_error("crop_nv12_fd_bgr 需要 NV12 偶数对齐矩形");
     py::array_t<uint8_t> out({ch, cw, 3});
     uint8_t* dst_ptr = (uint8_t*)out.mutable_data();
-    // RGA BGR888 要求输出行跨步 4 字节对齐（即宽度 4 像素对齐）：不对齐时先输出到
-    // 临时缓冲，再逐行拷回紧凑 numpy（小图 ~0.1ms，远快于退回 PyAV 路径）
-    const int pw = (cw + 3) & ~3;
-    std::vector<uint8_t> tmp;
-    uint8_t* rga_dst = dst_ptr;
-    if (pw != cw) {
-        tmp.resize((size_t)pw * (size_t)ch * 3);
-        rga_dst = tmp.data();
-    }
+    // RGA（尤其 RK3568 的 RGA2）对 RGB888 输出行跨步对齐要求更严：直接写紧凑 numpy 或
+    // 4 像素对齐缓冲时，RGA 会按对齐后的跨步越界写，破坏 glibc 堆（free 时报
+    // “double free or corruption (!prev)”）。这里统一先写到 64 像素对齐跨步的临时
+    // 缓冲（额外留 4KB 余量），RGA 完成后再逐行拷回紧凑 numpy。
+    const int pw = (cw + 63) & ~63;
+    std::vector<uint8_t> tmp((size_t)pw * (size_t)ch * 3 + 4096, 0);
+    uint8_t* rga_dst = tmp.data();
     IM_STATUS st = IM_STATUS_FAILED;
     {
         py::gil_scoped_release rel;
@@ -121,7 +119,7 @@ inline py::array_t<uint8_t> crop_nv12_fd_bgr(int fd, int sw, int sh,
         im_rect dr{0, 0, cw, ch};
         im_rect pr{0, 0, 0, 0};
         st = improcess(s, d, p, sr, dr, pr, 0);
-        if (st == IM_STATUS_SUCCESS && pw != cw) {
+        if (st == IM_STATUS_SUCCESS) {
             for (int y = 0; y < ch; y++) {
                 std::memcpy(dst_ptr + (size_t)y * (size_t)cw * 3,
                             tmp.data() + (size_t)y * (size_t)pw * 3,
