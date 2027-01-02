@@ -78,17 +78,38 @@ def device_info() -> dict:
     return data
 
 
-def device_model() -> str:
-    """当前设备机型：显式 CCTV_DEVICE_MODEL > 安装绑定 .cctv_device.json >
-    板卡型号 /proc/device-tree/model > CLOUD_DEVICE_ID。
+def hw_spec() -> dict:
+    """硬件规格：SoC（CPU 型号）、NPU 核数、内存容量（MB / GB）。
 
-    安装时 tools/probe_hardware.py --write 会把探测到的机型归一后写入 .cctv_device.json，
-    优先读它可避免设备树写法差异导致匹配不到云端模板；注意 CLOUD_DEVICE_ID 是设备实例
-    标识（start.sh 默认取主机名），不代表机型，只作最后兜底。
+    优先读安装绑定 .cctv_device.json，缺失字段时回退 app.hardware 的硬件画像。
+    同一款板卡可能有不同配置（内存/NPU 核数/SoC），模板按「型号名-CPU型号-NPU核数-内存」区分。
     """
-    raw = os.getenv("CCTV_DEVICE_MODEL", "").strip()
-    if raw:
-        return _norm_name(raw)
+    info = device_info()
+    soc = str(info.get("soc") or info.get("platform") or "").strip().lower()
+    try:
+        npu_cores = int(info.get("npu_cores") or 0)
+    except (TypeError, ValueError):
+        npu_cores = 0
+    try:
+        mem_mb = int(info.get("mem_mb") or info.get("mem_total_mb") or 0)
+    except (TypeError, ValueError):
+        mem_mb = 0
+    if not (soc and npu_cores and mem_mb):
+        try:
+            from . import hardware
+
+            hp = hardware.profile()
+            soc = soc or str(hp.get("soc") or hp.get("platform") or "").strip().lower()
+            npu_cores = npu_cores or int(hp.get("npu_cores") or 0)
+            mem_mb = mem_mb or int(hp.get("mem_total_mb") or 0)
+        except Exception:
+            pass
+    mem_gb = int(round(mem_mb / 1024.0)) if mem_mb > 0 else 0
+    return {"soc": soc, "npu_cores": npu_cores, "mem_mb": mem_mb, "mem_gb": mem_gb}
+
+
+def _model_base() -> str:
+    """型号名（不含配置后缀）：安装绑定 > 板卡型号 > CLOUD_DEVICE_ID > 平台名。"""
     bound = str(device_info().get("device_model") or "").strip()
     if bound:
         return _norm_name(bound)
@@ -108,6 +129,23 @@ def device_model() -> str:
         return _norm_name(edge_infer.platform_name())
     except Exception:
         return ""
+
+
+def device_model() -> str:
+    """设备完整型号 = 型号名-CPU型号，如 NanoPi-M5-rk3576。
+
+    NPU 核数随 CPU/SoC 固定（rk3568=1 核、rk3576=2 核、rk3588=3 核），内存占用实测不足 50%
+    不影响选型，因此只用「型号名-CPU型号」区分云端设备模板；
+    显式设置 CCTV_DEVICE_MODEL 时原样归一返回（作为管理员手工覆盖模板 key）。
+    """
+    raw = os.getenv("CCTV_DEVICE_MODEL", "").strip()
+    if raw:
+        return _norm_name(raw)
+    base = _model_base()
+    soc = hw_spec()["soc"]
+    if base and soc and soc not in base.lower():
+        return f"{base}-{soc}"
+    return base or soc
 
 
 def platform_name() -> str:
@@ -243,22 +281,16 @@ def applied_signature() -> tuple[str, str, float]:
 
 
 def adapt_info() -> dict:
-    """硬件适配版本摘要：机型+平台+NPU 核数 + 已应用的云端模板固化时间与 det 模型版本。"""
+    """硬件适配版本摘要：完整型号（型号名-CPU-NPU核数-内存）+ 已应用的云端模板固化时间与 det 模型版本。"""
     plan = load()
     info = device_info()
     model = device_model()
+    spec = hw_spec()
     plat = str(info.get("platform") or "").strip().lower() or platform_name()
-    try:
-        npu_cores = int(info.get("npu_cores") or 0)
-    except (TypeError, ValueError):
-        npu_cores = 0
     finalized = float(plan.get("finalized_at") or 0.0)
     det = template_model("det") or {}
     adapted = finalized > 0
-    parts = [f"{model}/{plat}" if (model or plat) else ""]
-    if npu_cores > 0:
-        parts.append(f"{npu_cores}核")
-    label = "/".join(p for p in parts if p)
+    label = model or ""
     if adapted:
         label += f" · 模板已固化（{time.strftime('%m-%d %H:%M', time.localtime(finalized))}）"
     else:
@@ -266,7 +298,10 @@ def adapt_info() -> dict:
     return {
         "device_model": model,
         "platform": plat,
-        "npu_cores": npu_cores,
+        "soc": spec["soc"],
+        "npu_cores": spec["npu_cores"],
+        "mem_mb": spec["mem_mb"],
+        "mem_gb": spec["mem_gb"],
         "profile": str(info.get("profile") or ""),
         "adapted": adapted,
         "template_finalized_at": finalized,

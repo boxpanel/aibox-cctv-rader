@@ -1965,8 +1965,9 @@ function renderStatus(st) {
   if (adaptEl) {
     adaptEl.textContent = ad.label || "--";
     adaptEl.title = [
-      ad.device_model && ad.platform ? `${ad.device_model}/${ad.platform}` : "",
+      ad.device_model || "",
       ad.npu_cores ? `NPU ${ad.npu_cores} 核` : "",
+      ad.mem_gb ? `内存 ${ad.mem_gb}G` : "",
       ad.profile || "",
       ad.adapted
         ? `模板固化 ${new Date(ad.template_finalized_at * 1000).toLocaleString()}`

@@ -388,7 +388,10 @@ import urllib.request
 try:
     with open(sys.argv[1], encoding="utf-8") as f:
         info = json.load(f)
-    model = str(info.get("device_model") or "")
+    base = str(info.get("device_model") or "")
+    soc = str(info.get("soc") or info.get("platform") or "").strip().lower()
+    # 完整型号 = 型号名-CPU型号（NPU 核数随 CPU 固定，内存不作为区分维度）
+    model = f"{base}-{soc}" if (base and soc and soc not in base.lower()) else (base or soc)
     plat = str(info.get("platform") or "")
     query = urllib.parse.urlencode({"device_model": model, "platform": plat})
     url = sys.argv[2].rstrip("/") + "/api/label/device/template?" + query
