@@ -31,7 +31,7 @@ from . import relay as relay_mod
 from . import sysmon
 from .camera_src import camera_source
 from .detector import DET_WEIGHTS
-from .ocr import PLATE_RE
+from . import plate_rules as plate_rules_mod
 from .pipeline import Pipeline, get_detector, is_image_path
 from .state import state
 
@@ -734,8 +734,8 @@ def plate_image(tid: int):
 def plate_correct(req: CorrectRequest):
     """人工纠正车牌并同步上报云端，作为精准标注样本用于训练。"""
     text = "".join(req.text.strip().upper().split())
-    if not (len(text) in (7, 8) and PLATE_RE.match(text)):
-        raise HTTPException(400, "车牌格式不合法（省份简称 + 字母 + 4~5 位字母数字）")
+    if not plate_rules_mod.text_ok(text):
+        raise HTTPException(400, "车牌格式不合法（按当前车牌国家规则校验：CN/KR/JP）")
     color = req.color.strip()
     if color and color not in ("黑色", "蓝色", "绿色", "白色", "黄色"):
         raise HTTPException(400, "未知车牌颜色")

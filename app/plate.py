@@ -24,6 +24,7 @@ from pathlib import Path
 import cv2
 import numpy as np
 
+from . import plate_rules as _pr
 from .timing import SegmentTimer
 
 log = logging.getLogger(__name__)
@@ -58,12 +59,13 @@ SCAN_BANDS = ((0.30, 0.75), (0.55, 1.0))
 WEAK_CONF_RATIO = 0.5
 WEAK_LIMIT = 20
 
-PLATE_CHARS = (
-    "#京沪津渝冀晋蒙辽吉黑苏浙皖闽赣鲁豫鄂湘粤桂琼川贵云藏陕甘青宁新"
-    "学警港澳挂使领民航危0123456789ABCDEFGHJKLMNPQRSTUVWXYZ险品"
-)
-PROVINCES = set("京沪津渝冀晋蒙辽吉黑苏浙皖闽赣鲁豫鄂湘粤桂琼川贵云藏陕甘青宁新")
-SUFFIX = set("挂学警领使港澳")
+# 车牌字符集与格式规则按国家独立（app/plate_rules.py）：实际识别字符集由当前
+# 车牌识别模型 meta（charset/chars）决定，取不到时回退 PLATE_COUNTRY。
+# PLATE_CHARS/PROVINCES/SUFFIX 保留为 CN 默认常量以兼容旧引用，内部编解码统一用
+# _pr.active_charset() / _pr.rule_country()。
+PLATE_CHARS = _pr.PLATE_CHARSETS["CN"]
+PROVINCES = _pr.CN_PROVINCES
+SUFFIX = _pr.CN_SUFFIX
 COLORS = ["黑色", "蓝色", "绿色", "白色", "黄色"]
 MEAN, STD = 0.588, 0.193
 
@@ -168,7 +170,7 @@ def _new_native_runner(path: Path, is_det: bool):
         mask = _plate_core_mask_int()
         if is_det:
             return mod.PlateDetectorNative(str(path), mask)
-        return mod.PlateRecognizerNative(str(path), mask, list(PLATE_CHARS))
+        return mod.PlateRecognizerNative(str(path), mask, list(_pr.active_charset()))
     except Exception as exc:
         log.warning("车牌%s原生零拷贝初始化失败，回退 Python rknnlite: %s",
                     "检测" if is_det else "识别", exc)
@@ -446,11 +448,22 @@ def _load_recognizer(device, weights_path: Path):
     from .plate_net import myNet_ocr_color
 
     ckpt = torch.load(str(weights_path), map_location=device)
+    state = ckpt.get("state_dict", ckpt)
+    # 输出类别数（字符集长度）以权重为准，兼容 CN/KR/JP 各自字符集
+    num_classes = 0
+    try:
+        w = state.get("newCnn.weight") if hasattr(state, "get") else None
+        if w is not None:
+            num_classes = int(w.shape[0])
+    except Exception:
+        num_classes = 0
+    if num_classes <= 0:
+        num_classes = len(_pr.active_charset())
     net = myNet_ocr_color(
-        num_classes=len(PLATE_CHARS), export=True,
+        num_classes=num_classes, export=True,
         cfg=ckpt.get("cfg"), color_num=len(COLORS),
     )
-    net.load_state_dict(ckpt["state_dict"], strict=False)
+    net.load_state_dict(state, strict=False)
     return net.to(device).eval()
 
 
@@ -843,24 +856,26 @@ def _forward_edge(roi: np.ndarray):
     inp = _rec_input(roi, _edge_rec_kind)
     with _lock:
         outs = _edge_rec.infer(inp)
+    chars_str = _pr.active_charset()
+    n_chars = len(chars_str)
     chars = None
     colors = None
     for out in outs:
         arr = np.asarray(out)
-        if arr.ndim >= 1 and arr.shape[-1] == len(PLATE_CHARS):
+        if arr.ndim >= 1 and arr.shape[-1] == n_chars:
             chars = arr
         elif arr.ndim >= 1 and arr.shape[-1] == len(COLORS):
             colors = arr
     if chars is None or colors is None:
         chars, colors = np.asarray(outs[0]), np.asarray(outs[1])
-    probs = _softmax(chars.reshape(-1, len(PLATE_CHARS)), axis=-1)
+    probs = _softmax(chars.reshape(-1, n_chars), axis=-1)
     cprobs = _softmax(colors.reshape(-1, len(COLORS)), axis=-1)
     idx = probs.argmax(-1)
     p_all = probs[np.arange(len(idx)), idx]
     text, confs, prev = "", [], 0
     for i, k in enumerate(idx):
-        if k != 0 and k != prev:
-            text += PLATE_CHARS[int(k)]
+        if k != 0 and k != prev and int(k) < n_chars:
+            text += chars_str[int(k)]
             confs.append(float(p_all[i]))
         prev = k
     conf = min(confs) if confs else 0.0
@@ -886,10 +901,12 @@ def _forward(roi: np.ndarray):
     idx = idx.view(-1).cpu().numpy()
     prob = prob.view(-1).cpu().numpy()
 
+    chars_str = _pr.active_charset()
+    n_chars = len(chars_str)
     text, confs, prev = "", [], 0
     for i, k in enumerate(idx):
-        if k != 0 and k != prev:
-            text += PLATE_CHARS[k]
+        if k != 0 and k != prev and int(k) < n_chars:
+            text += chars_str[int(k)]
             confs.append(float(prob[i]))
         prev = k
     conf = min(confs) if confs else 0.0
@@ -897,11 +914,28 @@ def _forward(roi: np.ndarray):
 
 
 def _score(text: str, conf: float, color: str = "") -> float:
-    """结果打分：省份汉字、挂/学/警后缀、7~8 位标准长度、颜色与牌型一致都加分。"""
+    """结果打分：按国家（CN/KR/JP）给格式合法、长度合理的候选加分。"""
     score = conf
-    if text and text[0] in PROVINCES:
+    code = _pr.rule_country()
+    if code != "CN":
+        if _pr.text_ok(text, code):
+            score += 0.06
+        n = len(text)
+        if code == "KR":
+            if 7 <= n <= 8:
+                score += 0.02
+            elif n >= 9:
+                score -= 0.12
+        else:  # JP：地区名(1~4)+分类号(2~3)+假名(1)+序号(4) ≈ 8~12 位
+            if 8 <= n <= 12:
+                score += 0.02
+            elif n > 12:
+                score -= 0.12
+        return score
+    # CN：省份汉字、挂/学/警后缀、7~8 位标准长度、颜色与牌型一致都加分
+    if text and text[0] in _pr.CN_PROVINCES:
         score += 0.06
-    if text and text[-1] in SUFFIX:
+    if text and text[-1] in _pr.CN_SUFFIX:
         score += 0.03
     n = len(text)
     if 7 <= n <= 8:
@@ -1035,20 +1069,8 @@ def _native_jpeg(roi: np.ndarray) -> bytes:
 
 
 def _text_ok(text: str) -> bool:
-    """严格校验：省份简称 + 字母 + 4~5 位字母数字（7 位普通牌 / 8 位新能源牌）。"""
-    if len(text) not in (7, 8):
-        return False
-    if text[0] not in PROVINCES:
-        return False
-    if not ("A" <= text[1] <= "Z"):
-        return False
-    body = text[2:]
-    for ch in body:
-        if not ("0" <= ch <= "9" or "A" <= ch <= "Z" or ch in SUFFIX):
-            return False
-    if len(text) == 8 and any(ch in SUFFIX for ch in body):
-        return False
-    return sum(ch.isdigit() for ch in text) >= 2
+    """严格格式校验：按当前车牌国家规则（CN/KR/JP，见 app/plate_rules.py）。"""
+    return _pr.text_ok(text)
 
 
 def _iou(a, b) -> float:

@@ -14,6 +14,7 @@ import time
 
 import cv2
 
+from . import plate_rules as _pr
 from .timing import SegmentTimer
 
 log = logging.getLogger(__name__)
@@ -26,11 +27,11 @@ _lock = threading.Lock()
 # 通用 OCR 推理串行化：OCR 线程与高清样本上报线程可能同时触发兜底识别
 _infer_lock = threading.Lock()
 
-# 蓝牌/黄牌：省份简称 + 字母 + 5~6 位字母数字；新能源 8 位
-PLATE_RE = re.compile(r"^[\u4e00-\u9fa5][A-Z][A-Z0-9]{4,6}$")
+# 车牌格式按国家独立（见 app/plate_rules.py）；PLATE_RE 保留为 CN 中国车牌正则以兼容旧引用
+PLATE_RE = _pr.PLATE_PATTERNS["CN"]
 
-# 合法车牌汉字：省份简称 + 挂/学/警/领/使
-PLATE_CHINESE = set("京津沪渝冀豫云辽黑湘皖鲁新苏浙赣鄂桂甘晋蒙陕吉闽贵粤青藏川宁琼港澳台挂学警领使")
+# 合法车牌汉字：省份简称 + 挂/学/警/领/使（CN 通用 OCR 兜底判断用）
+PLATE_CHINESE = _pr.CN_PLATE_CHINESE
 
 # 输入长边归一化尺寸：车牌字符太小读不出，太大又拖慢检测
 OCR_LONG_SIDE = 640
@@ -48,22 +49,8 @@ def _generic_ocr_enabled() -> bool:
 
 
 def _looks_like_plate(text: str) -> bool:
-    """车牌形态判断。允许缺省份汉字的局部结果（如 V269桂），但排除车型尾标（GLC260）。"""
-    if PLATE_RE.match(text):
-        return True
-    if not 5 <= len(text) <= 8:
-        return False
-    digits = sum(ch.isdigit() for ch in text)
-    letters = sum("A" <= ch <= "Z" for ch in text)
-    chinese = sum("\u4e00" <= ch <= "\u9fa5" for ch in text)
-    # 车牌最多一个汉字（省份或「挂/学/警」），「限速100」这类贴字会被排除
-    if chinese > 1 or digits < 3:
-        return False
-    if chinese == 1:
-        # 汉字必须是合法车牌汉字，避免「电250019」这类误读
-        return any(ch in PLATE_CHINESE for ch in text)
-    # 没有汉字时多半漏读了省份：要求字母开头且数字不少于 4 位
-    return letters >= 1 and text[0].isalpha() and digits >= 4
+    """车牌形态判断（按当前车牌国家规则：CN/KR/JP，见 app/plate_rules.py）。"""
+    return _pr.looks_like(text)
 
 
 def ocr_available() -> bool:
@@ -467,13 +454,14 @@ def _read_plate_crop_ocr(crop, offset, min_conf: float = 0.3):
     if not results:
         return None
 
+    pat = _pr.pattern_for()
     best = None
     for box, text, conf in list(results) + _merge_boxes(results):
-        clean = re.sub(r"[^A-Z0-9\u4e00-\u9fa5]", "", str(text).upper())
+        clean = re.sub(r"[^A-Z0-9\u4e00-\u9fff\u3040-\u30ff\uac00-\ud7a3]", "", str(text).upper())
         conf = float(conf)
         if not _looks_like_plate(clean) or conf < min_conf:
             continue
-        score = conf + (0.6 if PLATE_RE.match(clean) else 0.0)
+        score = conf + (0.6 if pat.match(clean) else 0.0)
         if best is None or score > best[0]:
             xs = [float(p[0]) / scale for p in box]
             ys = [float(p[1]) / scale for p in box]
@@ -489,7 +477,7 @@ def _read_plate_crop_ocr(crop, offset, min_conf: float = 0.3):
     return {
         "text": best[1],
         "ok": True,
-        "valid": bool(PLATE_RE.match(best[1])) and best[2] >= 0.55,
+        "valid": bool(pat.match(best[1])) and best[2] >= 0.55,
         "conf": round(best[2], 3),
         "bbox": [round(float(v), 1) for v in best[3]],
         "image": _plate_preview(orig, best[4]),
