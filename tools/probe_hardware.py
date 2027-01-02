@@ -145,6 +145,7 @@ def write_profile(out_dir: Path, data: dict) -> None:
         "arch": str(hw.get("arch") or ""),
         "device_kind": str(hw.get("device_kind") or rt.get("device_kind") or "cpu"),
         "npu_cores": int(hw.get("npu_cores") or rt.get("npu_cores") or 0),
+        "mem_mb": int(hw.get("mem_total_mb") or 0),
         "profile": str(rt.get("profile") or hw.get("profile") or ""),
         "backend": str(rt.get("backend") or ""),
         "decode": str(rt.get("decode") or ""),
