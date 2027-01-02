@@ -49,7 +49,7 @@ def _generic_ocr_enabled() -> bool:
 
 
 def _looks_like_plate(text: str) -> bool:
-    """车牌形态判断（按当前车牌国家规则：CN/KR/JP，见 app/plate_rules.py）。"""
+    """车牌形态判断（按当前车牌国家规则：CN/KR，见 app/plate_rules.py）。"""
     return _pr.looks_like(text)
 
 

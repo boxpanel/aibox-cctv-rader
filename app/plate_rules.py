@@ -1,9 +1,8 @@
 # -*- coding: utf-8 -*-
-"""车牌字符集与格式规则（按国家独立：CN 中国 / KR 韩国 / JP 日本）。
+"""车牌字符集与格式规则（按国家独立：CN 中国 / KR 韩国）。
 
 - CN：中国蓝/黄/绿牌，省份简称 + 字母 + 5~6 位（7/8 位）
 - KR：韩国牌，2~3 位数字 + 韩文 + 4 位数字（7/8 位，旧牌可带 2 字地区前缀）
-- JP：日本牌，地区名（汉字/假名）+ 2~3 位分类号 + 平假名 + 4 位数字
 
 字符集 index 0 固定为 CTC blank（'#'）；客户端 app/plate_rules.py 与云端
 server/label_rules.py 的 PLATE_CHARSETS 必须逐字一致（同一国家共用同一份字符集）。
@@ -30,12 +29,6 @@ PLATE_CHARSETS: dict[str, str] = {
         "#0123456789아바사자가나다라마거너더러머버서어저고노도로모보소오조구누두루무부수우주하허호"
         "울산대인천광전경기강원충북남제배"
     ),
-    "JP": (
-        "#0123456789あいうえおかきくけこさすせそたちつてとなにぬねのはひふへほまみむめもやゆよらりるれろわをんヶ"
-        "札幌函館旭川室蘭釧路帯広北見青森八戸盛岡宮城仙台平泉秋田山形庄内福島会津郡水土浦ば宇都那須前橋高崎口所沢熊谷千葉銚子成柏習志野"
-        "袖東京品練馬足立王多摩神奈横浜相模湘南梨甲府長松本新潟富石金井岐阜飛騨静沼愛知名古屋豊三河重滋賀大阪和兵庫姫良歌鳥取根徳"
-        "香媛九州筑佐分鹿児沖縄"
-    ),
 }
 
 CN_PROVINCES = set("京沪津渝冀晋蒙辽吉黑苏浙皖闽赣鲁豫鄂湘粤桂琼川贵云藏陕甘青宁新")
@@ -45,13 +38,11 @@ CN_PLATE_CHINESE = set("京津沪渝冀豫云辽黑湘皖鲁新苏浙赣鄂桂�
 PLATE_PATTERNS: dict[str, re.Pattern] = {
     "CN": re.compile(r"^[\u4e00-\u9fa5][A-Z][A-Z0-9]{4,6}$"),
     "KR": re.compile(r"^(?:[가-힣]{2})?\d{2,3}[가-힣]\d{4}$"),
-    "JP": re.compile(r"^[\u4e00-\u9fff\u3040-\u30ff]{1,4}\d{2,3}[\u3040-\u309f]\d{4}$"),
 }
 
 _COUNTRY_ALIASES = {
     "CN": "CN", "CHN": "CN", "CHINA": "CN",
     "KR": "KR", "KOR": "KR", "KOREA": "KR",
-    "JP": "JP", "JPN": "JP", "JAPAN": "JP",
 }
 _DEFAULT = "CN"
 
@@ -133,8 +124,6 @@ def text_ok(text: str, code: str | None = None) -> bool:
     t = str(text or "")
     if c == "KR":
         return bool(PLATE_PATTERNS["KR"].match(t))
-    if c == "JP":
-        return bool(PLATE_PATTERNS["JP"].match(t))
     # CN：省份简称 + 字母 + 4~5 位字母数字（7 位普通牌 / 8 位新能源牌）
     if len(t) not in (7, 8):
         return False
@@ -164,14 +153,6 @@ def looks_like(text: str, code: str | None = None) -> bool:
         hangul = sum("가" <= ch <= "힣" for ch in t)
         other = len(t) - digits - hangul
         return digits >= 5 and hangul <= 2 and other == 0
-    if c == "JP":
-        if not 6 <= len(t) <= 12:
-            return False
-        digits = sum(ch.isdigit() for ch in t)
-        kana = sum("\u3040" <= ch <= "\u30ff" for ch in t)
-        kanji = sum("\u4e00" <= ch <= "\u9fff" for ch in t)
-        other = len(t) - digits - kana - kanji
-        return digits >= 4 and kana >= 1 and other == 0
     # CN（原逻辑）：允许缺省份汉字的局部结果（如 V269桂），排除车型尾标（GLC260）
     if not 5 <= len(t) <= 8:
         return False

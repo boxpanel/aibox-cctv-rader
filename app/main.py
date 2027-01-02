@@ -735,7 +735,7 @@ def plate_correct(req: CorrectRequest):
     """人工纠正车牌并同步上报云端，作为精准标注样本用于训练。"""
     text = "".join(req.text.strip().upper().split())
     if not plate_rules_mod.text_ok(text):
-        raise HTTPException(400, "车牌格式不合法（按当前车牌国家规则校验：CN/KR/JP）")
+        raise HTTPException(400, "车牌格式不合法（按当前车牌国家规则校验：CN/KR）")
     color = req.color.strip()
     if color and color not in ("黑色", "蓝色", "绿色", "白色", "黄色"):
         raise HTTPException(400, "未知车牌颜色")

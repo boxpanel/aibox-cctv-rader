@@ -4,7 +4,7 @@
 # 支持两种执行方式：
 #   1. 远程一键（推荐）：curl -fsSL https://raw.githubusercontent.com/boxpanel/aibox-cctv-rader/main/install.sh | bash
 #      - 自动克隆/更新仓库到 ~/aibox-cctv-rader（目录已存在时自动 git pull，不会报错）
-#   2. 仓库内执行：bash install.sh [--port=端口] [--cloud=云端地址] [--country=CN|KR|JP] [--no-sudo] [--skip-rknn]
+#   2. 仓库内执行：bash install.sh [--port=端口] [--cloud=云端地址] [--country=CN|KR] [--no-sudo] [--skip-rknn]
 #
 # 安装内容：
 #   - Web 服务依赖 → 项目 venv 虚拟环境
@@ -12,7 +12,7 @@
 #       瑞芯微开发板（RK3568/RK3588 等）：板端精简依赖 + rknn-toolkit-lite2
 #   - 交互设定 Web 页面端口（默认 8443，写入 .cctv_port）
 #   - 交互设定云端模型服务器地址（写入 .cctv_cloud，启动后自动按平台拉取模型）
-#   - 交互选择车牌国家 CN/KR/JP（写入 .cctv_country，客户端固定按该国家上报/拉取模型）
+#   - 交互选择车牌国家 CN/KR（写入 .cctv_country，客户端固定按该国家上报/拉取模型）
 #   - 不设置登录账号和密码，浏览器打开页面即可使用
 #   - 开机自启（systemd）与全局命令 cctv-radar / cctv-radar-stop / cctv-radar-uninstall
 # ============================================================
@@ -80,7 +80,7 @@ for arg in "$@"; do
     --port=*)    SET_PORT="${arg#*=}" ;;
     --cloud=*)   SET_CLOUD="${arg#*=}" ;;
     --country=*) SET_COUNTRY="${arg#*=}" ;;
-    *) echo "未知参数：$arg（可用：--port=端口 / --cloud=云端地址 / --country=CN|KR|JP / --no-sudo / --skip-rknn）" ;;
+    *) echo "未知参数：$arg（可用：--port=端口 / --cloud=云端地址 / --country=CN|KR / --no-sudo / --skip-rknn）" ;;
   esac
 done
 
@@ -357,16 +357,16 @@ if [ -f "$SCRIPT_DIR/.cctv_country" ]; then
   if [ -n "$OLD_COUNTRY" ]; then DEFAULT_COUNTRY="$OLD_COUNTRY"; fi
 fi
 echo "  车牌国家：客户端按该国家上报车牌样本/训练归档，并自动下载对应国家的车牌模型。"
-echo "            可选：CN=中国 / KR=韩国 / JP=日本；之后修改 .cctv_country 并重启服务即可更换。"
+echo "            可选：CN=中国 / KR=韩国；之后修改 .cctv_country 并重启服务即可更换。"
 if [ -n "$SET_COUNTRY" ]; then
   COUNTRY="$SET_COUNTRY"
 else
-  ask_value "  车牌国家 [CN/KR/JP，默认 ${DEFAULT_COUNTRY}]: " "$DEFAULT_COUNTRY"
+  ask_value "  车牌国家 [CN/KR，默认 ${DEFAULT_COUNTRY}]: " "$DEFAULT_COUNTRY"
   COUNTRY="$ASK_VALUE"
 fi
 COUNTRY="$(printf '%s' "$COUNTRY" | tr -d '[:space:]' | tr '[:lower:]' '[:upper:]')"
 case "$COUNTRY" in
-  CN|KR|JP) ;;
+  CN|KR) ;;
   *)
     echo "  国家代码无效（${COUNTRY:-空}），已使用默认 CN"
     COUNTRY="CN" ;;

@@ -449,7 +449,7 @@ def _load_recognizer(device, weights_path: Path):
 
     ckpt = torch.load(str(weights_path), map_location=device)
     state = ckpt.get("state_dict", ckpt)
-    # 输出类别数（字符集长度）以权重为准，兼容 CN/KR/JP 各自字符集
+    # 输出类别数（字符集长度）以权重为准，兼容 CN/KR 各自字符集
     num_classes = 0
     try:
         w = state.get("newCnn.weight") if hasattr(state, "get") else None
@@ -914,23 +914,17 @@ def _forward(roi: np.ndarray):
 
 
 def _score(text: str, conf: float, color: str = "") -> float:
-    """结果打分：按国家（CN/KR/JP）给格式合法、长度合理的候选加分。"""
+    """结果打分：按国家（CN/KR）给格式合法、长度合理的候选加分。"""
     score = conf
     code = _pr.rule_country()
-    if code != "CN":
+    if code == "KR":
         if _pr.text_ok(text, code):
             score += 0.06
         n = len(text)
-        if code == "KR":
-            if 7 <= n <= 8:
-                score += 0.02
-            elif n >= 9:
-                score -= 0.12
-        else:  # JP：地区名(1~4)+分类号(2~3)+假名(1)+序号(4) ≈ 8~12 位
-            if 8 <= n <= 12:
-                score += 0.02
-            elif n > 12:
-                score -= 0.12
+        if 7 <= n <= 8:
+            score += 0.02
+        elif n >= 9:
+            score -= 0.12
         return score
     # CN：省份汉字、挂/学/警后缀、7~8 位标准长度、颜色与牌型一致都加分
     if text and text[0] in _pr.CN_PROVINCES:
@@ -1069,7 +1063,7 @@ def _native_jpeg(roi: np.ndarray) -> bytes:
 
 
 def _text_ok(text: str) -> bool:
-    """严格格式校验：按当前车牌国家规则（CN/KR/JP，见 app/plate_rules.py）。"""
+    """严格格式校验：按当前车牌国家规则（CN/KR，见 app/plate_rules.py）。"""
     return _pr.text_ok(text)
 
 
