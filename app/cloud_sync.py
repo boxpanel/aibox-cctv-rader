@@ -1737,6 +1737,34 @@ def _local_model_fingerprints() -> dict:
     return out
 
 
+def _perf_snapshot() -> dict:
+    """本机当前实测耗时/帧率快照（随模型指纹上报，服务端固化模板时作为该硬件参考性能）。"""
+    try:
+        from .state import state
+
+        _, _, _, st = state.get()
+        det = None
+        try:
+            from . import pipeline as _pipeline_mod
+
+            det = getattr(_pipeline_mod, "_detector", None)
+        except Exception:
+            det = None
+        hw = list(getattr(det, "input_hw", ()) or ())
+        w, h = int(st.get("width") or 0), int(st.get("height") or 0)
+        return {
+            "det_infer_ms": round(float(getattr(det, "last_infer_ms", 0.0) or 0.0), 1),
+            "detect_fps": round(float(st.get("detect_fps") or 0.0), 1),
+            "fps": round(float(st.get("fps") or 0.0), 1),
+            "stream": f"{w}x{h}" if w > 0 and h > 0 else "",
+            "model_input": [int(hw[0]), int(hw[1])] if len(hw) == 2 else [],
+            "target_count": int(st.get("target_count") or 0),
+            "measured_at": time.time(),
+        }
+    except Exception:
+        return {}
+
+
 def report_model_status() -> bool:
     """向云端上报本机当前加载的模型指纹（POST /api/label/devices/model），失败不抛异常。"""
     if not CLOUD_URL:
@@ -1770,6 +1798,7 @@ def report_model_status() -> bool:
             "accelerator": info["accelerator"],
             "country": PLATE_COUNTRY,
             "hardware": hw,
+            "perf": _perf_snapshot(),
             "models": _local_model_fingerprints(),
         }
         resp = _session().post(f"{CLOUD_URL}/api/label/devices/model", json=body,
