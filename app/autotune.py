@@ -617,6 +617,12 @@ class AutoTuner:
         self._reset_acc()
 
     # ---------- 控制与状态 ----------
+    def is_locked(self) -> bool:
+        """是否已收敛进入锁定监测（日常可降低边缘/贴合采样频率）。"""
+        with self._lock:
+            return self._state == "locked"
+
+
     def control(self, enabled: bool | None = None, reset: bool = False,
                 reoptimize: bool = False) -> dict:
         now = time.time()

@@ -268,13 +268,15 @@ def _plate_crop_from_bbox(crop, bbox, offset):
     return crop[y1:y2, x1:x2].copy(), (ox + x1, oy + y1)
 
 
-def read_plate_crop(crop, offset, min_conf: float = 0.3, hint=None, locate_only: bool = False):
+def read_plate_crop(crop, offset, min_conf: float = 0.3, hint=None, locate_only: bool = False,
+                    fd_ctx=None):
     """对车辆区域做车牌识别：先定位车牌，再识别文字。
 
     hint 为上一轮定位到的车牌框（整帧坐标）：先用它做一次单帧 CRNN 快速
     识别，通过就不再重跑车牌检测；否则走完整流程。
     locate_only=True：只刷新车牌位置（已读好车牌，车身框缩放/视角变化时用），
     只跑车牌检测不跑 CRNN，返回带 det_conf 的纯位置结果（text 为空）。
+    fd_ctx 非空时（NV12 fd 零拷贝源帧）车牌定位可用 RGA 直接裁帧 fd。
     车牌模型没读出高置信度有效号码时，用通用 OCR 兜底（优先在检测到的
     车牌小图上识别，再退回车辆下半区）；仍然读不出，就把检测到的车牌
     位置返回（前端可以先画出车牌框）。
@@ -287,7 +289,7 @@ def read_plate_crop(crop, offset, min_conf: float = 0.3, hint=None, locate_only:
         cands = []
         try:
             from . import plate as plate_mod
-            cands = plate_mod.locate_crop(crop, offset)
+            cands = plate_mod.locate_crop(crop, offset, fd_ctx=fd_ctx)
         except Exception as exc:
             log.warning("车牌位置刷新失败: %s", exc)
         _timer.add("专用模型", time.perf_counter() - t0)
@@ -348,7 +350,7 @@ def read_plate_crop(crop, offset, min_conf: float = 0.3, hint=None, locate_only:
     t1 = time.perf_counter()
     try:
         from . import plate as plate_mod
-        results = plate_mod.recognize_crop(crop, offset)
+        results = plate_mod.recognize_crop(crop, offset, fd_ctx=fd_ctx)
     except Exception as exc:
         log.warning("车牌模型识别失败: %s", exc)
         results = []

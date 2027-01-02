@@ -2,6 +2,7 @@
 """轻量 IoU 跟踪器：给目标分配稳定 ID，并缓存车牌结果避免重复 OCR。"""
 from __future__ import annotations
 
+import logging
 import math
 import os
 import time
@@ -16,7 +17,47 @@ from .motion import (
     FLOW_TRUST_RATIO,
 )
 
+_log = logging.getLogger(__name__)
+
 VEHICLE_CLASSES = {"car", "motorcycle", "bus", "truck", "bicycle"}
+
+# ---------- 断框/换号排查诊断（默认关闭，线上无开销） ----------
+# 开启方式（二选一，运行中可随时开关，无需重启）：
+#   - 环境变量 CCTV_TRACK_DIAG=1
+#   - 创建标记文件 /tmp/cctv_track_diag.on（touch/rm 即可开关）
+# 打开后日志前缀 [TRACK_DIAG]，事件：CREATE(新 ID 建立) / NEW_VISIBLE(新 ID 确认显示)
+# / HIDE(确认车辆失活=界面框消失) / RECOVER(失活轨迹按原 ID 接回)。
+DIAG_FILE = "/tmp/cctv_track_diag.on"
+TRACK_DIAG = str(os.environ.get("CCTV_TRACK_DIAG", "")).strip().lower() in ("1", "true", "on", "yes")
+_DIAG_RATE = 80  # 每秒最多输出条数，避免密集车流刷屏
+_diag_acc = {"sec": 0, "n": 0, "skip": 0}
+
+
+def _diag_on() -> bool:
+    return TRACK_DIAG or os.path.exists(DIAG_FILE)
+
+
+def _diag_emit(msg: str) -> None:
+    now = time.time()
+    sec = int(now)
+    if sec != _diag_acc["sec"]:
+        if _diag_acc["skip"]:
+            _log.info("[TRACK_DIAG] (限速省略上一秒 %d 条)", _diag_acc["skip"])
+        _diag_acc["sec"] = sec
+        _diag_acc["n"] = 0
+        _diag_acc["skip"] = 0
+    if _diag_acc["n"] >= _DIAG_RATE:
+        _diag_acc["skip"] += 1
+        return
+    _diag_acc["n"] += 1
+    _log.info("[TRACK_DIAG] %s", msg)
+
+
+def _diag_box(b) -> str:
+    try:
+        return "({:.0f},{:.0f},{:.0f},{:.0f})".format(*(float(b[i]) for i in range(4)))
+    except Exception:
+        return "(-)"
 
 
 def _load_fast_match():
@@ -32,7 +73,20 @@ def _load_fast_match():
     return None
 
 
+def _load_fast_core():
+    """加载 C++ Tracker Core（rk_fast_det.so 的 TrackerCore）；缺失时回退 Python 实现。"""
+    try:
+        from .fastdet import _load_pybind
+        mod = _load_pybind()
+        if mod is not None and hasattr(mod, "TrackerCore"):
+            return mod
+    except Exception:
+        pass
+    return None
+
+
 _FAST_MATCH = _load_fast_match()
+_FAST_CORE = _load_fast_core()
 STALE_SEC = 12.0  # 失活轨迹保留时长：够画面里短暂遮挡后重连，又不至于无限堆积
 EXTRAP_MAX_SEC = 0.25  # 单次快照最多外推多久：漏检期间速度沿用旧值，推太久框会飞
 # 反向回推上限：显示流开了同步缓冲（CCTV_SYNC_BUFFER_MS）后，推送目标时刻
@@ -402,6 +456,30 @@ class Track:
         self._static = False
         # 预测框缓存 (ts, bbox)：同帧多处查询复用，更新检测/参数时置空
         self._pred_cache = None
+        # C++ Tracker Core 句柄：非 None 时 KF 预测/更新走原生实现（数值与 Python 版等价）
+        self._core_ref = None
+
+    def _apply_core_state(self, st) -> None:
+        """用 C++ core 输出的轨迹状态同步 Python 侧镜像字段（约 18 个标量）。"""
+        self.bbox = [float(st[1]), float(st[2]), float(st[3]), float(st[4])]
+        self.vel = [float(st[5]), float(st[6])]
+        self.active = bool(st[7])
+        self.confirmed = bool(st[8])
+        self.hits = int(st[9])
+        self.frames = int(st[10])
+        self.detect_ts = float(st[11])
+        self.last_seen = float(st[12])
+        self.first_seen = float(st[13])
+        self._static = bool(st[14])
+        self.px_scale = float(st[15])
+        self.frame_dt = float(st[16])
+        self.vel_ts = float(st[17])
+        self.cls = str(st[18])
+        # 车身尺寸变化速度：OCR 抓快照时按它缩放车牌相对位置（relay._queue_ocr 读取）
+        self._kf_w.vel = float(st[19])
+        self._kf_h.vel = float(st[20])
+        self._kf_t = self.detect_ts
+        self._pred_cache = None
 
     def predict_bbox(self, ts: float) -> list[float]:
         # 同一时刻的预测框在跟踪匹配/查重/快照/外推推送里会被反复问多次（密集车流
@@ -409,6 +487,30 @@ class Track:
         c = self._pred_cache
         if c is not None and c[0] == ts:
             return c[1]
+        core = self._core_ref
+        if core is not None:
+            # 光流位移仍由 Python 运动线程异步算好，这里只查缓存；KF/CMC/限幅在 C++ 内完成
+            shx = shy = 0.0
+            has_shift = False
+            if FLOW_ENABLED and self._motion is not None and self.active \
+                    and self.cls in VEHICLE_CLASSES:
+                gap = ts - self.detect_ts
+                if FLOW_MIN_GAP <= gap <= FLOW_MAX_GAP:
+                    try:
+                        sh = self._motion.local_shift(self.bbox, self.detect_ts, ts, tid=self.id)
+                    except TypeError:
+                        try:
+                            sh = self._motion.local_shift(self.bbox, self.detect_ts, ts)
+                        except Exception:
+                            sh = None
+                    except Exception:
+                        sh = None
+                    if sh is not None:
+                        shx, shy = float(sh[0]), float(sh[1])
+                        has_shift = True
+            res = core.predict_bbox(self.id, float(ts), shx, shy, has_shift)
+            self._pred_cache = (ts, res)
+            return res
         res = self._predict_bbox(ts)
         self._pred_cache = (ts, res)
         return res
@@ -849,7 +951,12 @@ class Tracker:
         # 建轨门槛：刚出现的检测框要连续 CONFIRM_HITS 帧匹配上才算真目标。
         # 单帧误检（远景小目标、树影、反光）不再产生一闪而过的 ID，ID 数量
         # 会明显下降，车牌缓存也不会被噪声轨迹挤掉。
-        self.confirm_hits = 3
+        self.confirm_hits = 4
+        try:
+            from . import device_plan
+            self.confirm_hits = int(device_plan.confirm_hits(self.confirm_hits))
+        except Exception:
+            pass
         # 车辆最小宽度（源分辨率像素）：小于它的车不建轨，见 update()
         self.min_vehicle_w = min_vehicle_w
         self.tracks: dict[int, Track] = {}
@@ -872,9 +979,34 @@ class Tracker:
         self._q_hide_n = 0
         self._q_new_n = 0
         self._q_veh_n = 0
+        # C++ Tracker Core：KF 预测/更新、匹配、静止锁、去重、生命周期全部下沉到原生扩展；
+        # 扩展不存在（板端尚未重编译）或 TRACK_RAW 模式时回退 Python 实现。
+        self._core = None
+        self._core_fs = None
+        if _FAST_CORE is not None and not TRACK_RAW:
+            try:
+                fw = float(frame_size[0]) if frame_size else 0.0
+                fh = float(frame_size[1]) if frame_size else 0.0
+                self._core = _FAST_CORE.TrackerCore(
+                    float(iou_thr), float(self.high_thr), float(self.low_iou_thr),
+                    int(self.confirm_hits), fw, fh, float(max_lost),
+                    float(KF_Q_POS), float(KF_R_POS), bool(CMC_ENABLED))
+                self._core_fs = (fw, fh)
+            except Exception:
+                _log.debug("C++ TrackerCore 初始化失败，回退 Python 实现", exc_info=True)
+                self._core = None
+        if self._core is not None:
+            _log.info("C++ TrackerCore 已启用（KF/匹配/静止锁/生命周期下沉）")
 
     def apply_kf_params(self) -> None:
         """把当前模块级 KF_Q_POS / KF_R_POS 同步到已有轨迹的滤波器。"""
+        core = self._core
+        if core is not None:
+            try:
+                core.set_kf_params(float(KF_Q_POS), float(KF_R_POS))
+                core.apply_kf_params()
+            except Exception:
+                _log.debug("C++ TrackerCore 应用 KF 参数失败", exc_info=True)
         try:
             tracks = list(self.tracks.values())
         except Exception:
@@ -891,6 +1023,12 @@ class Tracker:
 
     def quality_totals(self) -> dict:
         """返回单调累计的质量计数，供自动校准按窗口差分。"""
+        core = self._core
+        if core is not None:
+            try:
+                return core.quality_totals()
+            except Exception:
+                _log.debug("C++ TrackerCore 质量统计读取失败", exc_info=True)
         return {
             "lag_sum": self._q_lag_sum, "lag_n": self._q_lag_n,
             "jit_sum": self._q_jit_sum, "jit_n": self._q_jit_n,
@@ -1305,8 +1443,277 @@ class Tracker:
             pairs.append((tid, dets[i]))
         return pairs, used, taken_det
 
+    def _update_core(self, detections: list[dict], now: float, ts: float) -> list[Track]:
+        """C++ Tracker Core 路径：数值与轨迹生命周期由原生扩展计算，Python 只同步镜像字段
+        并处理车牌投影、类别标签、OCR/雷达等附加状态。"""
+        core = self._core
+        fs = self.frame_size
+        fw = float(fs[0]) if fs and len(fs) >= 2 else 0.0
+        fh = float(fs[1]) if fs and len(fs) >= 2 else 0.0
+        if (fw, fh) != self._core_fs:
+            core.set_frame_size(fw, fh)
+            self._core_fs = (fw, fh)
+        motion = self.motion
+        if motion is not None:
+            try:
+                self.cam_vel = motion.get_cam_vel()
+            except Exception:
+                pass
+        cam_now = self.cam_vel
+        for _t in self.tracks.values():
+            _t._motion = motion if _t.active else None
+            _t._cam_now = cam_now
+        if FLOW_ENABLED and motion is not None:
+            try:
+                self.prefetch_flow(ts)
+            except Exception:
+                pass
+        min_w = self.min_vehicle_w
+        if min_w > 0:
+            detections = [
+                d for d in detections
+                if d.get("cls") not in VEHICLE_CLASSES or d["bbox"][2] >= min_w
+                or d.get("source") == "far"
+            ]
+        # 诊断快照：core.update 之前记录每条轨迹的预测框/失活状态，用于解释新 ID 为何没接上旧轨迹
+        diag_snap = None
+        if _diag_on():
+            try:
+                diag_snap = {}
+                for tid, t in self.tracks.items():
+                    diag_snap[int(tid)] = {
+                        "cls": str(t.cls or ""),
+                        "conf": float(t.conf or 0.0),
+                        "bbox": [float(v) for v in t.bbox],
+                        "pred": [float(v) for v in t.predict_bbox(ts)],
+                        "gap": max(0.0, float(ts - t.detect_ts)),
+                        "active": bool(t.active),
+                        "confirmed": bool(t.confirmed),
+                    }
+            except Exception:
+                diag_snap = None
+        res = core.update(
+            detections, float(now), float(ts),
+            float(cam_now[0]), float(cam_now[1]), motion is not None,
+        )
+        dets = detections
+        self._frame_dt = float(res["frame_dt"])
+        self._last_ts = ts
+        states = res["states"]
+        prev_cls = {int(tid): t.cls for tid, t in self.tracks.items()}
+        # 新建轨迹：Python Track 只做车牌/OCR 等附加字段的壳，数值状态随后由 core 同步覆盖
+        for tid, di in res["created"]:
+            det = dets[di]
+            track = Track(int(tid), det, now)
+            track._core_ref = core
+            track.px_scale = self._px_scale()
+            track.frame_dt = self._frame_dt
+            track.detect_ts = ts
+            track.first_detect_ts = ts
+            track.vel_ts = ts
+            track._kf_t = ts
+            track._motion = motion
+            track._cam_now = cam_now
+            track._cam_at_det = list(cam_now)
+            track.confirmed = self.confirm_hits <= 1
+            self.tracks[int(tid)] = track
+        # 同步全部轨迹数值状态
+        for st in states:
+            tid = int(st[0])
+            t = self.tracks.get(tid)
+            if t is None:
+                continue
+            t._core_ref = core
+            t._apply_core_state(st)
+        # 已接受匹配：附加字段更新（车牌投影 / 置信度 / 保留原标签规则）
+        for tid, di in res["pairs"]:
+            tid = int(tid)
+            t = self.tracks.get(tid)
+            if t is None:
+                continue
+            det = dets[di]
+            t._motion = motion
+            t._cam_now = cam_now
+            t.frame_dt = self._frame_dt
+            t._cam_at_det = list(cam_now)
+            project_plate(t)
+            t.conf = det["conf"]
+            cls = det.get("cls")
+            if cls:
+                prev = prev_cls.get(tid)
+                coco_branch = (det.get("source") == "coco"
+                               and cls in VEHICLE_CLASSES
+                               and prev in VEHICLE_CLASSES)
+                if coco_branch:
+                    # 单帧误判不改标签：只有 core 投票切换了类别才更新显示标签
+                    if t.cls != prev:
+                        t.label = CN_NAMES.get(t.cls, det.get("label") or t.cls)
+                else:
+                    t.cls = cls
+                    t.label = det["label"]
+        # 已确认重复轨迹合并：把新轨迹已读出的车牌与相对位置并到更早的轨迹
+        for tid_drop, tid_keep in res["dedup"]:
+            t = self.tracks.get(int(tid_drop))
+            dup = self.tracks.get(int(tid_keep))
+            if t is None or dup is None:
+                continue
+            if t.plate and not dup.plate:
+                dup.plate, dup.plate_conf, dup.plate_valid = t.plate, t.plate_conf, t.plate_valid
+                dup.plate_jpeg = t.plate_jpeg
+                dup.plate_votes = list(t.plate_votes or [])
+            if (t.plate_quad_rel or t.plate_rel) and not (dup.plate_quad_rel or dup.plate_rel):
+                dup.plate_quad_rel = t.plate_quad_rel
+                dup.plate_rel = t.plate_rel
+                dup.plate_quad_rel_target = t.plate_quad_rel_target
+                dup.plate_rel_target = t.plate_rel_target
+                dup.plate_rel_t = t.plate_rel_t
+                dup.plate_ref_w = t.plate_ref_w
+                dup.plate_ref_h = t.plate_ref_h
+                dup.plate_bbox = t.plate_bbox
+                dup.plate_quad = t.plate_quad
+                project_plate(dup)
+            t.active = False
+        for tid in res["removed"]:
+            self.tracks.pop(int(tid), None)
+        if diag_snap is not None:
+            try:
+                self._diag_core_events(diag_snap, detections, res, ts)
+            except Exception:
+                pass
+        return [t for t in self.tracks.values() if t.active]
+
+    def _diag_core_events(self, snap: dict, dets: list[dict], res: dict, ts: float) -> None:
+        """断框/换号诊断（仅 _diag_on() 时调用）：把新建 ID、失活、找回事件和附近检测一起写日志。"""
+        pairs = res.get("pairs") or ()
+        matched = {int(tid) for tid, _ in pairs}
+        matched_det = {int(di): int(tid) for tid, di in pairs}
+        post = {}
+        for st in res.get("states") or ():
+            post[int(st[0])] = (bool(st[7]), bool(st[8]), float(st[11]))
+        n_det = len(dets)
+        n_low = sum(1 for d in dets if float(d.get("conf") or 0.0) < self.high_thr)
+        # 1) 新 ID 建立：看当帧未匹配旧轨迹与它的 IoU/距离/间隔，判断为何没接上
+        for tid, di in res.get("created") or ():
+            tid = int(tid)
+            di = int(di)
+            if not (0 <= di < n_det):
+                continue
+            d = dets[di]
+            cands, stat = self._diag_near(d.get("bbox"), snap, matched)
+            _diag_emit(
+                "CREATE id=%d cls=%s conf=%.3f box=%s n_det=%d n_low=%d "
+                "unmatched_active=%d lost_le2s=%d lost_gt2s=%d cands=[%s]"
+                % (tid, d.get("cls"), float(d.get("conf") or 0.0),
+                   _diag_box(d.get("bbox")), n_det, n_low,
+                   stat["act"], stat["l2"], stat["lgt"], cands))
+        # 2) 新 ID 首次确认（连续命中达标，开始在前端可见）
+        for tid, (act, conf, _dts) in post.items():
+            if not conf:
+                continue
+            prev = snap.get(tid)
+            if prev is not None and prev.get("confirmed"):
+                continue
+            t = self.tracks.get(tid)
+            _diag_emit(
+                "NEW_VISIBLE id=%d cls=%s conf=%.3f box=%s hits=%d"
+                % (tid, getattr(t, "cls", "") or "",
+                   float(getattr(t, "conf", 0.0) or 0.0),
+                   _diag_box(getattr(t, "bbox", None)),
+                   int(getattr(t, "hits", 0) or 0)))
+        # 3) 失活：已确认车辆从可显示变为隐藏（界面框消失的时刻）
+        for tid, s in snap.items():
+            if not (s["confirmed"] and s["active"]):
+                continue
+            st = post.get(tid)
+            if st is None or st[0] or tid in matched:
+                continue
+            near = self._diag_det_near(s["pred"], dets, matched_det)
+            _diag_emit(
+                "HIDE id=%d cls=%s last_conf=%.3f gap=%.3f bbox=%s pred=%s "
+                "n_det=%d n_low=%d near_det=[%s]"
+                % (tid, s["cls"], s["conf"], max(0.0, float(ts - st[2])),
+                   _diag_box(s["bbox"]), _diag_box(s["pred"]),
+                   n_det, n_low, near))
+        # 4) 找回：失活轨迹按原 ID 重新接上
+        for tid in matched:
+            s = snap.get(tid)
+            if s is None or s["active"]:
+                continue
+            t = self.tracks.get(tid)
+            _diag_emit(
+                "RECOVER id=%d cls=%s gap=%.3f conf=%.3f"
+                % (tid, s["cls"], s["gap"],
+                   float(getattr(t, "conf", 0.0) or 0.0)))
+
+    @staticmethod
+    def _diag_near(dbbox, snap: dict, matched: set, limit: int = 3):
+        """新框与未匹配旧轨迹（活跃+失活）的最近候选：IoU/归一化中心距/间隔。"""
+        db = [float(v) for v in (dbbox or [0, 0, 0, 0])[:4]]
+        dcx = db[0] + db[2] * 0.5
+        dcy = db[1] + db[3] * 0.5
+        stat = {"act": 0, "l2": 0, "lgt": 0}
+        rows = []
+        for tid, s in snap.items():
+            if tid in matched:
+                continue
+            if s["active"]:
+                stat["act"] += 1
+            elif s["gap"] <= 2.0:
+                stat["l2"] += 1
+            else:
+                stat["lgt"] += 1
+            pr = s["pred"]
+            i = iou(db, pr)
+            mx = max(db[2], pr[2], 1.0)
+            my = max(db[3], pr[3], 1.0)
+            nd = math.hypot((dcx - (pr[0] + pr[2] * 0.5)) / mx,
+                            (dcy - (pr[1] + pr[3] * 0.5)) / my)
+            if i <= 0.01 and nd >= 1.2:
+                continue
+            rows.append((-i, nd, tid, s))
+        rows.sort(key=lambda r: (r[0], r[1]))
+        parts = [
+            "id%d/%s/act%d/conf%.2f/gap%.2f/iou%.2f/dist%.2f"
+            % (tid, s["cls"], 1 if s["active"] else 0, s["conf"], s["gap"],
+               -negi, nd)
+            for negi, nd, tid, s in rows[:limit]
+        ]
+        return (", ".join(parts) or "-"), stat
+
+    @staticmethod
+    def _diag_det_near(pred, dets: list[dict], matched_det: dict, limit: int = 2) -> str:
+        """轨迹预测框附近的本帧检测框（含置信度与已匹配去向），判断是漏检还是框没被用上。"""
+        pcx = pred[0] + pred[2] * 0.5
+        pcy = pred[1] + pred[3] * 0.5
+        rows = []
+        for di, d in enumerate(dets):
+            db = [float(v) for v in (d.get("bbox") or [0, 0, 0, 0])[:4]]
+            i = iou(db, pred)
+            mx = max(db[2], pred[2], 1.0)
+            my = max(db[3], pred[3], 1.0)
+            nd = math.hypot(((db[0] + db[2] * 0.5) - pcx) / mx,
+                            ((db[1] + db[3] * 0.5) - pcy) / my)
+            if i <= 0.01 and nd >= 1.2:
+                continue
+            rows.append((-i, nd, di, d))
+        rows.sort(key=lambda r: (r[0], r[1]))
+        parts = []
+        for negi, nd, di, d in rows[:limit]:
+            m = matched_det.get(di)
+            parts.append(
+                "d%d/%s/conf%.2f/iou%.2f/dist%.2f/matched_to=%s"
+                % (di, d.get("cls") or "", float(d.get("conf") or 0.0),
+                   -negi, nd, ("id%d" % m) if m is not None else "-"))
+        return ", ".join(parts) or "-"
+
     def update(self, detections: list[dict], now: float, ts: float | None = None) -> list[Track]:
         ts = now if ts is None else ts
+        if self._core is not None:
+            try:
+                return self._update_core(detections, now, ts)
+            except Exception:
+                _log.exception("C++ TrackerCore 更新失败")
+                raise
         motion = self.motion
         if motion is not None:
             try:

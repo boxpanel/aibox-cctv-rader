@@ -80,6 +80,10 @@ int fastdet_feed(void* h, const uint8_t* data, int len, int64_t pts_ms, int key)
 int fastdet_wait(void* h, int timeout_ms, FastDetBox* boxes, int max_boxes,
                  int* out_count, int64_t* out_pts_ms);
 
+/* 最近一次 fastdet_wait 返回结果的后处理完成时刻（CLOCK_MONOTONIC，毫秒）；
+ * Python 用 perf_counter()*1000 相减得到真实「结果就绪→Python 取帧」等待耗时。 */
+double fastdet_last_ready_ms(void* h);
+
 /* 读取累计统计与平均耗时，返回 0。 */
 int fastdet_stats(void* h, FastDetStats* st);
 
@@ -96,6 +100,17 @@ int fastdet_get_snapshot(void* h, uint8_t* dst, int capacity,
 int fastdet_get_snapshot_near(void* h, int64_t want_pts_ms, int64_t max_dist_ms,
                               uint8_t* dst, int capacity,
                               int* out_w, int* out_h, int64_t* out_pts_ms);
+
+/* 零拷贝抓帧：直接返回环形缓存槽位的 dma-buf fd（NV12，无 CPU 拷贝），供 RGA 裁剪。
+ * 槽位带引用计数，抓取期间写线程不会复用该槽位；用完必须调用 retain/release 配对释放。
+ *   fastdet_grab_frame_fd 成功返回 1，out_fd/out_slot 可用于后续 RGA 与释放；
+ *   fastdet_retain_frame_fd 对已抓取槽位追加一个引用（同批多任务共用一帧）；
+ *   fastdet_release_frame_fd 释放一个引用。 */
+int fastdet_grab_frame_fd(void* h, int64_t want_pts_ms, int64_t max_dist_ms,
+                          int* out_fd, int* out_w, int* out_h,
+                          int64_t* out_pts_ms, int* out_slot);
+int fastdet_retain_frame_fd(void* h, int slot);
+int fastdet_release_frame_fd(void* h, int slot);
 
 #ifdef __cplusplus
 }

@@ -19,6 +19,7 @@ struct DetectFrame {
     int64_t pts_ms = 0;
     int32_t src_w = 0;
     int32_t src_h = 0;
+    double ready_ms = 0.0;  // 后处理完成/结果入队时刻（CLOCK_MONOTONIC，ms）
     std::vector<DetectBox> boxes;
 };
 
@@ -63,6 +64,8 @@ public:
     virtual void request_snapshot() = 0;
     virtual int get_snapshot(uint8_t* dst, size_t cap, int* out_w, int* out_h,
                              int64_t* out_pts) = 0;
+    // 最近返回结果的后处理完成时刻（CLOCK_MONOTONIC ms），用于真实取帧等待耗时
+    virtual double last_ready_ms() const { return 0.0; }
 };
 
 #endif  // DETECTOR_BACKEND_H

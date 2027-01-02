@@ -244,7 +244,9 @@ def _crop_roi_yuv420p(vf, bbox):
     """从 yuv420p AV 帧直接裁出车辆区域并转 BGR，避免整帧转换。
 
     按 extract_region 相同的边距裁剪，但只读 Y/U/V 平面里 ROI 对应的切片，
-    再拼成一块 yuv420p 交给 PyAV 转 BGR（与整帧转换裁剪逐像素一致）。
+    拼成一块 yuv420p 后交给 cv2 转 BGR。板端实测 PyAV swscale 每块 ROI
+    需 2.6~3.8ms（还要构造 AV 帧），cv2 仅 0.16~0.83ms，像素差 ≤3（多为 0~1），
+    对 OCR 精度无影响（E2E 回归见 OPTIMIZATION.md）。
     返回 (crop, (x0, y0))；ROI 太小时返回 (None, (0, 0))。
     """
     x, y, w, h = (int(v) for v in bbox)
@@ -268,16 +270,42 @@ def _crop_roi_yuv420p(vf, bbox):
     y_plane = np.frombuffer(yp, dtype=np.uint8).reshape(yp.height, yp.line_size)
     cw, ch = rw // 2, rh // 2
     cx0, cy0 = x0 // 2, y0 // 2
-    # 连续内存布局：Y 平面后紧跟 U、V 平面
-    out = np.empty(rh * rw * 3 // 2, dtype=np.uint8)
-    out[:rh * rw].reshape(rh, rw)[:] = y_plane[y0:y1, x0:x1]
+    # 连续内存布局：Y 平面后紧跟 U、V 平面（I420 = yuv420p）
+    out = np.empty((rh * 3 // 2, rw), dtype=np.uint8)
+    out[:rh] = y_plane[y0:y1, x0:x1]
+    flat = out.reshape(-1)
     for idx, base in ((1, rh * rw), (2, rh * rw + ch * cw)):
         p = planes[idx]
         uv = np.frombuffer(p, dtype=np.uint8).reshape(p.height, p.line_size)
-        out[base:base + ch * cw].reshape(ch, cw)[:] = uv[cy0:cy0 + ch, cx0:cx0 + cw]
-    frame = av.VideoFrame.from_ndarray(out.reshape(rh * 3 // 2, rw), format="yuv420p")
-    crop = frame.reformat(format="bgr24").to_ndarray()
-    return crop.copy(), (x0, y0)
+        flat[base:base + ch * cw].reshape(ch, cw)[:] = uv[cy0:cy0 + ch, cx0:cx0 + cw]
+    crop = cv2.cvtColor(out, cv2.COLOR_YUV2BGR_I420)
+    return crop, (x0, y0)
+
+
+def _crop_roi_fd(info: dict, bbox):
+    """从零拷贝抓到的 NV12 dma-buf 帧直接经 RGA 裁出车辆区域并转 BGR。
+
+    边距与 _crop_roi_yuv420p 一致（x±10%、y±12%），坐标按 NV12 要求向外偶数对齐。
+    返回 (crop, (x0, y0))；原生模块不可用或 RGA 失败返回 (None, (0, 0))，由调用方回退。
+    """
+    from . import plate as plate_mod
+    x, y, w, h = (int(v) for v in bbox)
+    fw, fh = int(info["w"]), int(info["h"])
+    pad_x = int(w * 0.10)
+    pad_y = int(h * 0.12)
+    x0 = max(0, x - pad_x) & ~1
+    y0 = max(0, y - pad_y) & ~1
+    x1 = min(fw, x + w + pad_x)
+    y1 = min(fh, y + h + pad_y)
+    x1 = min(fw, (x1 + 1) & ~1)
+    y1 = min(fh, (y1 + 1) & ~1)
+    rw, rh = x1 - x0, y1 - y0
+    if rw < 12 or rh < 12:
+        return None, (0, 0)
+    crop = plate_mod._rga_crop_nv12_bgr(info["fd"], fw, fh, x0, y0, rw, rh)
+    if crop is None or getattr(crop, "size", 0) == 0:
+        return None, (0, 0)
+    return crop, (x0, y0)
 
 
 def _frame_to_bgr(frame, width: int, height: int) -> np.ndarray:
@@ -494,6 +522,9 @@ class RelayPipeline(threading.Thread):
         self._fast_h = 0
         self._fast_failed = False
         self._fast_error = ""
+        # 原生引擎当前加载的模型 sha：模型热替换后与 detector.weight_sha 不一致时重建引擎
+        self._fast_sha = ""
+        self._fast_rebuilding = False
         # 流程耗时（/api/status.pipeline_timing）：送检时间戳→取到结果的实际延迟，
         # 以及 Python 侧各阶段耗时 EMA，供前端卡片栏显示整条链路
         self._feed_wall: dict[int, float] = {}
@@ -504,7 +535,17 @@ class RelayPipeline(threading.Thread):
         self._cpp_prev: dict[str, tuple[int, float]] = {}
         self._dbg_tracks = 0
         # 自动校准：在线监测框贴合/滞后/抖动并自优化跟踪与显示平滑参数
-        self._autotuner = AutoTuner(on_apply=self._apply_autotune)
+        _at_env = os.environ.get("CCTV_AUTOTUNE", "").strip()
+        if _at_env:
+            _at_on = _at_env.lower() not in ("0", "off", "false", "no")
+        else:
+            try:
+                from . import device_plan
+
+                _at_on = bool(device_plan.runtime_value("autotune", True))
+            except Exception:
+                _at_on = True
+        self._autotuner = AutoTuner(on_apply=self._apply_autotune, enabled=_at_on)
         self._at_thread: threading.Thread | None = None
         self._at_next_edge = 0.0
         self._at_edge_diag: dict = {"try": 0, "snap": 0, "boxes": 0, "offs": 0,
@@ -739,6 +780,7 @@ class RelayPipeline(threading.Thread):
             self._fast_w = int(det_w)
             self._fast_h = int(det_h)
             self._fast_error = ""
+            self._fast_sha = str(getattr(detector, "weight_sha", "") or "")
             log.info("原生零拷贝检测管线已启用: profile=%s cores=%d 检测流 %dx%d crop=%s",
                      backend.profile or "-", int(self._fast_cfg.get("npu_cores") or 1),
                      det_w, det_h, crop or "全帧")
@@ -750,11 +792,46 @@ class RelayPipeline(threading.Thread):
 
     def _release_fastdet(self) -> None:
         eng, self._fast = self._fast, None
+        self._fast_sha = ""
         if eng is not None:
             try:
                 eng.close()
             except Exception:
                 pass
+
+    def _reload_fast_if_needed(self, detector) -> None:
+        """检测模型热替换后重建原生零拷贝引擎。
+
+        云端热更新只替换 Python 侧 Detector 的 runner；原生引擎在创建时已把 .rknn
+        加载进 NPU 上下文，不重建就会继续用开播时的旧模型（框偏移/抖动一直不消失），
+        直到重新起流。重建期间置 _fast_rebuilding，让解码线程暂停送包。
+        """
+        if self._fast is None or self._fast_rebuilding:
+            return
+        cur_sha = str(getattr(detector, "weight_sha", "") or "")
+        if not cur_sha or not self._fast_sha or cur_sha == self._fast_sha:
+            return
+        old_sha = self._fast_sha
+        codec = str(self._codec_name or "h264")
+        det_w, det_h = int(self._fast_w or 0), int(self._fast_h or 0)
+        log.info("检测模型已热更新（%s -> %s），重建原生零拷贝检测管线…", old_sha, cur_sha)
+        self._fast_rebuilding = True
+        try:
+            time.sleep(0.05)  # 等解码线程当前这次 push_frame 返回，避免关闭时仍在喂包
+            self._release_fastdet()
+            self._fast_failed = False
+            self._fast_error = ""
+            self._apply_fastdet(detector)
+            self._fast_init(detector, codec, det_w, det_h)
+        except Exception as exc:
+            log.warning("重建原生零拷贝检测管线异常: %s", exc)
+        finally:
+            self._fast_rebuilding = False
+        if self._fast is not None:
+            log.info("原生零拷贝检测管线已切换到新模型（sha %s）", self._fast_sha or cur_sha)
+        else:
+            log.warning("原生零拷贝检测管线未恢复，暂用 Python 检测路径: %s",
+                        self._fast_error or "未知错误")
 
     def fast_info(self) -> dict:
         info = {"enabled": self._fast is not None, "error": self._fast_error,
@@ -849,14 +926,21 @@ class RelayPipeline(threading.Thread):
         data = None
         pts = 0
         try:
-            with self._snap_lock:
-                while not self.stop_event.is_set() and time.time() < deadline:
-                    snap = eng.get_snapshot()
-                    if snap is not None:
-                        data, pts = snap
-                        break
-                    eng.request_snapshot()
-                    time.sleep(0.003)
+            # 优先从环形缓存取最近帧（已有 30Hz NV12 缓存），避免按需快照再做一次 RGA 拷贝
+            near = getattr(eng, "get_snapshot_near", None)
+            if near is not None:
+                snap = near(-1, 0)
+                if snap is not None:
+                    data, pts = snap
+            if data is None:
+                with self._snap_lock:
+                    while not self.stop_event.is_set() and time.time() < deadline:
+                        snap = eng.get_snapshot()
+                        if snap is not None:
+                            data, pts = snap
+                            break
+                        eng.request_snapshot()
+                        time.sleep(0.003)
         except Exception as exc:
             dg["err"] = f"snap:{type(exc).__name__}"
             return
@@ -946,8 +1030,17 @@ class RelayPipeline(threading.Thread):
         prev_q = None
         prev_ts = 0.0
         next_edge = 0.0
+        edge_env = (os.environ.get("CCTV_AUTOTUNE_EDGE_SEC") or "").strip()
         while not self.stop_event.is_set():
             now = time.time()
+            at = self._autotuner
+            # 关闭自动校准（页面开关或 CCTV_AUTOTUNE=0）时不再做边缘/贴合取样与快照拷贝
+            if not bool(getattr(at, "enabled", True)):
+                prev_tracker = None
+                prev_q = None
+                prev_ts = 0.0
+                self.stop_event.wait(0.5)
+                continue
             try:
                 trk = self._tracker
                 if trk is not None and hasattr(trk, "quality_totals"):
@@ -958,20 +1051,29 @@ class RelayPipeline(threading.Thread):
                     cur = trk.quality_totals()
                     if prev_q is not None:
                         delta = {k: cur.get(k, 0) - prev_q.get(k, 0) for k in cur}
-                        self._autotuner.record_tracker(delta, now - prev_ts, now)
+                        at.record_tracker(delta, now - prev_ts, now)
                     prev_q = cur
                     prev_ts = now
             except Exception:
                 log.debug("自动校准采集轨迹指标失败", exc_info=True)
             if now >= next_edge:
-                next_edge = now + 0.6
+                edge_sec = 0.6
+                try:
+                    if edge_env:
+                        edge_sec = max(0.2, float(edge_env))
+                    elif at.is_locked():
+                        # 收敛锁定后只做低成本监测：采样周期放宽，减少后台 CPU/快照开销
+                        edge_sec = 1.5
+                except Exception:
+                    edge_sec = 0.6
+                next_edge = now + edge_sec
                 try:
                     self._autotune_edge_sample()
                 except Exception:
                     log.debug("自动校准边缘采样失败", exc_info=True)
             try:
-                self._autotuner.edge_expected = self._fast is not None
-                self._autotuner.tick(now)
+                at.edge_expected = self._fast is not None
+                at.tick(now)
             except Exception:
                 log.debug("自动校准推进失败", exc_info=True)
             self.stop_event.wait(0.3)
@@ -1120,16 +1222,22 @@ class RelayPipeline(threading.Thread):
             dec_s = self._stat_or_fallback("dec_ms", dec_fb)
             if eng is not None:
                 em, ep, ej = eng
-                dv = dec_s["ms"] or dec_fb
-                rv = rga_s["ms"] or rga_fb
-                iv = infer_s["ms"] or infer_fb
-                pv = post_s["ms"] or post_fb
-                wait_s = {
-                    "ms": round(max(0.0, em - (dv + rv + iv + pv)), 2),
-                    "p95": round(max(0.0, ep - (dv + rv + iv + pv)), 2),
-                    "jitter": round(ej, 2),
-                }
                 eng_s = {"ms": round(em, 2), "p95": round(ep, 2), "jitter": round(ej, 2)}
+                # 优先用 C++ 记录的「结果入队时刻 → Python 取到」真实等待样本；
+                # 旧版用 engine_p95 - 各段均值会混入解码/推理/RGA 的尾部方差，虚高十几毫秒
+                pk = self._win_stat("pick_wait_ms")
+                if pk is not None:
+                    wait_s = self._stat_fields(pk)
+                else:
+                    dv = dec_s["ms"] or dec_fb
+                    rv = rga_s["ms"] or rga_fb
+                    iv = infer_s["ms"] or infer_fb
+                    pv = post_s["ms"] or post_fb
+                    wait_s = {
+                        "ms": round(max(0.0, em - (dv + rv + iv + pv)), 2),
+                        "p95": round(max(0.0, ep - (dv + rv + iv + pv)), 2),
+                        "jitter": round(ej, 2),
+                    }
             else:
                 wait_s = {"ms": None, "p95": None, "jitter": None}
                 eng_s = self._stat_or_fallback("engine_ms")
@@ -1140,8 +1248,8 @@ class RelayPipeline(threading.Thread):
                            "note": "绑定输入+推理执行+取输出", **infer_s}
             stages.append(infer_stage)
             stages.append({"from": "推理输出", "to": "检测框后处理", **post_s})
-            stages.append({"from": "后处理完成", "to": "Python 取帧",
-                           "note": "结果排队/消费等待", **wait_s})
+            stages.append({"from": "后处理完成", "to": "结果取回",
+                           "note": "C++ 结果入队 → 主循环取回（等待/消费）", **wait_s})
         else:
             det_ms = float(getattr(self._detector, "last_infer_ms", 0.0) or 0.0)
             infer_stage = {"from": "检测帧", "to": "AI 推理",
@@ -1324,6 +1432,58 @@ class RelayPipeline(threading.Thread):
         except Exception as exc:
             log.debug("原生帧快照失败: %s", exc)
             return None, None
+
+    def _grab_fast_fd(self, min_ts: float = 0.0):
+        """零拷贝抓取原生引擎环形缓存里最接近 min_ts 的一帧（NV12 dma-buf fd）。
+
+        返回 {"eng", "slot", "fd", "w", "h", "snap_ts"} 或 None；调用方必须用
+        _release_fast_fd / _retain_fast_fd 管理引用。原生扩展不支持或时间不符返回 None。
+        CCTV_OCR_FD=0/off 可关闭走旧 PyAV 快照路（A/B 对照用）。
+        """
+        if str(os.environ.get("CCTV_OCR_FD", "1")).strip().lower() in ("0", "off", "false", "no"):
+            return None
+        eng = self._fast
+        grab = getattr(eng, "grab_snapshot_fd", None) if eng is not None else None
+        if grab is None:
+            return None
+        try:
+            want_ms = int(round(float(min_ts) * 1000.0)) if min_ts > 0 else -1
+            snap = grab(want_ms, 1000 if min_ts > 0 else 0)
+            if snap is None:
+                return None
+            slot, fd, w, h, pts = snap
+            snap_ts = float(pts) / 1000.0
+            if min_ts > 0 and snap_ts < min_ts - 0.15:
+                try:
+                    eng.release_snapshot_fd(int(slot))
+                except Exception:
+                    pass
+                return None
+            return {"eng": eng, "slot": int(slot), "fd": int(fd),
+                    "w": int(w), "h": int(h), "snap_ts": snap_ts}
+        except Exception as exc:
+            log.debug("零拷贝抓帧失败: %s", exc)
+            return None
+
+    def _retain_fast_fd(self, info):
+        """为同批多个 OCR 任务共用同一帧追加一次槽位引用；失败返回 None。"""
+        try:
+            eng = info.get("eng")
+            if eng is not None and eng.retain_snapshot_fd(int(info["slot"])):
+                return info
+        except Exception:
+            pass
+        return None
+
+    def _release_fast_fd(self, info) -> None:
+        if not info:
+            return
+        try:
+            eng = info.get("eng")
+            if eng is not None:
+                eng.release_snapshot_fd(int(info["slot"]))
+        except Exception:
+            pass
 
     def _fast_frame(self, wait_ms: int = 40):
         """从原生引擎同步抓一帧原始解码图（NV12→AV 帧），供 OCR / 远景 ROI 使用。
@@ -1922,16 +2082,21 @@ class RelayPipeline(threading.Thread):
         else:
             # 高档位：检测帧率要贴近源帧率（60fps 源目标 ≥55fps，留 8% 余量）。
             # OCR 与主检测共用两个 NPU 核，被 OCR 抢占掉到目标以下就拉大 OCR 间隔，
-            # 避免持续抢核把检测帧率压在 50 左右。
+            # 避免持续抢核把检测帧率压在 50 左右。另用推理耗时窗口尾部（p95-mean）判断
+            # 抢核抖动：OCR plate_pose 偶发把主检测推理 p95 顶高 5ms+，此时也拉大 OCR 间隔。
             src_fps = float(self._fps or 30.0)
             fps_now = float(self._cur_fps or 0.0)
             target = min(src_fps, 60.0) * 0.92
             fps_low = fps_now > 0 and fps_now < target
+            infer_ws = self._win_stat("infer_ms")
+            infer_tail = (infer_ws[1] - infer_ws[0]) if infer_ws else None
+            contended = infer_tail is not None and infer_tail >= 4.5
             busy = fps_low or (npu_num is not None and npu_num >= 90) or (
-                cpu_num is not None and cpu_num >= 90)
+                cpu_num is not None and cpu_num >= 90) or contended
             idle = (not fps_low and fps_now > 0 and fps_now >= target + 2.0
                     and (npu_num is None or npu_num <= 80)
-                    and (cpu_num is None or cpu_num <= 80))
+                    and (cpu_num is None or cpu_num <= 80)
+                    and (infer_tail is None or infer_tail <= 3.5))
             if busy:
                 nxt = min(3.0, max(cur * 1.3, cur + 0.25))
             elif idle and cur > base:
@@ -1941,8 +2106,9 @@ class RelayPipeline(threading.Thread):
         nxt = round(nxt, 2)
         if abs(nxt - cur) > 0.05:
             self._ocr_gap = nxt
-            log.info("自适应 OCR 间隔: %.2fs -> %.2fs（cpu=%s npu=%s fps=%.1f）",
-                     cur, nxt, cpu, npu, self._cur_fps)
+            log.info("自适应 OCR 间隔: %.2fs -> %.2fs（cpu=%s npu=%s fps=%.1f%s）",
+                     cur, nxt, cpu, npu, self._cur_fps,
+                     f" infer_tail={infer_tail:.1f}ms" if 'infer_tail' in locals() and infer_tail is not None else "")
 
     def _want_lowres_detect(self) -> bool:
         """是否给检测单独开低分辨率流（由设备档位策略决定）。"""
@@ -2592,6 +2758,10 @@ class RelayPipeline(threading.Thread):
                     payload = self._avcc_to_annexb(data)
                     if key and head:
                         payload = head + payload
+                if self._fast_rebuilding:
+                    # 原生引擎热重建中（旧引擎已关闭）：丢包等新引擎就绪，避免 ctx.decode(None)
+                    time.sleep(0.005)
+                    continue
                 eng = self._fast
                 if eng is not None:
                     pts_ms = int(round(ts * 1000.0))
@@ -2602,6 +2772,11 @@ class RelayPipeline(threading.Thread):
                     except Exception:
                         pass
                     continue
+                if ctx is None:
+                    # 原生引擎已关闭且未恢复（如热重建失败回退）：补建 Python 解码器
+                    ctx, hw_active = self._create_decoder(name, head)
+                    self._dec_mode = "rkmpp-lowres" if hw_active else "soft-lowres"
+                    log.info("检测解码器切换: %s（%s）", name, self._dec_mode)
                 p = av.Packet(payload)
                 if pts_sec is not None:
                     try:
@@ -2682,6 +2857,9 @@ class RelayPipeline(threading.Thread):
             try:
                 key, ts, data, mode, pts_sec = self._packets.get(timeout=0.2)
             except queue.Empty:
+                continue
+            if self._fast_rebuilding:
+                # 原生引擎热重建中：丢弃旧包，避免重建用的 _fast_init 被抢占或喂给已关闭的引擎
                 continue
             packet = None
             frames = []
@@ -2830,6 +3008,7 @@ class RelayPipeline(threading.Thread):
         _calls = 0
         while not self.stop_event.is_set():
             t_wait = time.perf_counter()
+            self._reload_fast_if_needed(detector)
             fast = self._fast
             frame = None
             det_w = det_h = 0
@@ -2853,6 +3032,14 @@ class RelayPipeline(threading.Thread):
                         fps = new_fps
                         state.set_status(detect_fps=round(fps, 1), fps=round(fps, 1))
                     continue
+                try:
+                    _ready = float(fast.last_ready_ms() or 0.0)
+                    if _ready > 0.0:
+                        _pick = time.perf_counter() * 1000.0 - _ready
+                        if 0.0 <= _pick <= 1000.0:
+                            self._ema_timing("pick_wait_ms", _pick)
+                except Exception:
+                    pass
                 ts = get_res.pts_ms / 1000.0
                 boxes = get_res.boxes
                 det_w = int(get_res.src_w or self._fast_w)
@@ -3179,7 +3366,8 @@ class RelayPipeline(threading.Thread):
             coord_scale = 1.0
             if fast_w > 0 and self._src_w and fast_w != int(self._src_w):
                 coord_scale = float(self._src_w) / float(fast_w)
-            shared_fast = {"tried": False, "yuv": None, "snap_ts": None}
+            shared_fast = {"tried": False, "yuv": None, "snap_ts": None,
+                           "fd": None, "fd_owner_taken": False, "yuv_tried": False}
             count = 0
             for track in pending:
                 ref_bbox = list(track.bbox)
@@ -3194,22 +3382,27 @@ class RelayPipeline(threading.Thread):
 
                 def _make_fast_prepare(ref_bbox=ref_bbox, vel=vel, det_ts=det_ts,
                                        wv=wv, hv=hv, hint0=hint0, coord_scale=coord_scale):
-                    def _prepare():
+                    def _prepare_impl():
                         if not shared_fast["tried"]:
                             shared_fast["tried"] = True
-                            vf2, snap_ts2 = self._fast_snapshot(90, min_ts=ts)
-                            shared_fast["snap_ts"] = snap_ts2
-                            if vf2 is not None:
-                                try:
-                                    fmt_name = getattr(vf2.format, "name", "")
-                                    if fmt_name != "yuv420p":
-                                        vf2 = vf2.reformat(format="yuv420p")
-                                    shared_fast["yuv"] = vf2
-                                except Exception:
-                                    shared_fast["yuv"] = None
-                        yuv = shared_fast["yuv"]
-                        if yuv is None:
-                            return None
+                            # 零拷贝抓帧优先：取环形缓存槽位的 NV12 dma-buf fd，车辆裁图/车牌定位
+                            # 直接交给 RGA，省掉整帧 memcpy + PyAV 转换（板端实测约 10~15ms/批）
+                            info = self._grab_fast_fd(ts)
+                            if info is not None:
+                                shared_fast["fd"] = info
+                                shared_fast["snap_ts"] = info["snap_ts"]
+                            else:
+                                vf2, snap_ts2 = self._fast_snapshot(90, min_ts=ts)
+                                shared_fast["snap_ts"] = snap_ts2
+                                shared_fast["yuv_tried"] = True
+                                if vf2 is not None:
+                                    try:
+                                        fmt_name = getattr(vf2.format, "name", "")
+                                        if fmt_name != "yuv420p":
+                                            vf2 = vf2.reformat(format="yuv420p")
+                                        shared_fast["yuv"] = vf2
+                                    except Exception:
+                                        shared_fast["yuv"] = None
                         snap_ts2 = shared_fast["snap_ts"]
                         dt = 0.0
                         if snap_ts2 and det_ts > 0:
@@ -3247,19 +3440,66 @@ class RelayPipeline(threading.Thread):
                                 hint = {"bbox": hb2, "quad": hq2} if hq2 else hb2
                         bbox_frame = ([float(v) / coord_scale for v in bb]
                                       if coord_scale != 1.0 else list(bb))
-                        try:
-                            crop, off = _crop_roi_yuv420p(yuv, bbox_frame)
-                        except Exception:
-                            crop, off = None, (0, 0)
+                        crop, off, fd_ctx = None, (0, 0), None
+                        fd_info = shared_fast["fd"]
+                        if fd_info is not None:
+                            # 同批多辆车共用一个帧 fd：首次拿初始引用，后续任务各自 retain
+                            if not shared_fast["fd_owner_taken"]:
+                                shared_fast["fd_owner_taken"] = True
+                                own = fd_info
+                            else:
+                                own = self._retain_fast_fd(fd_info)
+                            if own is not None:
+                                try:
+                                    crop, off = _crop_roi_fd(own, bbox_frame)
+                                except Exception:
+                                    crop, off = None, (0, 0)
+                                if crop is not None:
+                                    fd_ctx = {"fd": own["fd"], "w": own["w"],
+                                              "h": own["h"], "hs": own["w"],
+                                              "vs": own["h"], "_eng": own["eng"],
+                                              "_slot": own["slot"]}
+                                else:
+                                    self._release_fast_fd(own)
                         if crop is None:
-                            try:
-                                full_img = yuv.to_ndarray(format="bgr24")
-                                crop, off = extract_region(full_img, bbox_frame)
-                            except Exception:
+                            # RGA 路径不可用或失败：回退原 PyAV yuv420p 裁图
+                            if not shared_fast["yuv_tried"]:
+                                shared_fast["yuv_tried"] = True
+                                try:
+                                    vf2, snap_ts3 = self._fast_snapshot(90, min_ts=ts)
+                                    if vf2 is not None:
+                                        fmt_name = getattr(vf2.format, "name", "")
+                                        if fmt_name != "yuv420p":
+                                            vf2 = vf2.reformat(format="yuv420p")
+                                        shared_fast["yuv"] = vf2
+                                    if shared_fast["snap_ts"] is None:
+                                        shared_fast["snap_ts"] = snap_ts3
+                                except Exception:
+                                    pass
+                            yuv = shared_fast["yuv"]
+                            if yuv is None:
                                 return None
-                        if crop is None:
-                            return None
-                        return crop, off, bb, hint
+                            try:
+                                crop, off = _crop_roi_yuv420p(yuv, bbox_frame)
+                            except Exception:
+                                crop, off = None, (0, 0)
+                            if crop is None:
+                                try:
+                                    full_img = yuv.to_ndarray(format="bgr24")
+                                    crop, off = extract_region(full_img, bbox_frame)
+                                except Exception:
+                                    return None
+                            if crop is None:
+                                return None
+                        return crop, off, bb, hint, fd_ctx
+
+                    def _prepare():
+                        # 统计「取帧+车辆裁图」总耗时（OCR 线程内执行，服务日志可直接对比 RGA/旧 PyAV 两条路）
+                        t0 = time.perf_counter()
+                        try:
+                            return _prepare_impl()
+                        finally:
+                            _timer_ocr.add("裁ROI", time.perf_counter() - t0)
                     return _prepare
 
                 self._plate.submit(track, None, (0, 0), hint0, coord_scale=coord_scale,
@@ -3322,6 +3562,7 @@ class RelayPipeline(threading.Thread):
                 yuv = shared4k["yuv"]
                 if yuv is None:
                     return None, (0, 0)
+                t_crop = time.perf_counter()
                 try:
                     crop, off = _crop_roi_yuv420p(yuv, bbox_frame)
                 except Exception:
@@ -3332,6 +3573,7 @@ class RelayPipeline(threading.Thread):
                         crop, off = extract_region(full_img, bbox_frame)
                     except Exception:
                         return None, (0, 0)
+                _timer_ocr.add("裁ROI", time.perf_counter() - t_crop)
                 return crop, off
             return _prepare
         # 帧可能来自低分辨率检测流（如 1080p）：整车框在显示坐标（如 4K）里，

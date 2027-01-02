@@ -169,6 +169,29 @@ class RockchipFastDetBackend(IDetectorBackend):
             return None
         return fn(int(want_pts_ms), int(max_dist_ms))
 
+    def last_ready_ms(self) -> float:
+        """最近一次取帧结果的后处理完成时刻（CLOCK_MONOTONIC ms，无则 0）。"""
+        fn = getattr(self._engine, "last_ready_ms", None)
+        try:
+            return float(fn()) if callable(fn) else float(fn or 0.0)
+        except Exception:
+            return 0.0
+
+    def grab_snapshot_fd(self, want_pts_ms: int, max_dist_ms: int = 120):
+        """零拷贝抓帧：返回 (slot, fd, w, h, pts_ms) 或 None（NV12 dma-buf）。"""
+        fn = getattr(self._engine, "grab_snapshot_fd", None)
+        if fn is None:
+            return None
+        return fn(int(want_pts_ms), int(max_dist_ms))
+
+    def retain_snapshot_fd(self, slot: int) -> bool:
+        fn = getattr(self._engine, "retain_snapshot_fd", None)
+        return bool(fn(int(slot))) if fn is not None else False
+
+    def release_snapshot_fd(self, slot: int) -> bool:
+        fn = getattr(self._engine, "release_snapshot_fd", None)
+        return bool(fn(int(slot))) if fn is not None else False
+
     def close(self) -> None:
         try:
             self._engine.close()

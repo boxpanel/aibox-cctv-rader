@@ -44,8 +44,14 @@ POLL_SEC = float(os.getenv("CLOUD_POLL_SEC", "3600"))
 PEEK_SEC = float(os.getenv("CLOUD_PEEK_SEC", "300"))
 REPORT_SEC = float(os.getenv("CLOUD_REPORT_SEC", "300"))
 DEVICE_ID = (os.getenv("CLOUD_DEVICE_ID", "").strip() or socket.gethostname())[:64]
-# 车牌规则国家：随样本一起上报，云端据此把样本归入对应国家的训练集
+# 车牌规则国家：随样本一起上报，云端据此把样本归入对应国家的训练集并下发对应国家模型。
+# 安装时选定并写入 .cctv_country，start.sh 读入环境变量 PLATE_COUNTRY（默认 CN）；
+# 客户端运行期间固定，改国家改 .cctv_country 后重启服务。
 PLATE_COUNTRY = (os.getenv("PLATE_COUNTRY", "").strip() or "CN").upper()[:8]
+
+
+def current_country() -> str:
+    return PLATE_COUNTRY
 
 
 def _env_int(name: str, default: int, lo: int, hi: int) -> int:
@@ -75,6 +81,7 @@ DET_UPLOAD_CONF = float(os.getenv("CLOUD_DET_UPLOAD_CONF", "0.9"))
 DET_REPORT_MIN_ACCEPTED = _env_int("CLOUD_DET_REPORT_MIN_ACCEPTED", 5, 1, 100)
 
 _lock = threading.Lock()
+_update_lock = threading.Lock()
 _started = False
 _queue: queue.Queue = queue.Queue(maxsize=500)
 _recent: dict[tuple, float] = {}
@@ -125,6 +132,7 @@ _status = {
     "model_backend": "torch",
     "platform": "",
     "accelerator": "",
+    "country": PLATE_COUNTRY,
 }
 
 
@@ -193,6 +201,11 @@ def start() -> None:
         if _started:
             return
         _started = True
+    # 首次启动全量拉取设备优化模板（按 机型+平台）：新装客户端直接拿到调优后的模型与参数
+    try:
+        sync_device_template()
+    except Exception as exc:
+        log.debug("启动时同步设备优化模板失败: %s", exc)
     for i in range(UPLOAD_WORKERS):
         threading.Thread(target=_upload_loop, daemon=True, name=f"cloud-upload-{i}").start()
     if AUTO_RELOAD:
@@ -772,7 +785,7 @@ _skip_logged: set[tuple] = set()
 def _model_targets() -> dict[str, dict]:
     """自动判断当前设备每个模型应拉取的后端/平台/格式与本地落盘路径。
 
-    - RK3568/RK3588 等带 rknnlite 的板子 → rknn（models/rknn/*_rk3568.rknn）
+    - RK3568/RK3588/RK3576 等带 rknnlite 的板子 → rknn（本地落盘 models/rknn/*_rk3576.rknn）
     - 有 PyTorch+CUDA 的桌面 GPU → torch（原 .pt/.pth 路径）
     - 无可用 GPU 但有 onnxruntime 的机器 → onnx（models/rknn/*.onnx）
     RK3568 刚装好、models/rknn 还没有模型文件时也会判断为 rknn，先从云端拉对应产物。
@@ -953,8 +966,8 @@ def rknn_quant() -> str:
 
 
 def _fetch_latest(kind: str, target: dict | None = None) -> dict | None:
-    # 带上设备标识：服务端除按平台/格式匹配产物外，还可按设备路由模型、记录缺失请求
-    params = {"kind": kind, "device_id": DEVICE_ID}
+    # 带上设备标识与国家：服务端除按平台/格式匹配产物外，还可按设备/国家路由模型、记录缺失请求
+    params = {"kind": kind, "device_id": DEVICE_ID, "country": PLATE_COUNTRY}
     if target:
         params["platform"] = target.get("platform") or ""
         params["format"] = target.get("format") or ""
@@ -1418,22 +1431,220 @@ def _reload_detector(path: Path) -> bool:
     return pipeline.get_detector().reload_model(path)
 
 
+def _template_model_urls(entry: dict) -> tuple[str, str]:
+    aid = int(entry.get("artifact_id") or 0)
+    if aid <= 0:
+        return "", ""
+    base = f"{CLOUD_URL}/api/label/models/artifact/{aid}"
+    return base + "/download", base + "/meta"
+
+
+def _apply_template_models(tmpl: dict) -> dict:
+    """按设备优化模板下载模型产物到本地并热加载（失败回滚旧文件）。"""
+    from . import device_plan
+
+    results: dict = {}
+    specs = {k: (local, reload_fn, keys, target)
+             for k, local, reload_fn, keys, target in _model_specs()}
+    cfg = tmpl.get("config") if isinstance(tmpl.get("config"), dict) else {}
+    models = cfg.get("models") if isinstance(cfg.get("models"), dict) else {}
+    for kind, entry in models.items():
+        if not isinstance(entry, dict) or kind not in specs:
+            continue
+        aid = int(entry.get("artifact_id") or 0)
+        if aid <= 0:
+            results[kind] = {"ok": False, "skipped": True, "error": "模板未包含该模型产物"}
+            continue
+        ctry = str(entry.get("country") or "").strip().upper()
+        if ctry and ctry != PLATE_COUNTRY and kind in ("pdet", "rec"):
+            results[kind] = {"ok": False, "skipped": True,
+                             "error": f"模板国家 {ctry} 与本机 {PLATE_COUNTRY} 不一致"}
+            continue
+        local, reload_fn, keys, target = specs[kind]
+        ver_key, sha_key, reload_key, err_key, upd_key, date_key = keys
+        expected = str(entry.get("sha256") or "")
+        local_path = Path(local)
+        try:
+            if expected and local_path.is_file() and _cached_sha256(local_path) == expected:
+                _set_status(**{ver_key: entry.get("display_version") or entry.get("version") or "",
+                               sha_key: expected, err_key: "", upd_key: False})
+                results[kind] = {"ok": True, "changed": False}
+                continue
+            dl_url, meta_url = _template_model_urls(entry)
+            resp = _session().get(dl_url, headers=_headers(), timeout=180)
+            resp.raise_for_status()
+            data = resp.content
+            if not data:
+                raise RuntimeError("模板模型下载为空")
+            actual = hashlib.sha256(data).hexdigest()
+            if expected and actual != expected:
+                raise RuntimeError("模板模型校验失败（sha256 不一致）")
+            if str(entry.get("format") or "") == "rknn" and not data.startswith(b"RKNN"):
+                raise RuntimeError("模板模型不是有效 RKNN 文件")
+            meta_bytes = None
+            if meta_url:
+                try:
+                    mr = _session().get(meta_url, headers=_headers(), timeout=30)
+                    if mr.ok and mr.content:
+                        if isinstance(json.loads(mr.content.decode("utf-8")), dict):
+                            meta_bytes = mr.content
+                except Exception:
+                    meta_bytes = None
+            local_path.parent.mkdir(parents=True, exist_ok=True)
+            prev = local_path.with_name(local_path.name + ".prev")
+            if local_path.exists():
+                try:
+                    shutil.copy2(local_path, prev)
+                except OSError:
+                    prev = None
+            tmp = local_path.with_name(local_path.name + ".tmp")
+            tmp.write_bytes(data)
+            os.replace(tmp, local_path)
+            meta_path = Path(str(target.get("meta") or "")) if target.get("meta") else None
+            meta_old = None
+            if meta_bytes and meta_path is not None:
+                if meta_path.exists():
+                    try:
+                        meta_old = meta_path.read_bytes()
+                    except OSError:
+                        meta_old = None
+                meta_path.parent.mkdir(parents=True, exist_ok=True)
+                mt = meta_path.with_name(meta_path.name + ".tmp")
+                mt.write_bytes(meta_bytes)
+                os.replace(mt, meta_path)
+            try:
+                reloaded = bool(reload_fn(local_path))
+            except Exception as exc:
+                reloaded = False
+                log.warning("模板模型热加载异常(%s): %s", kind, exc)
+            if not reloaded:
+                raise RuntimeError("模板模型加载/预热失败")
+            if prev is not None:
+                try:
+                    prev.unlink(missing_ok=True)
+                except OSError:
+                    pass
+            version = str(entry.get("display_version") or entry.get("version") or "")
+            _set_status(**{ver_key: version, sha_key: actual, reload_key: time.time(),
+                           err_key: "", upd_key: False, date_key: time.strftime("%Y-%m-%d")})
+            log.info("设备模板模型已应用：%s（%s，sha %s）", version, kind, actual[:12])
+            results[kind] = {"ok": True, "changed": True, "version": version, "sha256": actual}
+        except Exception as exc:
+            # 回滚本地模型/meta，保留旧模型继续运行
+            try:
+                prev = local_path.with_name(local_path.name + ".prev")
+                if prev.exists():
+                    shutil.copy2(prev, local_path)
+                    prev.unlink(missing_ok=True)
+                elif expected and local_path.is_file() and _cached_sha256(local_path) != expected:
+                    local_path.unlink(missing_ok=True)
+            except OSError:
+                pass
+            _set_status(**{err_key: f"模板模型应用失败: {exc}"[:200]})
+            log.warning("设备模板模型应用失败(%s): %s", kind, exc)
+            results[kind] = {"ok": False, "error": str(exc)[:200]}
+    return results
+
+
+def sync_device_template(force: bool = False) -> dict:
+    """拉取服务端按 机型+平台 固化的设备优化模板：落地运行时参数并下载模板模型。
+
+    首次启动（以及之后每次模型更新周期）调用；只有服务端「固化」过的模板才会生效。
+    """
+    if not CLOUD_URL:
+        return {"ok": False, "reason": "未配置云端地址"}
+    from . import device_plan, edge_infer
+
+    model = device_plan.device_model()
+    plat = edge_infer.platform_name()
+    if not model or not plat:
+        return {"ok": False, "reason": "无法识别机型或平台"}
+    try:
+        resp = _session().get(
+            f"{CLOUD_URL}/api/label/device/template",
+            params={"device_model": model, "platform": plat},
+            headers=_headers(), timeout=10,
+        )
+        resp.raise_for_status()
+        tmpl = (resp.json() or {}).get("template")
+    except Exception as exc:
+        _set_status(template_error=str(exc)[:200])
+        log.debug("拉取设备优化模板失败(%s/%s): %s", model, plat, exc)
+        return {"ok": False, "reason": "cloud_error", "error": str(exc)[:200]}
+    if not tmpl or not isinstance(tmpl, dict) or not isinstance(tmpl.get("config"), dict):
+        _set_status(template_error="", template_model=f"{model}/{plat}", template_finalized_at=0.0)
+        return {"ok": False, "reason": "no_template"}
+    finalized = float(tmpl.get("finalized_at") or 0.0)
+    cur_model, cur_plat, cur_fin = device_plan.applied_signature()
+    if (not force) and cur_model == model and cur_plat == plat and cur_fin and abs(cur_fin - finalized) < 1e-6:
+        _set_status(template_model=f"{model}/{plat}", template_finalized_at=finalized, template_error="")
+        return {"ok": True, "changed": False, "finalized_at": finalized}
+    cfg = tmpl["config"]
+    bundle = {
+        "device_model": model,
+        "platform": plat,
+        "finalized_at": finalized,
+        "applied_at": time.time(),
+        "note": tmpl.get("note") or "",
+        "config": cfg,
+        "models_result": {},
+    }
+    # 先落地运行时参数：模型加载/检测初始化时即可读到模板阈值与档位
+    device_plan.save(bundle)
+    device_plan.refresh_runtime()
+    try:
+        from .detector import FAR_CONFIG_PATH
+
+        rt = cfg.get("runtime") if isinstance(cfg.get("runtime"), dict) else {}
+        far = rt.get("far") if isinstance(rt, dict) else None
+        if isinstance(far, dict):
+            FAR_CONFIG_PATH.parent.mkdir(parents=True, exist_ok=True)
+            FAR_CONFIG_PATH.write_text(
+                json.dumps(far if far else {"mode": "off"}, ensure_ascii=False), encoding="utf-8")
+    except Exception as exc:
+        log.debug("写入远景补检配置失败: %s", exc)
+    results = _apply_template_models(tmpl)
+    bundle["models_result"] = results
+    device_plan.save(bundle)
+    _set_status(template_model=f"{model}/{plat}", template_finalized_at=finalized,
+                template_error="", template_applied_at=bundle["applied_at"])
+    log.info("设备优化模板已应用：%s/%s（finalized_at=%.0f，模型结果=%s）",
+             model, plat, finalized, {k: v.get("ok") for k, v in results.items()})
+    return {"ok": True, "changed": True, "finalized_at": finalized, "models": results}
+
+
 def update_model_now(kind: str | None = None) -> dict:
     """立即下载并热更新模型（kind 为空则更新全部三类）。"""
     if not CLOUD_URL:
         return status()
-    _set_status(last_check_ts=time.time())
-    for k, local, reload_fn, keys, target in _model_specs():
-        if kind and k != kind:
-            continue
+    with _update_lock:
+        _set_status(last_check_ts=time.time())
+        # 设备优化模板：已固化模板优先（拉取新模板并下载模板模型）
         try:
-            _sync_model(k, local, reload_fn, keys, target)
+            sync_device_template()
         except Exception as exc:
-            # 云端不可达等网络错误不能拖死轮询线程，也不影响本地已有模型继续运行
-            log.warning("模型同步失败(%s): %s", k, exc)
-    # 模型热更新结束后立即上报最新指纹，服务端可立刻看到新 sha
-    report_model_status()
-    return status()
+            log.debug("同步设备模板失败: %s", exc)
+        from . import device_plan
+
+        tpl_models = device_plan.template_models() if device_plan.has_template() else {}
+        for k, local, reload_fn, keys, target in _model_specs():
+            if kind and k != kind:
+                continue
+            tpl_entry = tpl_models.get(k) if isinstance(tpl_models, dict) else None
+            if isinstance(tpl_entry, dict) and int(tpl_entry.get("artifact_id") or 0) > 0:
+                want_sha = str(tpl_entry.get("sha256") or "")
+                local_path = Path(local)
+                # 模板模型已落地则不再被云端 active 最新版覆盖；未落地（下载失败）时回退普通同步
+                if want_sha and local_path.is_file() and _cached_sha256(local_path) == want_sha:
+                    continue
+            try:
+                _sync_model(k, local, reload_fn, keys, target)
+            except Exception as exc:
+                # 云端不可达等网络错误不能拖死轮询线程，也不影响本地已有模型继续运行
+                log.warning("模型同步失败(%s): %s", k, exc)
+        # 模型热更新结束后立即上报最新指纹，服务端可立刻看到新 sha
+        report_model_status()
+        return status()
 
 
 def check_model_now() -> dict:
@@ -1526,11 +1737,30 @@ def report_model_status() -> bool:
         return False
     try:
         info = next(iter(_model_targets().values()))
+        from . import device_plan
+
+        dev_model = device_plan.device_model()
+        hw: dict = {"device_model": dev_model}
+        try:
+            from . import hardware as hw_mod
+
+            prof = hw_mod.profile()
+            hw.update({
+                "soc": str(prof.get("soc") or ""),
+                "npu_cores": int(prof.get("npu_cores") or 0),
+                "mem_mb": int(prof.get("mem_total_mb") or 0),
+                "device_kind": str(prof.get("device_kind") or ""),
+            })
+        except Exception:
+            pass
         body = {
             "device_id": DEVICE_ID,
+            "device_model": dev_model,
             "platform": info["platform"],
             "backend": info["backend"],
             "accelerator": info["accelerator"],
+            "country": PLATE_COUNTRY,
+            "hardware": hw,
             "models": _local_model_fingerprints(),
         }
         resp = _session().post(f"{CLOUD_URL}/api/label/devices/model", json=body,

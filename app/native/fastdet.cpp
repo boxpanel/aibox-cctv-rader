@@ -563,6 +563,7 @@ struct Engine {
     struct Result {
         int64_t pts;
         int count;
+        double ready_ms = 0.0;
         FastDetBox boxes[FASTDET_MAX_BOXES];
     };
     std::mutex rmu;
@@ -918,7 +919,23 @@ public:
     // 不用等按需快照。板端内存充足，用内存换掉等待与位置外推误差。
     std::vector<rknn_tensor_mem*> ring_mem;
     std::vector<int64_t> ring_pts;
+    // 槽位引用状态：0=空闲可写可读；>0=被 OCR 侧零拷贝抓帧持有；-1=写线程正在覆盖
+    std::vector<int> ring_ref;
     int ring_slots = 0;
+    uint64_t ring_seq = 0;
+    // 解码线程与 RGA 线程解耦：producer 只负责 MPP decode_get_frame + 选空闲 bank，
+    // RGA 缩放/快照/环形缓存拷贝在独立线程完成，两帧之间可并行（更快把 bank 就绪）。
+    struct RgaJob {
+        MppFrame frame = nullptr;
+        int fd = -1;
+        int fw = 0, fh = 0, hs = 0, vs = 0;
+        int64_t pts = 0;
+        int ci = 0, bank = 0;
+    };
+    std::thread rga_th;
+    std::mutex rq_mu;
+    std::condition_variable rq_cv;
+    std::deque<RgaJob> rq;
     int ring_head = 0;
     std::mutex ring_mu;
 
@@ -931,18 +948,20 @@ public:
 
     std::mutex mu;
     std::condition_variable cv;
-    bool stopping = false;
+    std::atomic<bool> stopping{false};
     std::thread prod_th;
 
     struct Result {
         int64_t pts;
         int count;
+        double ready_ms = 0.0;
         FastDetBox boxes[FASTDET_MAX_BOXES];
     };
     std::mutex rmu;
     std::condition_variable rcv;
     std::deque<Result> results;
     std::atomic<uint64_t> dropped{0};
+    std::atomic<double> last_out_ready_ms{0.0};
 
     mutable std::mutex smu;
     uint64_t st_frames = 0, st_inferred = 0;
@@ -1234,6 +1253,7 @@ public:
             ring_slots = (int)std::max<size_t>(4, std::min<size_t>(80, budget / std::max<size_t>(frame_bytes, 1)));
             ring_mem.assign((size_t)ring_slots, nullptr);
             ring_pts.assign((size_t)ring_slots, 0);
+            ring_ref.assign((size_t)ring_slots, 0);
             for (int i = 0; i < ring_slots; i++) {
                 ring_mem[i] = rknn_create_mem(cores[0]->ctx, (uint32_t)frame_bytes);
                 if (ring_mem[i] == nullptr) {
@@ -1247,6 +1267,7 @@ public:
         if (!mpp.init(err, codec)) return false;
 
         stopping = false;
+        rga_th = std::thread(&RockchipNpuBackend::rga_loop, this);
         prod_th = std::thread(&RockchipNpuBackend::producer_loop, this);
         for (int ci = 0; ci < ncores; ci++) {
             cores[ci]->th = std::thread(&RockchipNpuBackend::core_loop, this, ci);
@@ -1279,6 +1300,7 @@ public:
             }
             Result res;
             res.pts = pts;
+            res.ready_ms = now_ms();
             res.count = std::min<int>((int)c->post.dets.size(), FASTDET_MAX_BOXES);
             for (int i = 0; i < res.count; i++) {
                 const Det& d = c->post.dets[i];
@@ -1405,49 +1427,126 @@ public:
                 continue;
             }
             double r0 = now_ms();
-            double t_rga0 = now_ms();
-            bool ok = rga_blit_rect(fd, fw, fh, hs, vs,
-                                    rga_sx, rga_sy, rga_sw, rga_sh,
-                                    cores[ci]->in_mem[bank]->fd, inW, inH,
-                                    rga_dx, rga_dy, rga_dw, rga_dh);
-            if (!ok) a_rgafail.fetch_add(1, std::memory_order_relaxed);
-            if (ok && snap_req.exchange(false)) {
-                std::lock_guard<std::mutex> lk(snap_mu);
-                if (rga_copy_nv12(fd, fw, fh, hs, vs, snap_mem->fd, cfg.src_w, cfg.src_h)) {
-                    snap_pts = pts;
-                    snap_ready = true;
+            // 选好 bank 后把 RGA 工作交给独立线程：producer 立即回到 decode_get_frame
+            // 取下一帧，使 VPU 解码与上一帧的 RGA 缩放真正并行流水。
+            RgaJob job;
+            job.frame = frame;
+            job.fd = fd;
+            job.fw = fw;
+            job.fh = fh;
+            job.hs = hs;
+            job.vs = vs;
+            job.pts = pts;
+            job.ci = ci;
+            job.bank = bank;
+            {
+                std::unique_lock<std::mutex> lk(rq_mu);
+                rq_cv.wait_for(lk, std::chrono::milliseconds(20),
+                               [&]() { return stopping || rq.size() < 4; });
+                if (stopping) {
+                    lk.unlock();
+                    mpp_frame_deinit(&frame);
+                    break;
                 }
-            }
-            // 顺带把当前解码帧存入内存环形缓存（RGA 拷贝约 1ms）：之后 OCR 可按检测
-            // 时间戳直接取回同一帧，运动估计也能立即拿到最新帧
-            if (ok && ring_slots > 0) {
-                std::lock_guard<std::mutex> rlk(ring_mu);
-                int slot = ring_head;
-                if (ring_mem[slot] &&
-                    rga_copy_nv12(fd, fw, fh, hs, vs,
-                                  ring_mem[slot]->fd, cfg.src_w, cfg.src_h)) {
-                    ring_pts[slot] = pts;
-                    ring_head = (slot + 1) % ring_slots;
+                if (rq.size() >= 4) {
+                    // RGA 线程极端堵塞：丢这一帧并归还 bank，保持解码器实时消费
+                    lk.unlock();
+                    {
+                        std::lock_guard<std::mutex> mlk(mu);
+                        cores[ci]->state[bank] = 0;
+                    }
+                    a_nofree.fetch_add(1, std::memory_order_relaxed);
+                    mpp_frame_deinit(&frame);
+                    continue;
                 }
+                rq.push_back(job);
             }
-            double t_rga2 = now_ms();
-            mpp_frame_deinit(&frame);
+            rq_cv.notify_one();
             {
                 std::lock_guard<std::mutex> lk(smu);
                 st_frames++;
-                t_rga += t_rga2 - t_rga0;
                 t_waitfree += r0 - w0;
             }
+        }
+    }
+
+    void rga_loop() {
+        pin_current_to_big();
+        while (true) {
+            RgaJob job;
+            {
+                std::unique_lock<std::mutex> lk(rq_mu);
+                rq_cv.wait(lk, [&]() { return stopping.load() || !rq.empty(); });
+                if (rq.empty()) {
+                    if (stopping.load()) break;
+                    continue;
+                }
+                job = rq.front();
+                rq.pop_front();
+            }
+            rq_cv.notify_all();
+            double t_rga0 = now_ms();
+            bool ok = rga_blit_rect(job.fd, job.fw, job.fh, job.hs, job.vs,
+                                    rga_sx, rga_sy, rga_sw, rga_sh,
+                                    cores[job.ci]->in_mem[job.bank]->fd, inW, inH,
+                                    rga_dx, rga_dy, rga_dw, rga_dh);
+            double t_rga1 = now_ms();
+            if (!ok) a_rgafail.fetch_add(1, std::memory_order_relaxed);
+            // 模型输入就绪后立刻发布给 NPU 核线程：环形缓存/按需快照的 RGA 拷贝
+            // 挪到发布之后，与推理/下一帧解码重叠，不挡「解码出帧 → 模型输入就绪」。
             {
                 std::lock_guard<std::mutex> lk(mu);
                 if (!ok) {
-                    cores[ci]->state[bank] = 0;
+                    cores[job.ci]->state[job.bank] = 0;
                 } else {
-                    cores[ci]->bank_pts[bank] = pts;
-                    cores[ci]->state[bank] = 1;
+                    cores[job.ci]->bank_pts[job.bank] = job.pts;
+                    cores[job.ci]->state[job.bank] = 1;
                 }
             }
-            cv.notify_all();
+            if (ok) cv.notify_all();
+            if (ok && snap_req.exchange(false)) {
+                std::lock_guard<std::mutex> lk(snap_mu);
+                if (rga_copy_nv12(job.fd, job.fw, job.fh, job.hs, job.vs,
+                                  snap_mem->fd, cfg.src_w, cfg.src_h)) {
+                    snap_pts = job.pts;
+                    snap_ready = true;
+                }
+            }
+            // 顺带把当前解码帧存入内存环形缓存（RGA 拷贝约 1~2ms）：之后 OCR 可按检测
+            // 时间戳直接取回同一帧，运动估计也能立即拿到最新帧。按 30Hz 降频拷贝
+            // （隔帧写），环形缓存最近帧年龄仍 ≤33ms，足够 15Hz 运动采样和 OCR 对齐，
+            // 同时把每帧的 RGA/DDR 拷贝开销减半，避免拖慢下一帧解码送检。
+            if (ok && ring_slots > 0 && ((ring_seq++ & 1) == 0)) {
+                // 选一个未被 OCR 持有的槽位写入；RGA 拷贝期间该槽位标记为 -1（写入中），
+                // 读侧跳过 -1，避免读到半帧数据。拷贝不在锁内做，避免阻塞抓帧查询。
+                int slot = -1;
+                {
+                    std::lock_guard<std::mutex> rlk(ring_mu);
+                    for (int k = 0; k < ring_slots; k++) {
+                        int cand = (ring_head + k) % ring_slots;
+                        if (ring_ref[cand] == 0 && ring_mem[cand]) {
+                            ring_ref[cand] = -1;
+                            slot = cand;
+                            break;
+                        }
+                    }
+                }
+                if (slot >= 0) {
+                    bool copied = rga_copy_nv12(job.fd, job.fw, job.fh, job.hs, job.vs,
+                                                ring_mem[slot]->fd, cfg.src_w, cfg.src_h);
+                    std::lock_guard<std::mutex> rlk(ring_mu);
+                    if (copied) {
+                        ring_pts[slot] = job.pts;
+                        ring_head = (slot + 1) % ring_slots;
+                    }
+                    ring_ref[slot] = 0;
+                }
+            }
+            mpp_frame_deinit(&job.frame);
+            {
+                std::lock_guard<std::mutex> lk(smu);
+                t_rga += t_rga1 - t_rga0;
+            }
         }
     }
 
@@ -1513,6 +1612,8 @@ public:
         out.pts_ms = res.pts;
         out.src_w = cfg.src_w;
         out.src_h = cfg.src_h;
+        out.ready_ms = res.ready_ms;
+        last_out_ready_ms.store(res.ready_ms);
         out.boxes.clear();
         out.boxes.reserve((size_t)res.count);
         for (int i = 0; i < res.count; i++) {
@@ -1527,6 +1628,8 @@ public:
         }
         return true;
     }
+
+    double last_ready_ms() const override { return last_out_ready_ms.load(); }
 
     void get_stats(BackendStats& st) const override {
         memset(&st, 0, sizeof(st));
@@ -1594,13 +1697,13 @@ public:
             // 取最新一帧
             for (int k = 1; k <= ring_slots; k++) {
                 int i = (ring_head + ring_slots - k) % ring_slots;
-                if (ring_pts[i] > 0) { slot = i; best = ring_pts[i]; break; }
+                if (ring_pts[i] > 0 && ring_ref[i] == 0) { slot = i; best = ring_pts[i]; break; }
             }
         } else {
             int64_t limit = max_dist_ms > 0 ? max_dist_ms : 120;
             int64_t best_dist = limit + 1;
             for (int i = 0; i < ring_slots; i++) {
-                if (ring_pts[i] <= 0) continue;
+                if (ring_pts[i] <= 0 || ring_ref[i] != 0) continue;
                 int64_t d = ring_pts[i] >= want_pts ? ring_pts[i] - want_pts
                                                     : want_pts - ring_pts[i];
                 if (d < best_dist) { best_dist = d; slot = i; best = ring_pts[i]; }
@@ -1618,6 +1721,53 @@ public:
         return 1;
     }
 
+    int grab_frame_fd(int64_t want_pts, int64_t max_dist_ms, int* out_fd,
+                      int* out_w, int* out_h, int64_t* out_pts, int* out_slot) {
+        if (cores.empty() || ring_slots <= 0) return 0;
+        std::lock_guard<std::mutex> lk(ring_mu);
+        int slot = -1;
+        int64_t best = 0;
+        if (want_pts < 0) {
+            for (int k = 1; k <= ring_slots; k++) {
+                int i = (ring_head + ring_slots - k) % ring_slots;
+                if (ring_pts[i] > 0 && ring_ref[i] == 0) { slot = i; best = ring_pts[i]; break; }
+            }
+        } else {
+            int64_t limit = max_dist_ms > 0 ? max_dist_ms : 120;
+            int64_t best_dist = limit + 1;
+            for (int i = 0; i < ring_slots; i++) {
+                if (ring_pts[i] <= 0 || ring_ref[i] != 0) continue;
+                int64_t d = ring_pts[i] >= want_pts ? ring_pts[i] - want_pts
+                                                    : want_pts - ring_pts[i];
+                if (d < best_dist) { best_dist = d; slot = i; best = ring_pts[i]; }
+            }
+        }
+        if (slot < 0 || !ring_mem[slot]) return 0;
+        ring_ref[slot] += 1;
+        if (out_fd) *out_fd = ring_mem[slot]->fd;
+        if (out_w) *out_w = cfg.src_w;
+        if (out_h) *out_h = cfg.src_h;
+        if (out_pts) *out_pts = best;
+        if (out_slot) *out_slot = slot;
+        return 1;
+    }
+
+    int retain_frame_fd(int slot) {
+        if (slot < 0) return 0;
+        std::lock_guard<std::mutex> lk(ring_mu);
+        if (slot >= ring_slots || ring_ref[slot] <= 0 || !ring_mem[slot]) return 0;
+        ring_ref[slot] += 1;
+        return 1;
+    }
+
+    int release_frame_fd(int slot) {
+        if (slot < 0) return -1;
+        std::lock_guard<std::mutex> lk(ring_mu);
+        if (slot >= ring_slots) return -1;
+        if (ring_ref[slot] > 0) ring_ref[slot] -= 1;
+        return 0;
+    }
+
     void stop() override {
         {
             std::lock_guard<std::mutex> lk(mu);
@@ -1625,11 +1775,13 @@ public:
         }
         cv.notify_all();
         rcv.notify_all();
+        rq_cv.notify_all();
     }
 
     void destroy() {
         stop();
         if (prod_th.joinable()) prod_th.join();
+        if (rga_th.joinable()) rga_th.join();
         for (auto& cp : cores) {
             if (cp && cp->th.joinable()) cp->th.join();
         }
@@ -1647,6 +1799,7 @@ public:
         }
         ring_mem.clear();
         ring_pts.clear();
+        ring_ref.clear();
         ring_slots = 0;
         for (auto& cp : cores) {
             if (!cp) continue;
@@ -1724,6 +1877,11 @@ int fastdet_wait(void* h, int timeout_ms, FastDetBox* boxes, int max_boxes,
     return 1;
 }
 
+double fastdet_last_ready_ms(void* h) {
+    if (!h) return 0.0;
+    return ((RockchipNpuBackend*)h)->last_ready_ms();
+}
+
 int fastdet_stats(void* h, FastDetStats* st) {
     if (!h || !st) return -1;
     BackendStats bs;
@@ -1778,6 +1936,24 @@ int fastdet_get_snapshot_near(void* h, int64_t want_pts_ms, int64_t max_dist_ms,
     return ((RockchipNpuBackend*)h)->get_snapshot_near(
         want_pts_ms, max_dist_ms, dst, (size_t)std::max(0, capacity),
         out_w, out_h, out_pts_ms);
+}
+
+int fastdet_grab_frame_fd(void* h, int64_t want_pts_ms, int64_t max_dist_ms,
+                          int* out_fd, int* out_w, int* out_h,
+                          int64_t* out_pts_ms, int* out_slot) {
+    if (!h) return 0;
+    return ((RockchipNpuBackend*)h)->grab_frame_fd(
+        want_pts_ms, max_dist_ms, out_fd, out_w, out_h, out_pts_ms, out_slot);
+}
+
+int fastdet_retain_frame_fd(void* h, int slot) {
+    if (!h) return 0;
+    return ((RockchipNpuBackend*)h)->retain_frame_fd(slot);
+}
+
+int fastdet_release_frame_fd(void* h, int slot) {
+    if (!h) return -1;
+    return ((RockchipNpuBackend*)h)->release_frame_fd(slot);
 }
 
 }  // extern "C"

@@ -16,6 +16,7 @@
 from __future__ import annotations
 
 import logging
+import os
 import threading
 import time
 from pathlib import Path
@@ -33,12 +34,12 @@ POSE_WEIGHTS = MODEL_DIR / "yolo26n-plate-detect.pt"
 LEGACY_POSE_WEIGHTS = MODEL_DIR / "yolo26s-plate-detect.pt"
 DETECT_WEIGHTS = MODEL_DIR / "plate_detect.pt"
 REC_WEIGHTS = MODEL_DIR / "plate_rec_color.pth"
-# RK3568/RK3588 边缘模型（tools/rknn/export_rk3568.py / convert_rk3568.py 生成）
+# 边缘模型：实际目标平台由云端产物/平台 pin 决定，本地文件名固定为当前生产平台 rk3576
 RKNN_DIR = MODEL_DIR / "rknn"
-POSE_RKNN = RKNN_DIR / "plate_pose_640_rk3568.rknn"
+POSE_RKNN = RKNN_DIR / "plate_pose_640_rk3576.rknn"
 POSE_ONNX = RKNN_DIR / "plate_pose_640.onnx"
 POSE_META = RKNN_DIR / "plate_pose_640.meta.json"
-REC_RKNN = RKNN_DIR / "plate_rec_rk3568.rknn"
+REC_RKNN = RKNN_DIR / "plate_rec_rk3576.rknn"
 REC_ONNX = RKNN_DIR / "plate_rec.onnx"
 REC_META = RKNN_DIR / "plate_rec.meta.json"
 REC_INPUT_W, REC_INPUT_H = 168, 48
@@ -94,6 +95,134 @@ _edge_last_error = ""
 def last_edge_error() -> str:
     """最近一次车牌边缘模型加载失败的原因（成功加载后清空）。"""
     return _edge_last_error
+
+
+# ---------- 原生零拷贝车牌推理（RKNN C API + RGA，pybind11 rk_fast_det） ----------
+_NATIVE_TRIED = False
+_NATIVE_MOD = None
+
+
+def _native_enabled() -> bool:
+    return str(os.environ.get("CCTV_PLATE_NATIVE", "1")).strip().lower() not in (
+        "0", "off", "false", "no")
+
+
+def _native_module():
+    global _NATIVE_TRIED, _NATIVE_MOD
+    if _NATIVE_TRIED:
+        return _NATIVE_MOD
+    _NATIVE_TRIED = True
+    if not _native_enabled():
+        return None
+    try:
+        from .fastdet import _load_pybind
+        mod = _load_pybind()
+        if mod is not None and hasattr(mod, "PlateDetectorNative") and hasattr(mod, "PlateRecognizerNative"):
+            _NATIVE_MOD = mod
+        else:
+            log.info("车牌原生零拷贝接口不可用，回退 Python rknnlite")
+    except Exception as exc:
+        log.debug("加载车牌原生零拷贝模块失败: %s", exc)
+    return _NATIVE_MOD
+
+
+def _rga_crop_nv12_bgr(fd: int, sw: int, sh: int, sx: int, sy: int, cw: int, ch: int):
+    """RGA 从 NV12 dma-buf 直接裁出车辆 BGR 图（不经 Python 整帧转换）。
+
+    返回 contiguous uint8 HxWx3 BGR 数组；原生模块不可用或 RGA 失败返回 None，
+    调用方回退原来的 PyAV 快照裁图路径。
+    """
+    mod = _native_module()
+    fn = getattr(mod, "crop_nv12_fd_bgr", None) if mod is not None else None
+    if fn is None:
+        return None
+    try:
+        return fn(int(fd), int(sw), int(sh), int(sx), int(sy), int(cw), int(ch))
+    except Exception as exc:
+        log.debug("RGA NV12 fd 裁图失败: %s", exc)
+        return None
+
+
+def _plate_core_mask_int() -> int:
+    """把既有核掩码环境变量转成 RKNN C API 的 bitmask（默认 NPU_CORE_0）。"""
+    try:
+        from .rknn_backend import is_single_core_npu
+        if is_single_core_npu():
+            return 0
+    except Exception:
+        pass
+    name = (os.environ.get("CCTV_PLATE_CORE") or "NPU_CORE_0").strip().upper()
+    if not name.startswith("NPU_CORE_"):
+        name = "NPU_CORE_" + name.replace("NPU_", "")
+    return {
+        "NPU_CORE_AUTO": 0, "NPU_CORE_0": 1, "NPU_CORE_1": 2, "NPU_CORE_2": 4,
+        "NPU_CORE_0_1": 3, "NPU_CORE_0_1_2": 7, "NPU_CORE_ALL": 0xFFFF,
+    }.get(name, 1)
+
+
+def _new_native_runner(path: Path, is_det: bool):
+    mod = _native_module()
+    if mod is None or path.suffix.lower() != ".rknn":
+        return None
+    try:
+        mask = _plate_core_mask_int()
+        if is_det:
+            return mod.PlateDetectorNative(str(path), mask)
+        return mod.PlateRecognizerNative(str(path), mask, list(PLATE_CHARS))
+    except Exception as exc:
+        log.warning("车牌%s原生零拷贝初始化失败，回退 Python rknnlite: %s",
+                    "检测" if is_det else "识别", exc)
+        return None
+
+
+def _open_plate_runner(path: Path, kind_hint: str, label: str, is_det: bool):
+    """打开车牌边缘模型：rknn 优先原生零拷贝，失败回退 rknnlite/ONNX。"""
+    if kind_hint == "rknn":
+        native = _new_native_runner(path, is_det)
+        if native is not None:
+            log.info("%s后端: RKNN 原生零拷贝（%s）", label, path.name)
+            return native, "rknn"
+    from .edge_infer import open_runner_path
+    return open_runner_path(path, label=label, **_plate_core_kwargs())
+
+
+_POSE_FALLBACK = None
+_POSE_FALLBACK_LOCK = threading.Lock()
+
+
+def _pose_fallback_runner():
+    """原生零拷贝检测失败时（如极小裁图超出 RGA 缩放范围）懒加载 rknnlite 兜底。"""
+    global _POSE_FALLBACK
+    if _POSE_FALLBACK is not None:
+        return _POSE_FALLBACK
+    with _POSE_FALLBACK_LOCK:
+        if _POSE_FALLBACK is None:
+            try:
+                from .edge_infer import open_runner_path
+                runner, kind = open_runner_path(POSE_RKNN, label="车牌检测(回退)", **_plate_core_kwargs())
+                if runner is not None and kind == "rknn":
+                    _POSE_FALLBACK = runner
+                elif runner is not None:
+                    runner.release()
+            except Exception as exc:
+                log.warning("车牌检测回退后端加载失败: %s", exc)
+    return _POSE_FALLBACK
+
+
+def _warmup_edge_runner(runner, kind: str, is_det: bool, det_size: int) -> None:
+    if is_det:
+        blank = np.zeros((det_size, det_size, 3), dtype=np.uint8)
+        if hasattr(runner, "detect_bgr"):
+            runner.detect_bgr(blank, 0.99)
+        else:
+            from .edge_infer import yolo_input
+            runner.infer(yolo_input(blank, kind))
+    else:
+        blank = np.zeros((REC_INPUT_H, REC_INPUT_W, 3), dtype=np.uint8)
+        if hasattr(runner, "recognize_bgr"):
+            runner.recognize_bgr(blank)
+        else:
+            runner.infer(_rec_input(blank, kind))
 
 
 def __getattr__(name: str):
@@ -209,6 +338,12 @@ def _edge_env_active() -> bool:
 
 def _edge_active() -> bool:
     return _edge_det is not None or _edge_env_active()
+
+
+def _bands_enabled() -> bool:
+    """分带二次扫描开关（CCTV_PLATE_BANDS=0/off 关闭）；用于评估/降低 OCR 抢 NPU。"""
+    return str(os.environ.get("CCTV_PLATE_BANDS", "1")).strip().lower() not in (
+        "0", "off", "false", "no")
 
 
 def _light_ocr() -> bool:
@@ -343,20 +478,24 @@ def _plate_core_kwargs() -> dict:
 
 
 def _init_edge() -> bool:
-    """加载 RKNN/ONNX 车牌检测 + CRNN 识别，替代 PyTorch（RK3568 板端无 torch 也能跑）。"""
+    """加载 RKNN/ONNX 车牌检测 + CRNN 识别，替代 PyTorch（板端无 torch 也能跑）。"""
     global _edge_det, _edge_rec, _edge_det_kind, _edge_rec_kind
     global _edge_det_size, _edge_det_names, _edge_det_sha, _edge_rec_sha
-    from .edge_infer import load_meta, open_runner, yolo_input
+    from .edge_infer import backend_plan, load_meta
 
-    core_kw = _plate_core_kwargs()
-    det_runner, det_kind = open_runner(
-        POSE_RKNN, POSE_ONNX, label="车牌检测", force_env="CCTV_PLATE_BACKEND", **core_kw
-    )
+    det_plan = backend_plan(POSE_RKNN, POSE_ONNX, force_env="CCTV_PLATE_BACKEND")
+    rec_plan = backend_plan(REC_RKNN, REC_ONNX, force_env="CCTV_PLATE_BACKEND")
+    if not det_plan or not rec_plan:
+        return False
+    det_path = POSE_RKNN if det_plan == "rknn" else POSE_ONNX
+    rec_path = REC_RKNN if rec_plan == "rknn" else REC_ONNX
+    det_runner, det_kind = _open_plate_runner(det_path, det_plan, "车牌检测", True)
     if det_runner is None:
         return False
-    rec_runner, rec_kind = open_runner(
-        REC_RKNN, REC_ONNX, label="车牌识别", force_env="CCTV_PLATE_BACKEND", **core_kw
-    )
+    try:
+        rec_runner, rec_kind = _open_plate_runner(rec_path, rec_plan, "车牌识别", False)
+    except Exception:
+        rec_runner, rec_kind = None, ""
     if rec_runner is None:
         try:
             det_runner.release()
@@ -375,9 +514,8 @@ def _init_edge() -> bool:
     _edge_rec_sha = _file_sha256(Path(rec_runner.path))
     # 预热一次，把 NPU 运行时初始化耗时挪到模型加载阶段
     try:
-        blank = np.zeros((_edge_det_size, _edge_det_size, 3), dtype=np.uint8)
-        det_runner.infer(yolo_input(blank, det_kind))
-        rec_runner.infer(_rec_input(np.zeros((REC_INPUT_H, REC_INPUT_W, 3), dtype=np.uint8), rec_kind))
+        _warmup_edge_runner(det_runner, det_kind, True, _edge_det_size)
+        _warmup_edge_runner(rec_runner, rec_kind, False, _edge_det_size)
     except Exception as exc:
         log.warning("车牌边缘模型预热失败: %s", exc)
     log.info("车牌模型加载完成（检测 %s[%s]，识别 %s[%s]）",
@@ -455,9 +593,11 @@ def _reload_edge_recognizer(path: Path) -> bool:
         pass
     runner = None
     try:
-        from .edge_infer import open_runner_path
-        runner, kind = open_runner_path(path, label="车牌识别", **_plate_core_kwargs())
-        runner.infer(_rec_input(np.zeros((REC_INPUT_H, REC_INPUT_W, 3), dtype=np.uint8), kind))
+        kind_hint = "rknn" if path.suffix.lower() == ".rknn" else "onnx"
+        runner, kind = _open_plate_runner(path, kind_hint, "车牌识别", False)
+        if runner is None:
+            raise RuntimeError("无可用车牌识别推理后端")
+        _warmup_edge_runner(runner, kind, False, 640)
     except Exception as exc:
         _edge_last_error = f"识别模型加载/预热失败: {exc}"
         log.warning("车牌识别边缘模型热更新失败，保留旧模型: %s", exc)
@@ -500,12 +640,15 @@ def _reload_edge_detector(path: Path) -> bool:
         pass
     runner = None
     try:
-        from .edge_infer import load_meta, open_runner_path, yolo_input
-        runner, kind = open_runner_path(path, label="车牌检测", **_plate_core_kwargs())
+        from .edge_infer import load_meta
+        kind_hint = "rknn" if path.suffix.lower() == ".rknn" else "onnx"
+        runner, kind = _open_plate_runner(path, kind_hint, "车牌检测", True)
+        if runner is None:
+            raise RuntimeError("无可用车牌检测推理后端")
         meta = load_meta(POSE_META)
         names = meta.get("names") or _edge_det_names
         size = int(meta.get("imgsz") or _edge_det_size)
-        runner.infer(yolo_input(np.zeros((size, size, 3), dtype=np.uint8), kind))
+        _warmup_edge_runner(runner, kind, True, size)
     except Exception as exc:
         _edge_last_error = f"检测模型加载/预热失败: {exc}"
         log.warning("车牌检测边缘模型热更新失败，保留旧模型: %s", exc)
@@ -660,14 +803,12 @@ def _flatten(img: np.ndarray) -> np.ndarray:
     return _gray_bgr(sharp)
 
 
-def _tophat_candidates(img: np.ndarray):
-    """顶帽提取细笔画、压制大块灰色污渍：白顶帽对应亮字（蓝牌），
-    黑顶帽取反后对应暗字（黄/绿/白牌），保持与原图一致的明暗极性。"""
+def _iter_tophat_candidates(img: np.ndarray):
+    """惰性生成顶帽候选：白顶帽对应亮字（蓝牌），黑顶帽取反后对应暗字（黄/绿/白牌）。"""
     gray = cv2.cvtColor(img, cv2.COLOR_BGR2GRAY)
     h = gray.shape[0]
     k = max(5, (int(h * 0.35) | 1))
     kernel = cv2.getStructuringElement(cv2.MORPH_RECT, (k, k))
-    out = []
     for op in (cv2.MORPH_TOPHAT, cv2.MORPH_BLACKHAT):
         th = cv2.morphologyEx(gray, op, kernel)
         th = cv2.normalize(th, None, 0, 255, cv2.NORM_MINMAX)
@@ -675,8 +816,11 @@ def _tophat_candidates(img: np.ndarray):
             th = cv2.bitwise_not(th)
         blur = cv2.GaussianBlur(th, (0, 0), 2)
         th = cv2.addWeighted(th, 1.6, blur, -0.6, 0)
-        out.append(_gray_bgr(th))
-    return out
+        yield _gray_bgr(th)
+
+
+def _tophat_candidates(img: np.ndarray):
+    return list(_iter_tophat_candidates(img))
 
 
 def _softmax(x: np.ndarray, axis: int = -1) -> np.ndarray:
@@ -688,6 +832,14 @@ def _softmax(x: np.ndarray, axis: int = -1) -> np.ndarray:
 
 def _forward_edge(roi: np.ndarray):
     """RKNN/ONNX 版 CRNN 推理，输出格式与 PyTorch 路径一致。"""
+    if hasattr(_edge_rec, "recognize_bgr"):
+        x = cv2.resize(roi, (REC_INPUT_W, REC_INPUT_H))
+        with _lock:
+            text, conf, cidx, cconf = _edge_rec.recognize_bgr(x)
+        ci = int(cidx)
+        if not (0 <= ci < len(COLORS)):
+            ci = 0
+        return text, float(conf), COLORS[ci], float(cconf)
     inp = _rec_input(roi, _edge_rec_kind)
     with _lock:
         outs = _edge_rec.infer(inp)
@@ -766,20 +918,20 @@ def _score(text: str, conf: float, color: str = "") -> float:
     return score
 
 
-def _tta_candidates(roi: np.ndarray):
-    """在给定车牌图上补跑预处理候选，重点对抗灰尘/灰雾/光照不均/低对比。"""
-    out = []
-    out.append(_forward(_enhance(roi)))
-    out.append(_forward(_flatten(roi)))
+def _iter_tta_candidates(roi: np.ndarray):
+    """惰性生成 TTA 候选；调用方拿到高置信合法结果即可提前停止，避免无谓的
+    OpenCV 增强和多次 CRNN 推理（RK3576 上每次 CRNN 都可能要等主检测的 NPU 核）。"""
+    yield _forward(_enhance(roi))
+    yield _forward(_flatten(roi))
     if roi.shape[0] >= 16 and roi.shape[1] >= 24:
-        for cand in _tophat_candidates(roi):
-            out.append(_forward(cand))
+        for cand in _iter_tophat_candidates(roi):
+            yield _forward(cand)
     if roi.shape[0] <= 90:
         # 小牌先 2 倍放大再做增强/去灰，避免 CRNN 直接插值把字符边缘抹平
         up = cv2.resize(roi, None, fx=2.0, fy=2.0, interpolation=cv2.INTER_CUBIC)
-        out.append(_forward(_enhance(up)))
+        yield _forward(_enhance(up))
         if roi.shape[0] <= 60:
-            out.append(_forward(_flatten(up)))
+            yield _forward(_flatten(up))
     if USE_SR and roi.shape[0] <= 60:
         try:
             from . import sr as sr_mod
@@ -788,8 +940,11 @@ def _tta_candidates(roi: np.ndarray):
             log.debug("超分失败: %s", exc)
             up = None
         if up is not None:
-            out.append(_forward(up))
-    return out
+            yield _forward(up)
+
+
+def _tta_candidates(roi: np.ndarray):
+    return list(_iter_tta_candidates(roi))
 
 
 def _rank(text: str, conf: float, color: str = ""):
@@ -810,6 +965,32 @@ def _pick(candidates):
     return best[0].replace("#", ""), best[1], color, cconf
 
 
+def _recognize_candidates(base, body):
+    """在基线结果基础上按需惰性跑 TTA，遇到高置信合法结果立即停止。
+
+    颜色固定取基线那一路（与 _pick 一致），避免增强/放大导致颜色抖动。
+    """
+    color, cconf = base[2], base[3]
+    if _light_ocr():
+        return base[0].replace("#", ""), base[1], color, cconf
+    best = base
+    best_key = _rank(base[0].replace("#", ""), base[1], color)
+
+    def consider(cand):
+        nonlocal best, best_key
+        key = _rank(cand[0].replace("#", ""), cand[1], color)
+        if key > best_key:
+            best, best_key = cand, key
+        return bool(_text_ok(cand[0]) and cand[1] >= ACCEPT_CONF)
+
+    if consider(base):
+        return best[0].replace("#", ""), best[1], color, cconf
+    for cand in _iter_tta_candidates(body):
+        if consider(cand):
+            break
+    return best[0].replace("#", ""), best[1], color, cconf
+
+
 def _recognize_best(rect_body, warp_body=None):
     """矩形裁剪是基线；透视校正只在矩形读不出有效车牌时作为补救。
 
@@ -817,13 +998,10 @@ def _recognize_best(rect_body, warp_body=None):
     基础结果已经读出合法车牌且置信度达标时不再跑增强/放大等 TTA：轻量化设备
     （RK3568 单核 NPU 等）每次多跑 4~6 路 CRNN 会和整车检测抢算力，把检测帧率拖到 1~2 FPS。
     """
-    # 轻量化设备（单核 NPU / 小内存）不做多路 TTA：只保留基线一次（透视校正作兜底）；
-    # 多核 NPU / GPU 等强设备照常跑 TTA。
-    light = _light_ocr()
     base = _forward(rect_body)
     if _text_ok(base[0]) and base[1] >= ACCEPT_CONF:
         return base
-    text, conf, color, cconf = _pick([base] if light else [base] + _tta_candidates(rect_body))
+    text, conf, color, cconf = _recognize_candidates(base, rect_body)
     if warp_body is None or (_text_ok(text) and conf >= ACCEPT_CONF):
         return text, conf, color, cconf
 
@@ -831,9 +1009,7 @@ def _recognize_best(rect_body, warp_body=None):
     if _text_ok(w_base[0]) and w_base[1] >= 0.85:
         w_text, w_conf, w_color, w_cconf = w_base
     else:
-        w_text, w_conf, w_color, w_cconf = _pick(
-            [w_base] if light else [w_base] + _tta_candidates(warp_body)
-        )
+        w_text, w_conf, w_color, w_cconf = _recognize_candidates(w_base, warp_body)
     if _rank(w_text, w_conf, w_color) > _rank(text, conf, color):
         return w_text, w_conf, w_color, w_cconf
     return text, conf, color, cconf
@@ -885,12 +1061,58 @@ def _iou(a, b) -> float:
     return inter / union if union > 0 else 0.0
 
 
-def _detect_boxes(img: np.ndarray, min_conf: float, imgsz: int):
+def _detect_boxes(img: np.ndarray, min_conf: float, imgsz: int,
+                  fd_ctx=None, rect=None):
     """跑一次车牌定位，返回 (boxes_xyxy, confs, cls_ids, quads) 四个列表。
 
     quads 为每个框的 4 个角点 [[x,y]×4]，旧版无关键点权重时为 None。
+    fd_ctx 非空时（NV12 dma-buf 帧零拷贝，见 relay._grab_fast_fd）优先让 RGA
+    直接从帧 fd 裁剪盒区域送入模型，跳过车辆 BGR numpy；失败回退 detect_bgr。
+    rect 为 img 在源帧中的像素矩形 (sx, sy, scw, sch)，仅在 fd_ctx 路径使用。
     """
     if _edge_det is not None:
+        if fd_ctx is not None and rect is not None and hasattr(_edge_det, "detect_nv12_fd"):
+            try:
+                sx, sy, scw, sch = (int(round(float(v))) for v in rect)
+                with _lock:
+                    dets = _edge_det.detect_nv12_fd(
+                        int(fd_ctx["fd"]), int(fd_ctx["w"]), int(fd_ctx["h"]),
+                        int(fd_ctx.get("hs") or fd_ctx["w"]),
+                        int(fd_ctx.get("vs") or fd_ctx["h"]),
+                        sx, sy, scw, sch, float(min_conf))
+                boxes = [d[2] for d in dets]
+                confs = [d[1] for d in dets]
+                clss = [d[0] for d in dets]
+                quads = [d[3] for d in dets] if dets else None
+                return boxes, confs, clss, quads
+            except Exception as exc:
+                log.debug("NV12 fd 车牌检测失败，回退 BGR 路径: %s", exc)
+        if hasattr(_edge_det, "detect_bgr"):
+            try:
+                with _lock:
+                    dets = _edge_det.detect_bgr(img, min_conf)
+                boxes = [d[2] for d in dets]
+                confs = [d[1] for d in dets]
+                clss = [d[0] for d in dets]
+                quads = [d[3] for d in dets] if dets else None
+                return boxes, confs, clss, quads
+            except Exception as exc:
+                log.warning("车牌检测原生零拷贝失败，回退 rknnlite: %s", exc)
+                fb = _pose_fallback_runner()
+                if fb is None:
+                    raise
+                from .edge_infer import decode_pose, letterbox, yolo_input
+                lb, ratio, pad = letterbox(img, _edge_det_size)
+                inp = yolo_input(lb, "rknn")
+                with _lock:
+                    outs = fb.infer(inp)
+                dets = decode_pose(outs[0], ratio, pad, conf=min_conf, iou=0.7,
+                                   num_classes=2, num_kpts=4)
+                boxes = [d[2] for d in dets]
+                confs = [d[1] for d in dets]
+                clss = [d[0] for d in dets]
+                quads = [d[3] for d in dets] if dets else None
+                return boxes, confs, clss, quads
         from .edge_infer import decode_pose, letterbox, yolo_input
         lb, ratio, pad = letterbox(img, _edge_det_size)
         inp = yolo_input(lb, _edge_det_kind)
@@ -924,17 +1146,27 @@ def _detect_boxes(img: np.ndarray, min_conf: float, imgsz: int):
 
 
 def _detect_region(img: np.ndarray, offset, conf: float, imgsz: int = DETECT_SIZE,
-                   weak: list | None = None):
+                   weak: list | None = None, fd_ctx=None):
     """在一块区域里定位车牌（并尽量识别），返回结果列表。
 
     传入 weak 时，把低于正式阈值但高于 WEAK_CONF_RATIO 的候选框（含 4 角点）
     收集为弱检出，供云端人工审核标注；旧版权重没有角点时不收集。
+    fd_ctx 非空时 img 来自同一 NV12 帧（RGA 裁剪），offset 即其在源帧中的左上角，
+    可直接用 detect_nv12_fd 做零拷贝定位。
     """
     h, w = img.shape[:2]
     min_conf = max(0.05, conf * WEAK_CONF_RATIO)
+    rect = None
+    if fd_ctx is not None:
+        try:
+            rect = (int(round(float(offset[0]))), int(round(float(offset[1]))),
+                    int(w), int(h))
+        except Exception:
+            rect = None
     t0 = time.perf_counter()
     try:
-        box_list, conf_list, cls_list, quads = _detect_boxes(img, min_conf, imgsz)
+        box_list, conf_list, cls_list, quads = _detect_boxes(
+            img, min_conf, imgsz, fd_ctx=fd_ctx, rect=rect)
     except Exception as exc:
         bump("det_error")
         log.warning("车牌检测失败: %s", exc)
@@ -1070,7 +1302,7 @@ def recognize_plate_box(crop: np.ndarray, bbox, offset=(0, 0), quad=None):
 
 
 def locate_crop(crop: np.ndarray, offset=(0, 0), conf: float = DETECT_CONF,
-                imgsz: int = DETECT_SIZE):
+                imgsz: int = DETECT_SIZE, fd_ctx=None):
     """只定位车牌（不跑字符识别、不裁剪预览），用于已读好车牌后的位置刷新。
 
     与 recognize_crop 相同的整车/分带检测流程，但省掉 CRNN 识别（~100ms）与
@@ -1083,12 +1315,20 @@ def locate_crop(crop: np.ndarray, offset=(0, 0), conf: float = DETECT_CONF,
     if w < MIN_PLATE_W or h < MIN_PLATE_H:
         return out
     min_conf = max(0.05, conf * WEAK_CONF_RATIO)
+    bands = _bands_enabled()
 
     def scan(img, off, size):
         hh, ww = img.shape[:2]
         t0 = time.perf_counter()
+        rect = None
+        if fd_ctx is not None:
+            try:
+                rect = (int(round(float(off[0]))), int(round(float(off[1]))), int(ww), int(hh))
+            except Exception:
+                rect = None
         try:
-            box_list, conf_list, cls_list, quads = _detect_boxes(img, min_conf, size)
+            box_list, conf_list, cls_list, quads = _detect_boxes(
+                img, min_conf, size, fd_ctx=fd_ctx, rect=rect)
         except Exception as exc:
             bump("det_error")
             log.warning("车牌定位失败: %s", exc)
@@ -1116,7 +1356,7 @@ def locate_crop(crop: np.ndarray, offset=(0, 0), conf: float = DETECT_CONF,
 
     t_all = time.perf_counter()
     scan(crop, offset, imgsz)
-    if not out and not _light_ocr():
+    if not out and not _light_ocr() and bands:
         for top, bottom in SCAN_BANDS:
             y0, y1 = int(h * top), int(h * bottom)
             if y1 - y0 < 40:
@@ -1131,13 +1371,15 @@ def locate_crop(crop: np.ndarray, offset=(0, 0), conf: float = DETECT_CONF,
     return out
 
 
-def recognize_crop(crop: np.ndarray, offset=(0, 0), conf: float = DETECT_CONF):
+def recognize_crop(crop: np.ndarray, offset=(0, 0), conf: float = DETECT_CONF,
+                   fd_ctx=None):
     """在车辆区域里找车牌并识别。
 
     先整车 1280 找一轮（车牌可能在车头/车尾任意高度）；整车完全没定位到
     车牌时，再把车身按高度切成几条带（SCAN_BANDS）分别用 640 扫一遍：
     每条带只占车身一部分，送进网络的等效放大倍数更高，远处小牌更容易检出。
     结果去重后按「是否读出有效车牌 + 置信度」排序。
+    fd_ctx 非空时（NV12 fd 零拷贝裁图）车牌定位直接走 RGA fd 裁剪，跳过 BGR 输入。
     """
     _tls.last_weak = []
     _tls.located = False
@@ -1155,11 +1397,11 @@ def recognize_crop(crop: np.ndarray, offset=(0, 0), conf: float = DETECT_CONF):
     found = []
     weak_raw: list[dict] = []
     t0 = time.perf_counter()
-    found.extend(_detect_region(crop, offset, conf, DETECT_SIZE, weak_raw))
+    found.extend(_detect_region(crop, offset, conf, DETECT_SIZE, weak_raw, fd_ctx=fd_ctx))
     too_small = any(item.get("_too_small") for item in weak_raw)
     weak_raw = [item for item in weak_raw if not item.get("_too_small")]
     # 轻量化设备上一次车牌检测就要几百毫秒并与整车检测抢核：不再做分带二次扫描
-    if not found and h >= 48 and not _light_ocr():
+    if not found and h >= 48 and not _light_ocr() and _bands_enabled():
         for top, bottom in SCAN_BANDS:
             y0, y1 = int(h * top), int(h * bottom)
             if y1 - y0 < 40:
@@ -1167,7 +1409,8 @@ def recognize_crop(crop: np.ndarray, offset=(0, 0), conf: float = DETECT_CONF):
             band = []
             found.extend(
                 _detect_region(
-                    crop[y0:y1, :], (offset[0], offset[1] + y0), conf, 640, band
+                    crop[y0:y1, :], (offset[0], offset[1] + y0), conf, 640, band,
+                    fd_ctx=fd_ctx
                 )
             )
             too_small = too_small or any(item.get("_too_small") for item in band)

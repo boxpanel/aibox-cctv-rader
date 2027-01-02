@@ -35,6 +35,19 @@ from .timing import SegmentTimer, WindowFps
 from .tracker import Tracker, plate_stale, project_plate
 
 log = logging.getLogger(__name__)
+
+
+def _release_fd_ctx(fd_ctx) -> None:
+    """归还零拷贝抓帧槽位引用（relay 在 fd_ctx 里带引擎与槽位号，可重复调用无副作用）。"""
+    if not fd_ctx:
+        return
+    try:
+        eng = fd_ctx.get("_eng")
+        slot = fd_ctx.get("_slot")
+        if eng is not None and slot is not None:
+            eng.release_snapshot_fd(int(slot))
+    except Exception:
+        pass
 _timer_plate = SegmentTimer("OCR线程")
 _timer_detect = SegmentTimer("检测管线")
 
@@ -363,6 +376,7 @@ class PlateWorker(threading.Thread):
                 # CRNN 与预览编码，让运动中车辆的位置刷新更快、少抢 NPU）
                 if need_text or hint is None:
                     locate_only = not need_text
+                    fd_ctx = None
                     # 4K 主码流帧的下载/裁图推迟到 OCR 线程执行（reformat 4K 约 40~50ms），
                     # 不占用检测线程；裁图失败则跳过本次识别
                     if prepare is not None and crop is None:
@@ -376,16 +390,24 @@ class PlateWorker(threading.Thread):
                                 crop, offset, ref_bbox, hint = pres[0], pres[1], pres[2], pres[3]
                             else:
                                 crop, offset = pres[0], pres[1]
+                            if len(pres) >= 5:
+                                fd_ctx = pres[4]
                         else:
                             crop, offset = None, (0, 0)
                         if crop is None or getattr(crop, "size", 0) == 0:
+                            _release_fd_ctx(fd_ctx)
                             continue
                     prev_plate = track.plate
                     t0 = time.perf_counter()
-                    if locate_only:
-                        result = read_plate_crop(crop, offset, locate_only=True)
-                    else:
-                        result = read_plate_crop(crop, offset, hint=hint)
+                    try:
+                        if locate_only:
+                            result = read_plate_crop(crop, offset, locate_only=True,
+                                                     fd_ctx=fd_ctx)
+                        else:
+                            result = read_plate_crop(crop, offset, hint=hint, fd_ctx=fd_ctx)
+                    finally:
+                        # 零拷贝抓帧槽位的引用只在本次识别期间持有，识别一结束立刻归还
+                        _release_fd_ctx(fd_ctx)
                     _timer_plate.add("识别", time.perf_counter() - t0)
                     track.ocr_attempts += 1
                     # 裁图帧可能是低分辨率检测流：把 OCR 结果坐标换算回显示坐标

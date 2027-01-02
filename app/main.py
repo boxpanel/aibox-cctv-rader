@@ -111,7 +111,7 @@ _det_input_lock = threading.Lock()
 class StartRequest(BaseModel):
     source_type: str = "file"  # file | rtsp | web | camera
     path: str = ""
-    conf: float = 0.42
+    conf: float | None = None  # 空=使用设备优化模板/默认检测置信度
     quality: str = "auto"  # auto（最高画质）| 4k | 1440p | 1080p | 720p | 480p
     passthrough: bool = False  # RTSP 直通：浏览器播原画，前端叠框
     codec: str = "h264"  # h264（GPU 中继 + 前端叠框）| jpeg（服务端画框）
@@ -218,6 +218,18 @@ def index():
     return FileResponse(BASE_DIR / "static" / "index.html")
 
 
+def _resolve_conf(value: float | None) -> float:
+    """请求未指定 conf 时用设备优化模板（device_plan）的检测置信度，否则沿用内置默认。"""
+    if value is not None:
+        return min(0.9, max(0.1, float(value)))
+    try:
+        from . import device_plan
+
+        return min(0.9, max(0.1, float(device_plan.default_conf(0.42))))
+    except Exception:
+        return 0.42
+
+
 @app.post("/api/start")
 def start(req: StartRequest):
     global _last_start_args
@@ -227,7 +239,7 @@ def start(req: StartRequest):
         if _direct is not None:
             _direct.stop()
             state.set_status(direct="", direct_mode="")
-        conf = min(0.9, max(0.1, float(req.conf)))
+        conf = _resolve_conf(req.conf)
         _start_pipeline("camera", "camera", conf, "1080p", direct=True)
         _last_start_args = {"source": "camera", "source_type": "camera", "conf": conf,
                             "quality": "1080p", "direct": True}
@@ -254,7 +266,7 @@ def start(req: StartRequest):
             raise HTTPException(400, f"不支持的文件类型: {suffix}")
         source_type = "image" if is_image_path(source) else "file"
 
-    conf = min(0.9, max(0.1, float(req.conf)))
+    conf = _resolve_conf(req.conf)
     quality = _normalize_quality(req.quality)
 
     if source_type == "rtsp" and req.passthrough:
@@ -300,8 +312,9 @@ async def upload(file: UploadFile = File(...), quality: str = Form("auto"),
     global _last_start_args
     source_type = "image" if is_image_path(str(dest)) else "file"
     q = _normalize_quality(quality)
-    _start_pipeline(str(dest), source_type, 0.42, q, codec=codec)
-    _last_start_args = {"source": str(dest), "source_type": source_type, "conf": 0.42,
+    conf = _resolve_conf(None)
+    _start_pipeline(str(dest), source_type, conf, q, codec=codec)
+    _last_start_args = {"source": str(dest), "source_type": source_type, "conf": conf,
                         "quality": q, "codec": codec}
     return {"ok": True, "source": str(dest), "source_type": source_type}
 
@@ -544,7 +557,7 @@ def _build_status():
                     for k, v in (getattr(p, "_timing", {}) or {}).items()
                     if k in ("py_prep_ms", "trk_upd_ms", "radar_ms", "ocrq_ms",
                              "ocr_dt_ms", "py_track_ms", "py_snap_ms", "py_push_ms",
-                             "lag_ms")
+                             "pick_wait_ms", "lag_ms")
                 },
                 "far_err": getattr(p, "_stat_far_err", 0),
                 "far_err_msg": getattr(p, "_stat_far_err_msg", ""),
@@ -588,6 +601,7 @@ def _build_status():
     except Exception:
         pass
     st.setdefault("autotune", {"available": False, "enabled": False})
+    st["country"] = cloud_sync.current_country()
     st.update(_model_status())
     try:
         st["radar"] = radar_mod.manager.summary()

@@ -3,7 +3,9 @@
 from __future__ import annotations
 
 import logging
+import os
 import time
+from pathlib import Path
 from urllib.parse import urlparse
 
 log = logging.getLogger(__name__)
@@ -20,6 +22,34 @@ PROBE_HEADERS = {
     "Referer": "https://www.youtube.com/",
 }
 RESOLVE_ATTEMPTS = 5
+
+
+def _ytdlp_extra_opts() -> dict:
+    """YouTube 人机校验/受限网络的兜底配置：cookies 文件与代理。
+
+    - cookies：环境变量 CCTV_YTDLP_COOKIES 指定的路径，或项目根目录 cookies.txt
+      （Netscape 格式，浏览器插件导出 YouTube 登录态即可绕过 "Sign in to confirm
+      you're not a bot"）；
+    - 代理：环境变量 CCTV_YTDLP_PROXY（如 http://127.0.0.1:7890 / socks5://...）。
+    """
+    extra: dict = {}
+    cand = []
+    env_cookie = (os.environ.get("CCTV_YTDLP_COOKIES") or "").strip()
+    if env_cookie:
+        cand.append(env_cookie)
+    base = Path(__file__).resolve().parent.parent
+    cand += [str(base / "cookies.txt"), str(base / "youtube_cookies.txt")]
+    for p in cand:
+        try:
+            if p and Path(p).is_file() and Path(p).stat().st_size > 0:
+                extra["cookiefile"] = p
+                break
+        except OSError:
+            continue
+    proxy = (os.environ.get("CCTV_YTDLP_PROXY") or "").strip()
+    if proxy:
+        extra["proxy"] = proxy
+    return extra
 
 
 def is_direct_stream(url: str) -> bool:
@@ -110,6 +140,7 @@ def _extract_info(url: str, quality: str, prefer_av1: bool = False) -> tuple[dic
         "no_warnings": True,
         "noplaylist": True,
         "format": fmt,
+        **_ytdlp_extra_opts(),
     }
     last_err = ""
     for attempt in range(RESOLVE_ATTEMPTS):
@@ -124,6 +155,10 @@ def _extract_info(url: str, quality: str, prefer_av1: bool = False) -> tuple[dic
                 raise RuntimeError("无法解析出可播放的视频流地址")
         except Exception as exc:
             last_err = str(exc)
+            if "not a bot" in last_err or "Sign in to confirm" in last_err:
+                raise RuntimeError(
+                    last_err + "\n（YouTube 对当前出口 IP 触发人机校验：稍后重试，"
+                    "或放置 cookies.txt / 设置 CCTV_YTDLP_PROXY）") from exc
             if attempt >= 1:  # 解析本身失败（如格式不存在）最多重试 1 次，不必空耗
                 raise RuntimeError(last_err) from exc
             log.warning("解析视频地址失败，重试：%s", exc)

@@ -366,6 +366,46 @@ class FastDet:
             return None
         return bytes(buf), int(pts.value)
 
+    def last_ready_ms(self) -> float:
+        """最近一次取帧结果的后处理完成时刻（CLOCK_MONOTONIC ms，无则 0）。"""
+        py = self._py
+        if py is None:
+            return 0.0
+        try:
+            return float(getattr(py, "last_ready_ms", 0.0) or 0.0)
+        except Exception:
+            return 0.0
+
+    def grab_snapshot_fd(self, want_pts_ms: int, max_dist_ms: int = 120):
+        """零拷贝抓帧：返回 (slot, fd, w, h, pts_ms) 或 None（仅 pybind11 扩展支持）。
+
+        fd 为环形缓存槽位的 NV12 dma-buf，供 RGA 直接裁剪；用完必须调用
+        release_snapshot_fd(slot)，或用 retain_snapshot_fd 追加同帧引用。
+        """
+        py = self._py
+        fn = getattr(py, "grab_snapshot_fd", None) if py is not None else None
+        if fn is None:
+            return None
+        res = fn(int(want_pts_ms), int(max_dist_ms))
+        if res is None:
+            return None
+        slot, fd, w, h, pts = res
+        return int(slot), int(fd), int(w), int(h), int(pts)
+
+    def retain_snapshot_fd(self, slot: int) -> bool:
+        py = self._py
+        fn = getattr(py, "retain_snapshot_fd", None) if py is not None else None
+        if fn is None:
+            return False
+        return bool(fn(int(slot)))
+
+    def release_snapshot_fd(self, slot: int) -> bool:
+        py = self._py
+        fn = getattr(py, "release_snapshot_fd", None) if py is not None else None
+        if fn is None:
+            return False
+        return bool(fn(int(slot)))
+
     def stats(self) -> dict:
         # 耗时字段是引擎「累计平均」，调用方会按累计计数差分还原每帧样本，
         # 这里不能提前四舍五入（乘上累计帧数后误差会被放大），保留原始精度

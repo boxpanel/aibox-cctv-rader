@@ -388,6 +388,15 @@ def select_profile(device: str = "") -> str:
     env = (os.environ.get("CCTV_PROFILE") or "").strip().lower()
     if env in _PROFILES:
         return env
+    # 服务端下发的设备优化模板可指定硬件档位（人工调优结果，环境变量仍优先）
+    try:
+        from . import device_plan
+
+        plan_prof = str(device_plan.runtime_value("profile", "") or "").strip().lower()
+        if plan_prof in _PROFILES:
+            return plan_prof
+    except Exception:
+        pass
     info = profile()
     kind = str(info.get("device_kind") or "cpu")
     caps = set(info.get("capabilities") or [])
@@ -464,6 +473,14 @@ def route(device: str = "") -> dict:
     if backend == "rockchip_npu":
         avail = max(1, min(3, int(info.get("npu_cores") or 1)))
         prof["npu_cores"] = avail if name == "npu_dual_highres" else 1
+        try:
+            from . import device_plan
+
+            ov_cores = int(device_plan.runtime_value("npu_cores", 0) or 0)
+            if ov_cores > 0:
+                prof["npu_cores"] = max(1, min(3, min(avail, ov_cores)))
+        except Exception:
+            pass
         decode = "mpp+rga"
     else:
         prof["npu_cores"] = 0
@@ -561,6 +578,21 @@ def policy(device: str = "") -> dict:
         _mname, _minp = _loaded_model_info()
         if _minp:
             pol["model_input"] = _minp
+    except Exception:
+        pass
+    # 设备优化模板（服务端按机型+平台固化）里的运行时参数覆盖档位默认值；
+    # 页面手工选择 / 环境变量的优先级仍在其后
+    try:
+        from . import device_plan
+
+        ov = device_plan.policy_overrides()
+        if ov.get("detect_quality"):
+            pol["detect_quality"] = ov["detect_quality"]
+        pol["dual_stream"] = bool(ov.get("dual_stream", pol["dual_stream"]))
+        pol["ocr_gap"] = float(ov.get("ocr_gap") or pol["ocr_gap"])
+        pol["ocr_batch"] = int(ov.get("ocr_batch") or pol["ocr_batch"])
+        if int(ov.get("cv2_threads") or 0) > 0:
+            pol["cv2_threads"] = int(ov["cv2_threads"])
     except Exception:
         pass
     try:

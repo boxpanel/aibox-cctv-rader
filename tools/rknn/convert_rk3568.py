@@ -20,10 +20,11 @@
     python tools/rknn/convert_rk3568.py --model plate_rec --calib models/rknn/calib/plate_rec
     python tools/rknn/convert_rk3568.py --all --verify                  # 转完用模拟器跑一次
 
-产物（拷到 RK3568 板端项目的 models/rknn/ 下）：
-    yolo26s_640_rk3568.rknn
-    plate_pose_640_rk3568.rknn
-    plate_rec_rk3568.rknn
+产物（拷到板端项目的 models/rknn/ 下）：
+    yolo26s_640_<target>.rknn
+    plate_pose_640_<target>.rknn
+    plate_rec_<target>.rknn
+    例：--target rk3576 → yolo26s_640_rk3576.rknn / plate_pose_640_rk3576.rknn / plate_rec_rk3576.rknn
     *.meta.json（板端后端需要 imgsz / names，务必一起拷）
 
 板端部署要点：
@@ -31,8 +32,8 @@
        保证 librknnrt 版本 >= 转换所用 rknn-toolkit2 版本；
     2. 应用依赖只需 fastapi uvicorn opencv-python-headless numpy pillow requests（无需 torch）；
     3. 把本目录 models/rknn/ 整个目录（含 .rknn、.meta.json）拷到板端项目同路径；
-    4. 启动： PORT=8001 python -m app.main；/api/status 的 device 会显示 NPU · RK3568，
-       模型名会显示 *_rk3568.rknn；
+    4. 启动： PORT=8001 python -m app.main；/api/status 的 device 会显示 NPU · RK3568/RK3576，
+       模型名应显示 *_rk3576.rknn（RK3576 板卡，需 --target rk3576）或 *_rk3568.rknn（旧 RK3568）；
     5. 若量化后精度明显下降：用 --no-quant 先对比，再增加/更换校准集（真实道路帧，80-200 张）
        或检查 rknn.build 日志里的不支持算子回退。
 """
@@ -61,21 +62,21 @@ STD_REC = round(0.193 * 255.0, 3)
 SPECS = {
     "det": {
         "onnx": "yolo26s_640.onnx",
-        "rknn": "yolo26s_640_rk3568.rknn",
+        "rknn": "yolo26s_640",
         "calib": "det",
         "mean": [0.0, 0.0, 0.0],
         "std": [255.0, 255.0, 255.0],
     },
     "plate_det": {
         "onnx": "plate_pose_640.onnx",
-        "rknn": "plate_pose_640_rk3568.rknn",
+        "rknn": "plate_pose_640",
         "calib": "plate_det",
         "mean": [0.0, 0.0, 0.0],
         "std": [255.0, 255.0, 255.0],
     },
     "plate_rec": {
         "onnx": "plate_rec.onnx",
-        "rknn": "plate_rec_rk3568.rknn",
+        "rknn": "plate_rec",
         "calib": "plate_rec",
         "mean": [MEAN_REC, MEAN_REC, MEAN_REC],
         "std": [STD_REC, STD_REC, STD_REC],
@@ -129,7 +130,9 @@ def convert_one(name: str, args, calib_root: Path, onnx_dir: Path, out_dir: Path
 
     spec = SPECS[name]
     onnx_path = onnx_dir / spec["onnx"]
-    out_path = out_dir / spec["rknn"]
+    # 输出文件名后缀跟随目标平台（rk3566 与 rk3568 NPU 同代，沿用 rk3568 后缀）
+    target_suffix = "rk3576" if args.target == "rk3576" else "rk3568"
+    out_path = out_dir / f"{spec['rknn']}_{target_suffix}.rknn"
     if not onnx_path.exists():
         print(f"[{name}] 找不到 ONNX: {onnx_path}")
         return False

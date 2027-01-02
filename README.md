@@ -92,7 +92,7 @@ start.bat
 | `CLOUD_URL` | 云端模型服务器地址（优先级：环境变量 > `.cctv_cloud` > 默认值），留空关闭云端同步 | 安装时写入 `http://192.168.1.223` |
 | `CLOUD_TOKEN` | 云端写接口令牌（与服务器一致时携带） | 空 |
 | `CLOUD_DEVICE_ID` | 设备唯一标识 | 主机名 |
-| `PLATE_COUNTRY` | 车牌规则国家代码 | `CN` |
+| `PLATE_COUNTRY` | 车牌国家代码（安装时交互选择写入 `.cctv_country`，`start.sh` 启动时读入，环境变量优先；客户端固定按该国家上报样本/训练并拉取对应国家模型） | 安装时选定，默认 `CN` |
 | `CCTV_BACKEND` | 强制推理后端：`rknn` / `ort` / `torch` | 自动判断 |
 | `CCTV_DET_BACKEND` / `CCTV_PLATE_BACKEND` | 分别指定检测 / 车牌推理后端 | 自动判断 |
 | `CCTV_PLATFORM` | 强制平台名（如 `rk3568`、`x86_64`） | 自动识别 |
@@ -111,7 +111,7 @@ start.bat
   - `models/plate_rec_color.pth`（CRNN 车牌字符识别）
   - `models/twinlitenet.onnx`（车道线）、`models/realesr_general_x4v3.onnx`（超分，可选）
 - **瑞芯微开发板（RKNN / ONNX 后端）**：`models/rknn/` 下放置 `.rknn` / `.onnx` 及对应 `.meta.json`
-  - `yolo26s_640_rk3568.rknn`、`plate_pose_640_rk3568.rknn`、`plate_rec_rk3568.rknn`
+  - `yolo26s_640_rk3576.rknn`、`plate_pose_640_rk3576.rknn`、`plate_rec_rk3576.rknn`（当前生产板卡 RK3576，本地文件名按实际目标平台命名；云端产物名仍由平台字段区分）
   - 车辆检测 RKNN 同时兼容两种输出格式（自动识别，无需改配置）：
     - 旧单输出模型（`output0 [1,4+K,N]`，模型自带 grid 解码 / Sigmoid / Concat）；
     - **head6 六输出模型**（`box_p3/p4/p5 [1,4,H,W]` + `cls_p3/p4/p5 [1,K,H,W]` 原始卷积，剥离 Detect Head 尾部解码后做纯 INT8 量化）：NPU 端零 FP16 层，C++ 原生后端按原生 NC1HWC2 零拷贝读取、INT8 整数阈值粗筛后仅在 CPU 端解码命中的少量候选框（`fastdet.cpp` 的 `Head6View` / `run_head6`；Python 侧由 `edge_infer.decode_detect` 的 `_decode_head6` 兼容自检/远景路径）。截断导出与纯 INT8 转换脚本见云端 `/root/export_head6_onnx.py`、`/root/conv_head6_rknn.py`（尚未内置进云端 `convert_worker` 自动转换流程）。
@@ -122,7 +122,7 @@ start.bat
 - **模型转换脚本**：`tools/rknn/`
   - `export_rk3568.py` 导出 ONNX 与 `.meta.json`
   - `make_calib.py` 生成 INT8 校准集
-  - `convert_rk3568.py` 在 Linux 上使用 `rknn-toolkit2` 转换为 RK3568 `.rknn`
+  - `convert_rk3568.py` 在 Linux 上使用 `rknn-toolkit2` 转换 `.rknn`（默认目标 rk3568；RK3576 板端用 `--target rk3576`，输出 `*_rk3576.rknn`）
 
 ## 📁 目录结构
 

@@ -60,6 +60,11 @@ if [ -z "${CLOUD_URL+x}" ] && [ -f "$CLOUD_FILE" ]; then
   CLOUD_URL="$(tr -d '[:space:]' < "$CLOUD_FILE" 2>/dev/null || true)"
 fi
 export CLOUD_URL="${CLOUD_URL-http://127.0.0.1:8100}"
+# 车牌国家：客户端安装时选定并写入 .cctv_country（环境变量 PLATE_COUNTRY 优先，默认 CN）
+COUNTRY_FILE="$SCRIPT_DIR/.cctv_country"
+if [ -z "${PLATE_COUNTRY:-}" ] && [ -f "$COUNTRY_FILE" ]; then
+  PLATE_COUNTRY="$(tr -d '[:space:]' < "$COUNTRY_FILE" 2>/dev/null || true)"
+fi
 export PLATE_COUNTRY="${PLATE_COUNTRY:-CN}"
 export CLOUD_DEVICE_ID="${CLOUD_DEVICE_ID:-$(hostname 2>/dev/null || echo cctv-client)}"
 # RKNN 量化精度：默认 int8（RK3568 NPU 吞吐约为 fp16 的 2 倍）；

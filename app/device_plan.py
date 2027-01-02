@@ -1,0 +1,239 @@
+# -*- coding: utf-8 -*-
+"""设备优化方案（服务端按 机型+平台 固化的模板）本地缓存与读取。
+
+流程：客户端首次启动向服务端拉取本机型已固化模板 -> 下载模板指定的模型产物 ->
+把参数写入 models/device_plan.json；检测/跟踪/硬件策略等模块从这里读取生效值。
+"""
+from __future__ import annotations
+
+import json
+import logging
+import os
+import re
+import threading
+import time
+from pathlib import Path
+
+log = logging.getLogger(__name__)
+
+ROOT = Path(__file__).resolve().parent.parent
+PLAN_PATH = ROOT / "models" / "device_plan.json"
+
+RUNTIME_DEFAULTS: dict = {
+    "conf": 0.42,
+    "min_conf": {"person": 0.5, "bicycle": 0.45, "bus": 0.55, "truck": 0.5},
+    "confirm_hits": 4,
+    "profile": "",
+    "detect_quality": "",
+    "dual_stream": True,
+    "ocr_gap": 1.0,
+    "ocr_batch": 2,
+    "cv2_threads": 0,
+    "npu_cores": 0,
+    "rknn_quant": "int8",
+    "autotune": True,
+    "far": {},
+}
+
+_cache_lock = threading.Lock()
+_cache: dict = {"mtime": None, "data": {}}
+
+
+_VENDOR_PREFIXES = ("friendlyelec", "rockchip", "radxa", "orangepi", "bananapi", "banana pi")
+
+
+def _norm_name(value: str) -> str:
+    """机型名归一：去掉厂商前缀、空白统一成短横线（"FriendlyElec NanoPi M5" → "NanoPi-M5"）。"""
+    s = re.sub(r"\s+", " ", str(value or "").strip())[:64]
+    low = s.lower()
+    for vendor in _VENDOR_PREFIXES:
+        if low.startswith(vendor + " "):
+            s = s[len(vendor):].strip()
+            break
+    return re.sub(r"\s+", "-", s)
+
+
+def device_model() -> str:
+    """当前设备机型：显式 CCTV_DEVICE_MODEL > 板卡型号 /proc/device-tree/model > CLOUD_DEVICE_ID。
+
+    注意 CLOUD_DEVICE_ID 是设备实例标识（start.sh 默认取主机名），不代表机型；
+    新装机主机名可能与机型无关，因此优先读设备树型号并归一成与云端模板一致的名称。
+    """
+    raw = os.getenv("CCTV_DEVICE_MODEL", "").strip()
+    if raw:
+        return _norm_name(raw)
+    try:
+        raw = Path("/proc/device-tree/model").read_bytes().decode("utf-8", "ignore")
+        raw = raw.replace("\x00", "").strip()
+        if raw:
+            return _norm_name(raw)
+    except Exception:
+        pass
+    raw = os.getenv("CLOUD_DEVICE_ID", "").strip()
+    if raw:
+        return _norm_name(raw)
+    try:
+        from . import edge_infer
+
+        return _norm_name(edge_infer.platform_name())
+    except Exception:
+        return ""
+
+
+def platform_name() -> str:
+    try:
+        from . import edge_infer
+
+        return edge_infer.platform_name()
+    except Exception:
+        return ""
+
+
+def load() -> dict:
+    """读取本地已应用的设备方案（按文件 mtime 缓存）。"""
+    try:
+        st = PLAN_PATH.stat()
+        mtime = (st.st_mtime_ns, st.st_size)
+    except OSError:
+        return {}
+    with _cache_lock:
+        if _cache["mtime"] == mtime:
+            return _cache["data"]
+    try:
+        data = json.loads(PLAN_PATH.read_text(encoding="utf-8"))
+        if not isinstance(data, dict):
+            data = {}
+    except Exception:
+        data = {}
+    with _cache_lock:
+        _cache["mtime"] = mtime
+        _cache["data"] = data
+    return data
+
+
+def save(bundle: dict) -> None:
+    """原子写入本地设备方案文件。"""
+    PLAN_PATH.parent.mkdir(parents=True, exist_ok=True)
+    tmp = PLAN_PATH.with_name(PLAN_PATH.name + ".tmp")
+    tmp.write_text(json.dumps(bundle, ensure_ascii=False, indent=2), encoding="utf-8")
+    os.replace(tmp, PLAN_PATH)
+    with _cache_lock:
+        _cache["mtime"] = None
+        _cache["data"] = {}
+
+
+def config() -> dict:
+    cfg = load().get("config")
+    return cfg if isinstance(cfg, dict) else {}
+
+
+def runtime() -> dict:
+    rt = config().get("runtime")
+    merged = json.loads(json.dumps(RUNTIME_DEFAULTS, ensure_ascii=False))
+    if isinstance(rt, dict):
+        for k, v in rt.items():
+            if k == "min_conf" and isinstance(v, dict):
+                merged["min_conf"] = {**merged.get("min_conf", {}), **v}
+            else:
+                merged[k] = v
+    return merged
+
+
+def runtime_value(key: str, default=None):
+    rt = runtime()
+    val = rt.get(key, default)
+    return default if val is None else val
+
+
+def model_params() -> dict:
+    mp = config().get("model_params")
+    return mp if isinstance(mp, dict) else {}
+
+
+def template_models() -> dict:
+    models = config().get("models")
+    return models if isinstance(models, dict) else {}
+
+
+def template_model(kind: str) -> dict | None:
+    entry = template_models().get(kind)
+    return entry if isinstance(entry, dict) else None
+
+
+def has_template() -> bool:
+    return bool(load().get("finalized_at"))
+
+
+def min_conf_defaults() -> dict:
+    mc = runtime().get("min_conf")
+    return mc if isinstance(mc, dict) else {}
+
+
+def confirm_hits(default: int = 4) -> int:
+    try:
+        v = int(runtime_value("confirm_hits", default))
+        return v if 1 <= v <= 10 else default
+    except (TypeError, ValueError):
+        return default
+
+
+def default_conf(default: float = 0.42) -> float:
+    try:
+        v = float(runtime_value("conf", default))
+        return v if 0.05 <= v <= 0.95 else default
+    except (TypeError, ValueError):
+        return default
+
+
+def rknn_quant(default: str = "int8") -> str:
+    q = str(runtime_value("rknn_quant", default) or "").strip().lower()
+    return q if q in ("int8", "fp16") else default
+
+
+def policy_overrides() -> dict:
+    rt = runtime()
+    return {
+        "profile": str(rt.get("profile") or "").strip().lower(),
+        "detect_quality": str(rt.get("detect_quality") or "").strip(),
+        "dual_stream": bool(rt.get("dual_stream", True)),
+        "ocr_gap": float(rt.get("ocr_gap") or 1.0),
+        "ocr_batch": int(rt.get("ocr_batch") or 2),
+        "cv2_threads": int(rt.get("cv2_threads") or 0),
+        "npu_cores": int(rt.get("npu_cores") or 0),
+    }
+
+
+def applied_signature() -> tuple[str, str, float]:
+    data = load()
+    return (
+        str(data.get("device_model") or ""),
+        str(data.get("platform") or ""),
+        float(data.get("finalized_at") or 0.0),
+    )
+
+
+def refresh_runtime() -> None:
+    """把最新方案里的分类置信度推送到已导入的 detector.MIN_CONF（环境变量优先级更高）。"""
+    try:
+        from . import detector
+
+        mc = min_conf_defaults()
+        env_map = {
+            "person": "CCTV_MIN_CONF_PERSON",
+            "bicycle": "CCTV_MIN_CONF_BICYCLE",
+            "bus": "CCTV_MIN_CONF_BUS",
+            "truck": "CCTV_MIN_CONF_TRUCK",
+        }
+        for cls_name, val in mc.items():
+            if cls_name not in detector.MIN_CONF:
+                continue
+            if os.getenv(env_map.get(cls_name, ""), "").strip():
+                continue
+            try:
+                fv = float(val)
+            except (TypeError, ValueError):
+                continue
+            if 0.05 <= fv <= 0.95:
+                detector.MIN_CONF[cls_name] = fv
+    except Exception:
+        pass

@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import hashlib
 import logging
+import os
 import threading
 import time
 from pathlib import Path
@@ -52,9 +53,9 @@ def _meta_input_hw(meta: dict, fallback: int = 640) -> tuple[int, int]:
 
 
 DET_WEIGHTS = ROOT / "yolo26s.pt"
-# RK3568/RK3588 边缘模型（tools/rknn/export_rk3568.py 导出 ONNX，convert_rk3568.py 转 RKNN）
+# 边缘模型：实际目标平台由云端产物/平台 pin 决定，本地文件名固定为当前生产平台 rk3576
 RKNN_DIR = ROOT / "models" / "rknn"
-RKNN_WEIGHTS = RKNN_DIR / "yolo26s_640_rk3568.rknn"
+RKNN_WEIGHTS = RKNN_DIR / "yolo26s_640_rk3576.rknn"
 ONNX_WEIGHTS = RKNN_DIR / "yolo26s_640.onnx"
 META_PATH = RKNN_DIR / "yolo26s_640.meta.json"
 # 远景检测（远景 ROI 裁切 / 大模型定期补检）配置：由 relay 在管线启动时读取并下传
@@ -68,8 +69,33 @@ KEEP_CLASSES = {
 
 VEHICLE_CLASSES = {"car", "motorcycle", "bus", "truck", "bicycle"}
 
-# 分类型最低置信度：行人误检多，卡得更严
-MIN_CONF = {"person": 0.5, "bicycle": 0.45}
+# 分类型最低置信度：行人误检多，卡得更严；bus/truck 训练样本少、背景纹理误检概率高，也提高门槛
+# 优先级：环境变量 > 服务端下发的设备优化模板（device_plan） > 内置默认
+def _min_conf_for(cls_name: str, env_name: str, default: float) -> float:
+    raw = os.getenv(env_name, "").strip()
+    if raw:
+        try:
+            val = float(raw)
+            return val if 0.05 <= val <= 0.95 else default
+        except ValueError:
+            return default
+    try:
+        from . import device_plan
+
+        val = device_plan.min_conf_defaults().get(cls_name)
+        if val is not None and 0.05 <= float(val) <= 0.95:
+            return float(val)
+    except Exception:
+        pass
+    return default
+
+
+MIN_CONF = {
+    "person": _min_conf_for("person", "CCTV_MIN_CONF_PERSON", 0.5),
+    "bicycle": _min_conf_for("bicycle", "CCTV_MIN_CONF_BICYCLE", 0.45),
+    "bus": _min_conf_for("bus", "CCTV_MIN_CONF_BUS", 0.55),
+    "truck": _min_conf_for("truck", "CCTV_MIN_CONF_TRUCK", 0.50),
+}
 
 # 难例采集：低于正式阈值但高于该比例的候选框作为弱检出上报
 WEAK_CONF_RATIO = 0.5

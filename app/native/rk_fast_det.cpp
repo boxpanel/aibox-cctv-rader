@@ -17,6 +17,8 @@
 #include <vector>
 
 #include "fastdet.h"
+#include "plate_native.h"
+#include "tracker_core_pybind.h"
 
 namespace py = pybind11;
 
@@ -157,6 +159,7 @@ public:
             rc = fastdet_wait(handle_, timeout_ms, boxes, FASTDET_MAX_BOXES, &count, &pts);
         }
         if (rc <= 0) return py::none();
+        last_ready_ms_ = fastdet_last_ready_ms(handle_);
         int n = count < FASTDET_MAX_BOXES ? count : FASTDET_MAX_BOXES;
         py::list items;
         for (int i = 0; i < n; i++) {
@@ -191,6 +194,7 @@ public:
             rc = fastdet_wait(handle_, timeout_ms, boxes, FASTDET_MAX_BOXES, &count, &pts);
         }
         if (rc <= 0) return -1;
+        last_ready_ms_ = fastdet_last_ready_ms(handle_);
         int n = count < FASTDET_MAX_BOXES ? count : FASTDET_MAX_BOXES;
         for (int i = 0; i < n; i++) {
             float* p = flat_ + i * 8;
@@ -210,6 +214,7 @@ public:
 
     int64_t last_pts_ms() const { return last_pts_; }
     int last_count() const { return last_count_; }
+    double last_ready_ms() const { return last_ready_ms_; }
     uintptr_t flat_ptr() const { return (uintptr_t)flat_; }
 
     // ---- 检测结果整理（替代 Python format_edge_preds 的逐框字典/去重/限高） ----
@@ -473,6 +478,48 @@ public:
         return out;
     }
 
+    // 零拷贝抓帧：返回 (slot, fd, w, h, pts_ms)，fd 为 NV12 环形缓存槽位的 dma-buf，
+    // 供 RGA 直接裁剪（不经 Python 整帧拷贝）；用完必须 release_snapshot_fd(slot)。
+    py::object grab_snapshot_fd(int64_t want_pts_ms, int64_t max_dist_ms) {
+        if (!handle_) return py::none();
+        int fd = -1, w = 0, h = 0, slot = -1;
+        int64_t pts = 0;
+        int rc;
+        {
+            py::gil_scoped_release rel;
+            rc = fastdet_grab_frame_fd(handle_, want_pts_ms, max_dist_ms,
+                                       &fd, &w, &h, &pts, &slot);
+        }
+        if (rc != 1) return py::none();
+        py::tuple out(5);
+        out[0] = slot;
+        out[1] = fd;
+        out[2] = w;
+        out[3] = h;
+        out[4] = pts;
+        return out;
+    }
+
+    bool retain_snapshot_fd(int slot) {
+        if (!handle_) return false;
+        int rc;
+        {
+            py::gil_scoped_release rel;
+            rc = fastdet_retain_frame_fd(handle_, slot);
+        }
+        return rc == 1;
+    }
+
+    bool release_snapshot_fd(int slot) {
+        if (!handle_) return false;
+        int rc;
+        {
+            py::gil_scoped_release rel;
+            rc = fastdet_release_frame_fd(handle_, slot);
+        }
+        return rc == 0;
+    }
+
     const std::string& profile() const { return profile_; }
     void stop() {
         if (handle_) {
@@ -491,6 +538,7 @@ private:
     alignas(64) float flat_[FASTDET_MAX_BOXES * 8] = {};
     int64_t last_pts_ = 0;
     int last_count_ = -1;
+    double last_ready_ms_ = 0.0;
     std::vector<FmtEntry> fmt_;
     double fmt_max_h_frac_ = 0.75;
     int fmt_weak_limit_ = 50;
@@ -882,6 +930,7 @@ PYBIND11_MODULE(rk_fast_det, m) {
              py::arg("timeout_ms") = 0)
         .def_property_readonly("last_pts_ms", &DetectorBackend::last_pts_ms)
         .def_property_readonly("last_count", &DetectorBackend::last_count)
+        .def_property_readonly("last_ready_ms", &DetectorBackend::last_ready_ms)
         .def_property_readonly("flat_ptr", &DetectorBackend::flat_ptr)
         .def("configure_format", &DetectorBackend::configure_format,
              py::arg("names"), py::arg("cn_names"), py::arg("keep_classes"),
@@ -895,6 +944,10 @@ PYBIND11_MODULE(rk_fast_det, m) {
         .def("get_snapshot", &DetectorBackend::get_snapshot)
         .def("get_snapshot_near", &DetectorBackend::get_snapshot_near,
              py::arg("want_pts_ms"), py::arg("max_dist_ms") = 120)
+        .def("grab_snapshot_fd", &DetectorBackend::grab_snapshot_fd,
+             py::arg("want_pts_ms"), py::arg("max_dist_ms") = 120)
+        .def("retain_snapshot_fd", &DetectorBackend::retain_snapshot_fd, py::arg("slot"))
+        .def("release_snapshot_fd", &DetectorBackend::release_snapshot_fd, py::arg("slot"))
         .def("stop", &DetectorBackend::stop)
         .def("close", &DetectorBackend::close)
         .def_property_readonly("profile", &DetectorBackend::profile);
@@ -910,4 +963,36 @@ PYBIND11_MODULE(rk_fast_det, m) {
           py::arg("dets"), py::arg("occupied"), py::arg("vehicle_classes"));
     m.def("tracker_leftover_accept", &tracker_leftover_accept,
           py::arg("dets"), py::arg("left_dup"), py::arg("vehicle_classes"));
+    ftcore_py::bind_tracker_core(m);
+
+    m.def("crop_nv12_fd_bgr", &plate_native::crop_nv12_fd_bgr,
+          py::arg("fd"), py::arg("sw"), py::arg("sh"),
+          py::arg("sx"), py::arg("sy"), py::arg("cw"), py::arg("ch"));
+
+    py::class_<plate_native::PlateDetectorNative>(m, "PlateDetectorNative")
+        .def(py::init<const std::string&, int>(), py::arg("model_path"), py::arg("core_mask") = 1)
+        .def("detect_bgr", &plate_native::PlateDetectorNative::detect_bgr,
+             py::arg("img"), py::arg("conf") = 0.18f)
+        .def("load_nv12_source", &plate_native::PlateDetectorNative::load_nv12_source,
+             py::arg("data"), py::arg("w"), py::arg("h"))
+        .def("detect_nv12_rect", &plate_native::PlateDetectorNative::detect_nv12_rect,
+             py::arg("sx"), py::arg("sy"), py::arg("scw"), py::arg("sch"),
+             py::arg("conf") = 0.18f)
+        .def("detect_nv12_fd", &plate_native::PlateDetectorNative::detect_nv12_fd,
+             py::arg("fd"), py::arg("sw"), py::arg("sh"), py::arg("hs"), py::arg("vs"),
+             py::arg("sx"), py::arg("sy"), py::arg("scw"), py::arg("sch"),
+             py::arg("conf") = 0.18f)
+        .def("release", &plate_native::PlateDetectorNative::release)
+        .def("close", &plate_native::PlateDetectorNative::release)
+        .def_property_readonly("path", &plate_native::PlateDetectorNative::path)
+        .def_property_readonly("out_c", &plate_native::PlateDetectorNative::out_c)
+        .def_property_readonly("out_n", &plate_native::PlateDetectorNative::out_n);
+    py::class_<plate_native::PlateRecognizerNative>(m, "PlateRecognizerNative")
+        .def(py::init<const std::string&, int, const std::vector<std::string>&>(),
+             py::arg("model_path"), py::arg("core_mask") = 1, py::arg("chars"))
+        .def("recognize_bgr", &plate_native::PlateRecognizerNative::recognize_bgr,
+             py::arg("img"))
+        .def("release", &plate_native::PlateRecognizerNative::release)
+        .def("close", &plate_native::PlateRecognizerNative::release)
+        .def_property_readonly("path", &plate_native::PlateRecognizerNative::path);
 }

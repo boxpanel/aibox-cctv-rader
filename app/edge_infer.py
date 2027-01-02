@@ -426,10 +426,32 @@ def decode_detect(output, ratio: float, pad, conf: float = 0.25, iou: float = 0.
     return out
 
 
+def _pose_matrix(output, num_classes: int, num_kpts: int):
+    """整理 YOLO-pose 输出为 (N, cols)，并返回每个关键点的通道数。
+
+    兼容关键点 2 通道（x,y）与 3 通道（x,y,visibility）：不同权重/导出批次
+    关键点维度不同（如 14 列 vs 18 列），按实际输出列数自动识别。
+    """
+    arr = np.asarray(output)
+    while arr.ndim > 2:
+        arr = arr[0]
+    if arr.ndim != 2:
+        raise ValueError(f"YOLO-pose 输出维度异常: {arr.shape}")
+    for kdim in (3, 2):
+        cols = 4 + num_classes + num_kpts * kdim
+        if arr.shape[1] == cols:
+            return arr, kdim
+        if arr.shape[0] == cols:
+            return arr.T, kdim
+    raise ValueError(
+        f"YOLO-pose 输出形状不匹配（期望 {4 + num_classes + num_kpts * 2} 或 "
+        f"{4 + num_classes + num_kpts * 3} 列）: {arr.shape}")
+
+
 def decode_pose(output, ratio: float, pad, conf: float = 0.18, iou: float = 0.7,
                 num_classes: int = 2, num_kpts: int = 4):
     """解码 YOLO-pose 输出（车牌检测），返回 [(cls_id, score, [x1,y1,x2,y2], [[x,y]×4])]，坐标为原图像素。"""
-    arr = _head_matrix(output, 4 + num_classes + 2 * num_kpts)
+    arr, kdim = _pose_matrix(output, num_classes, num_kpts)
     scores_all = arr[:, 4:4 + num_classes]
     cls = scores_all.argmax(1)
     score = scores_all[np.arange(len(arr)), cls]
@@ -442,7 +464,8 @@ def decode_pose(output, ratio: float, pad, conf: float = 0.18, iou: float = 0.7,
     xyxy = np.stack([cx - bw / 2, cy - bh / 2, cx + bw / 2, cy + bh / 2], axis=1)
     xyxy = _map_xyxy(xyxy, ratio, pad)
     left, top = pad
-    kpts = arr[:, 4 + num_classes:4 + num_classes + 2 * num_kpts].astype(np.float32).reshape(-1, num_kpts, 2).copy()
+    kpts = arr[:, 4 + num_classes:4 + num_classes + kdim * num_kpts].astype(np.float32)
+    kpts = kpts.reshape(-1, num_kpts, kdim)[..., :2].copy()
     kpts[..., 0] = (kpts[..., 0] - left) / ratio
     kpts[..., 1] = (kpts[..., 1] - top) / ratio
     out = []
