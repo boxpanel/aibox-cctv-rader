@@ -11,6 +11,9 @@ __pycache__/
 .cctv_port
 .cctv_cloud
 .cctv_country
+.cctv_profile
+.cctv_hardware.json
+.cctv_device.json
 *.log
 /1
 

@@ -18,6 +18,7 @@ import json
 import os
 import shlex
 import sys
+import time
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parent.parent
@@ -122,6 +123,54 @@ def write_profile(out_dir: Path, data: dict) -> None:
     lines.append(f"CCTV_MODEL_INPUT={shlex.quote(str(_fields(data)['HW_MODEL_INPUT']))}")
     lines.append(f"CCTV_CAPABILITIES={shlex.quote(str(_fields(data)['HW_CAPS']))}")
     (out_dir / ".cctv_profile").write_text("\n".join(lines) + "\n", encoding="utf-8")
+    # 安装绑定：机型 + 平台 + NPU 核数（客户端据此拉取云端 机型+平台 设备优化模板）
+    dev_path = out_dir / ".cctv_device.json"
+    old: dict = {}
+    try:
+        loaded = json.loads(dev_path.read_text(encoding="utf-8"))
+        if isinstance(loaded, dict):
+            old = loaded
+    except Exception:
+        old = {}
+    now = time.time()
+    try:
+        from app.version import version_string
+        app_ver = version_string()
+    except Exception:
+        app_ver = ""
+    device = {
+        "device_model": _device_model_name(hw),
+        "platform": str(hw.get("platform") or hw.get("soc") or "").strip().lower(),
+        "soc": str(hw.get("soc") or ""),
+        "arch": str(hw.get("arch") or ""),
+        "device_kind": str(hw.get("device_kind") or rt.get("device_kind") or "cpu"),
+        "npu_cores": int(hw.get("npu_cores") or rt.get("npu_cores") or 0),
+        "profile": str(rt.get("profile") or hw.get("profile") or ""),
+        "backend": str(rt.get("backend") or ""),
+        "decode": str(rt.get("decode") or ""),
+        "app_version": app_ver,
+        "installed_at": float(old.get("installed_at") or now),
+        "updated_at": now,
+    }
+    dev_path.write_text(json.dumps(device, ensure_ascii=False, indent=2), encoding="utf-8")
+
+
+def _device_model_name(hw: dict) -> str:
+    """机型名（去掉厂商前缀、空白转短横线），与云端模板 key 归一规则一致。"""
+    raw = os.environ.get("CCTV_DEVICE_MODEL", "").strip()
+    if not raw:
+        try:
+            raw = Path("/proc/device-tree/model").read_bytes().decode("utf-8", "ignore")
+            raw = raw.replace("\x00", "").strip()
+        except Exception:
+            raw = ""
+    if not raw:
+        raw = str(hw.get("platform") or hw.get("soc") or "")
+    try:
+        from app.device_plan import _norm_name
+        return _norm_name(raw)
+    except Exception:
+        return "-".join(str(raw or "").split())[:64]
 
 
 def main() -> int:

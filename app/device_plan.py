@@ -18,6 +18,8 @@ log = logging.getLogger(__name__)
 
 ROOT = Path(__file__).resolve().parent.parent
 PLAN_PATH = ROOT / "models" / "device_plan.json"
+# 安装时由 tools/probe_hardware.py --write 写入的硬件绑定信息（机型/平台/NPU 核数/档位）
+DEVICE_INFO_PATH = ROOT / ".cctv_device.json"
 
 RUNTIME_DEFAULTS: dict = {
     "conf": 0.42,
@@ -37,6 +39,7 @@ RUNTIME_DEFAULTS: dict = {
 
 _cache_lock = threading.Lock()
 _cache: dict = {"mtime": None, "data": {}}
+_info_cache: dict = {"mtime": None, "data": {}}
 
 
 _VENDOR_PREFIXES = ("friendlyelec", "rockchip", "radxa", "orangepi", "bananapi", "banana pi")
@@ -53,15 +56,42 @@ def _norm_name(value: str) -> str:
     return re.sub(r"\s+", "-", s)
 
 
-def device_model() -> str:
-    """当前设备机型：显式 CCTV_DEVICE_MODEL > 板卡型号 /proc/device-tree/model > CLOUD_DEVICE_ID。
+def device_info() -> dict:
+    """安装时写入的硬件绑定信息（.cctv_device.json，按文件 mtime 缓存）。"""
+    try:
+        st = DEVICE_INFO_PATH.stat()
+        mtime = (st.st_mtime_ns, st.st_size)
+    except OSError:
+        return {}
+    with _cache_lock:
+        if _info_cache["mtime"] == mtime:
+            return _info_cache["data"]
+    try:
+        data = json.loads(DEVICE_INFO_PATH.read_text(encoding="utf-8"))
+        if not isinstance(data, dict):
+            data = {}
+    except Exception:
+        data = {}
+    with _cache_lock:
+        _info_cache["mtime"] = mtime
+        _info_cache["data"] = data
+    return data
 
-    注意 CLOUD_DEVICE_ID 是设备实例标识（start.sh 默认取主机名），不代表机型；
-    新装机主机名可能与机型无关，因此优先读设备树型号并归一成与云端模板一致的名称。
+
+def device_model() -> str:
+    """当前设备机型：显式 CCTV_DEVICE_MODEL > 安装绑定 .cctv_device.json >
+    板卡型号 /proc/device-tree/model > CLOUD_DEVICE_ID。
+
+    安装时 tools/probe_hardware.py --write 会把探测到的机型归一后写入 .cctv_device.json，
+    优先读它可避免设备树写法差异导致匹配不到云端模板；注意 CLOUD_DEVICE_ID 是设备实例
+    标识（start.sh 默认取主机名），不代表机型，只作最后兜底。
     """
     raw = os.getenv("CCTV_DEVICE_MODEL", "").strip()
     if raw:
         return _norm_name(raw)
+    bound = str(device_info().get("device_model") or "").strip()
+    if bound:
+        return _norm_name(bound)
     try:
         raw = Path("/proc/device-tree/model").read_bytes().decode("utf-8", "ignore")
         raw = raw.replace("\x00", "").strip()
@@ -210,6 +240,40 @@ def applied_signature() -> tuple[str, str, float]:
         str(data.get("platform") or ""),
         float(data.get("finalized_at") or 0.0),
     )
+
+
+def adapt_info() -> dict:
+    """硬件适配版本摘要：机型+平台+NPU 核数 + 已应用的云端模板固化时间与 det 模型版本。"""
+    plan = load()
+    info = device_info()
+    model = device_model()
+    plat = str(info.get("platform") or "").strip().lower() or platform_name()
+    try:
+        npu_cores = int(info.get("npu_cores") or 0)
+    except (TypeError, ValueError):
+        npu_cores = 0
+    finalized = float(plan.get("finalized_at") or 0.0)
+    det = template_model("det") or {}
+    adapted = finalized > 0
+    parts = [f"{model}/{plat}" if (model or plat) else ""]
+    if npu_cores > 0:
+        parts.append(f"{npu_cores}核")
+    label = "/".join(p for p in parts if p)
+    if adapted:
+        label += f" · 模板已固化（{time.strftime('%m-%d %H:%M', time.localtime(finalized))}）"
+    else:
+        label += " · 未适配（使用自动档）"
+    return {
+        "device_model": model,
+        "platform": plat,
+        "npu_cores": npu_cores,
+        "profile": str(info.get("profile") or ""),
+        "adapted": adapted,
+        "template_finalized_at": finalized,
+        "template_applied_at": float(plan.get("applied_at") or 0.0),
+        "det_version": str(det.get("display_version") or det.get("version") or ""),
+        "label": label,
+    }
 
 
 def refresh_runtime() -> None:

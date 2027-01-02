@@ -203,7 +203,13 @@ def start() -> None:
         _started = True
     # 首次启动全量拉取设备优化模板（按 机型+平台）：新装客户端直接拿到调优后的模型与参数
     try:
-        sync_device_template()
+        tpl_res = sync_device_template()
+        if isinstance(tpl_res, dict) and tpl_res.get("reason") == "no_template":
+            from . import device_plan
+
+            log.warning("本机型 %s/%s 在服务端还没有已固化的设备优化模板，暂按自动档运行；"
+                        "请在服务端「设备优化模板」页优化并固化后重启本服务",
+                        device_plan.device_model(), device_plan.platform_name())
     except Exception as exc:
         log.debug("启动时同步设备优化模板失败: %s", exc)
     for i in range(UPLOAD_WORKERS):
@@ -1737,10 +1743,11 @@ def report_model_status() -> bool:
         return False
     try:
         info = next(iter(_model_targets().values()))
-        from . import device_plan
+        from . import device_plan, version
 
         dev_model = device_plan.device_model()
-        hw: dict = {"device_model": dev_model}
+        app_ver = version.version_string()
+        hw: dict = {"device_model": dev_model, "app_version": app_ver}
         try:
             from . import hardware as hw_mod
 
@@ -1750,12 +1757,14 @@ def report_model_status() -> bool:
                 "npu_cores": int(prof.get("npu_cores") or 0),
                 "mem_mb": int(prof.get("mem_total_mb") or 0),
                 "device_kind": str(prof.get("device_kind") or ""),
+                "profile": str(hw_mod.select_profile() or ""),
             })
         except Exception:
             pass
         body = {
             "device_id": DEVICE_ID,
             "device_model": dev_model,
+            "app_version": app_ver,
             "platform": info["platform"],
             "backend": info["backend"],
             "accelerator": info["accelerator"],

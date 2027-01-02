@@ -602,6 +602,16 @@ def _build_status():
         pass
     st.setdefault("autotune", {"available": False, "enabled": False})
     st["country"] = cloud_sync.current_country()
+    # 软件版本 + 硬件适配版本（机型/平台/NPU 核数 + 云端模板固化状态），排查时区分不同设备的安装版本
+    try:
+        from . import device_plan, version
+
+        st["app_version"] = version.version_string()
+        st["device_model"] = device_plan.device_model()
+        st["adapt"] = device_plan.adapt_info()
+    except Exception:
+        st["app_version"] = ""
+        st["adapt"] = {}
     st.update(_model_status())
     try:
         st["radar"] = radar_mod.manager.summary()
@@ -1265,6 +1275,13 @@ def _startup():
     if _started_once:      # HTTPS 监听线程启动同一个 app 的 lifespan 时不要重复初始化
         return
     _started_once = True
+    try:
+        from . import device_plan, version
+
+        log.info("软件版本 %s（机型 %s / 平台 %s）", version.version_string(),
+                 device_plan.device_model(), device_plan.platform_name())
+    except Exception:
+        pass
     cloud_sync.start()
     radar_mod.manager.start()
     _start_https_listener()

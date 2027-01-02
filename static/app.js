@@ -1958,6 +1958,22 @@ function renderStatus(st) {
   setSysText("#sysPlatform", st.platform);
   setSysText("#sysBackend", sysBackend);
   setSysText("#sysAccel", String(st.accelerator || "").toUpperCase());
+  // 软件版本与硬件适配版本（机型/平台/NPU 核数 + 云端模板固化状态）
+  setSysText("#sysAppVer", st.app_version);
+  const ad = st.adapt || {};
+  const adaptEl = $("#sysAdaptVer");
+  if (adaptEl) {
+    adaptEl.textContent = ad.label || "--";
+    adaptEl.title = [
+      ad.device_model && ad.platform ? `${ad.device_model}/${ad.platform}` : "",
+      ad.npu_cores ? `NPU ${ad.npu_cores} 核` : "",
+      ad.profile || "",
+      ad.adapted
+        ? `模板固化 ${new Date(ad.template_finalized_at * 1000).toLocaleString()}`
+        : "服务端暂无已固化模板（自动档）",
+      ad.det_version || "",
+    ].filter(Boolean).join(" · ");
+  }
 
   // 设备资源占用：CPU / 内存 / NPU / 硬盘（取不到的项显示 --）
   const su = st.sys_usage || {};

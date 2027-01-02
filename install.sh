@@ -375,6 +375,42 @@ echo "$COUNTRY" > "$SCRIPT_DIR/.cctv_country"
 echo "  → 车牌国家：${COUNTRY}（已写入 .cctv_country）"
 echo "---------------------------------------------------------------"
 
+# 硬件适配检查：查询云端是否已有本「机型+平台」已固化的设备优化模板
+# （硬件不同 → 模型输入/量化/运行时参数不同，均由服务端模板按机型+平台区分下发）
+ADAPT_STATUS="未检查（未配置云端或缺少硬件绑定文件）"
+if [ -n "$CLOUD_ADDR" ] && [ -f "$SCRIPT_DIR/.cctv_device.json" ]; then
+  ADAPT_STATUS="$(python3 - "$SCRIPT_DIR/.cctv_device.json" "$CLOUD_ADDR" <<'PY'
+import json
+import sys
+import urllib.parse
+import urllib.request
+
+try:
+    with open(sys.argv[1], encoding="utf-8") as f:
+        info = json.load(f)
+    model = str(info.get("device_model") or "")
+    plat = str(info.get("platform") or "")
+    query = urllib.parse.urlencode({"device_model": model, "platform": plat})
+    url = sys.argv[2].rstrip("/") + "/api/label/device/template?" + query
+    raw = urllib.request.urlopen(url, timeout=6).read().decode("utf-8", "replace")
+    tmpl = (json.loads(raw) or {}).get("template")
+    if isinstance(tmpl, dict) and isinstance(tmpl.get("config"), dict):
+        det = (tmpl["config"].get("models") or {}).get("det") or {}
+        hw = (tmpl["config"].get("model_params") or {}).get("input_hw") or []
+        hw_text = f" 输入 {hw[0]}×{hw[1]}" if len(hw) == 2 else ""
+        ver = det.get("display_version") or det.get("version") or "-"
+        print(f"已适配（{model}/{plat}，模板已固化{hw_text}，det={ver}），启动后将自动拉取")
+    else:
+        print(f"未适配（服务端暂无 {model}/{plat} 已固化的设备优化模板）：启动后先按自动档运行，"
+              f"请在服务端「设备优化模板」页优化并固化后重启")
+except Exception as exc:
+    print(f"未检查（查询云端失败：{exc}）")
+PY
+)" || ADAPT_STATUS="未检查（查询云端失败）"
+fi
+echo "  → 硬件适配：${ADAPT_STATUS}"
+echo "---------------------------------------------------------------"
+
 # ---------- 6. 推理设备与加速确认 ----------
 echo "[6/6] 推理设备与加速确认…"
 case "${HW_DEVICE_KIND:-cpu}" in
@@ -506,6 +542,7 @@ echo "  登录账号:   无（未设置账号密码，打开页面即可使用�
 echo ""
 echo "  仓库目录:   $SCRIPT_DIR"
 echo "  硬件档位:   profile=${HW_PROFILE} / backend=${HW_BACKEND} / ${HW_DECODE}"
+echo "  硬件适配:   ${ADAPT_STATUS}"
 echo "  设备清单:   $SCRIPT_DIR/.cctv_hardware.json（重新探测可运行 python3 tools/probe_hardware.py --write）"
 echo "  启动服务:   cctv-radar"
 echo "  停止服务:   cctv-radar-stop"
